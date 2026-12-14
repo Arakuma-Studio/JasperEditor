@@ -34,7 +34,14 @@ import {
 import { appearanceAnimAt, LIGHT_SPECS, PALETTE_SLOT, slotParamSpec } from '../../title-looks/properties.ts';
 import { paintLimitProblem, paintProblem } from '../../title-looks/validate.ts';
 import { transitionSpec, transitionStartFrame } from '../../transitions.ts';
-import { type DClip, type DDoc, type DSeq, effectInstanceIdOf, effectNotFoundMessage, type HandlerContext } from '../context.ts';
+import {
+	type DClip,
+	type DDoc,
+	type DSeq,
+	effectInstanceIdOf,
+	effectNotFoundMessage,
+	type HandlerContext,
+} from '../context.ts';
 import { assertUnlocked, findTrackIn } from '../placement.ts';
 import { ClipPatchSchema } from '../schemas/clip.ts';
 import type { CommandOf, ParamAt } from '../schemas/index.ts';

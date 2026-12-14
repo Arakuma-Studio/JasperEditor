@@ -161,7 +161,7 @@ The platform icons, fonts and emoji of the social-comment templates (proprietary
 | tslib | 2.8.1 | 0BSD |
 | use-callback-ref | 1.3.3 | MIT |
 | use-sidecar | 1.1.3 | MIT |
-| vite | 7.3.6 | MIT |
+| vite | 7.3.8 | MIT |
 | w3c-keyname | 2.2.8 | MIT |
 | webpack | 5.105.0 | MIT |
 | zod | 4.4.3 | MIT |
@@ -7064,7 +7064,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-## vite 7.3.6
+## vite 7.3.8
 
 Licence: MIT
 Source: https://github.com/vitejs/vite
