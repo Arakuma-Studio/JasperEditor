@@ -1,6 +1,7 @@
 // Worker-thread pool of the sub-pixel layers (like the warp stage's, warp/pool.ts): each worker runs `drawLayer` on
 // frame slots that live in SharedArrayBuffers (decoded picture + output frame per slot), no copies across threads.
 import { Worker } from 'node:worker_threads';
+import { sharedFrames } from '../shared-frames.ts';
 import { ExportWorkerPool, framePoolSize } from '../worker-pool.ts';
 import { applyCoverage, drawLayer } from './kernel.ts';
 
@@ -62,7 +63,7 @@ export class LayerPool {
 		const covLen = opts.masked ? size.sw * size.sh * 4 : 0;
 		const shared: { buf: SharedArrayBuffer; srcLen: number; dstLen: number; covLen: number }[] = [];
 		for (let i = 0; i < counts.slots; i++) {
-			const buf = new SharedArrayBuffer(srcLen + dstLen + covLen);
+			const buf = sharedFrames.take(srcLen + dstLen + covLen);
 			shared.push({ buf, srcLen, dstLen, covLen });
 			this.slots.push({
 				index: i,
@@ -84,7 +85,9 @@ export class LayerPool {
 			.then(() => undefined);
 	}
 
-	close(): Promise<void> {
-		return this.pool.close();
+	/** Ends the workers, then gives the slots back: they must not be used after this. */
+	async close(): Promise<void> {
+		await this.pool.close();
+		for (const s of this.slots) sharedFrames.give(s.src.buffer as SharedArrayBuffer);
 	}
 }

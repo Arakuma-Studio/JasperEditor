@@ -4,6 +4,7 @@
 // across threads.
 import { Worker } from 'node:worker_threads';
 import { makeBlendKernel } from '@jasper/project';
+import { sharedFrames } from '../shared-frames.ts';
 import { ExportWorkerPool, framePoolSize } from '../worker-pool.ts';
 import { blendStackedFrame } from './kernel.ts';
 import { type ChainFrame, chainStackedFrame } from './passes.ts';
@@ -41,7 +42,7 @@ export class BlendPool {
 		const len = size.W * size.H * 4;
 		const bufs: SharedArrayBuffer[] = [];
 		for (let i = 0; i < counts.slots; i++) {
-			const buf = new SharedArrayBuffer(len * 3);
+			const buf = sharedFrames.take(len * 3);
 			bufs.push(buf);
 			this.slots.push({
 				index: i,
@@ -60,8 +61,10 @@ export class BlendPool {
 		return this.pool.run({ slot: slot.index, mode, seed, active }).then(() => undefined);
 	}
 
-	close(): Promise<void> {
-		return this.pool.close();
+	/** Ends the workers, then gives the slots back: they must not be used after this. */
+	async close(): Promise<void> {
+		await this.pool.close();
+		for (const s of this.slots) sharedFrames.give(s.src.buffer as SharedArrayBuffer);
 	}
 }
 
@@ -101,7 +104,7 @@ export class AdjustPool {
 		const outLen = replace ? len : 2 * len;
 		const bufs: SharedArrayBuffer[] = [];
 		for (let i = 0; i < counts.slots; i++) {
-			const buf = new SharedArrayBuffer(len + outLen);
+			const buf = sharedFrames.take(len + outLen);
 			bufs.push(buf);
 			this.slots.push({ index: i, src: new Uint8Array(buf, 0, len), out: new Uint8Array(buf, len, outLen) });
 		}
@@ -117,7 +120,9 @@ export class AdjustPool {
 		return this.pool.run({ slot: slot.index, frame }).then(() => undefined);
 	}
 
-	close(): Promise<void> {
-		return this.pool.close();
+	/** Ends the workers, then gives the slots back: they must not be used after this. */
+	async close(): Promise<void> {
+		await this.pool.close();
+		for (const s of this.slots) sharedFrames.give(s.src.buffer as SharedArrayBuffer);
 	}
 }
