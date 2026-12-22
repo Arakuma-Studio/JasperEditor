@@ -72,6 +72,20 @@ jobs:
           ffprobe -hide_banner -version | head -n 1
 
       - run: pnpm install --frozen-lockfile
+      # before the tests: generated inside one, the media outlast its timeout. Saved here, not at the end of the job,
+      # so that a failing test does not lose them.
+      - uses: actions/cache/restore@v4
+        id: fixtures
+        with:
+          path: fixtures/media
+          key: fixtures-${{ hashFiles('scripts/make-fixtures.mjs', 'scripts/fixture-encoding.mjs', 'scripts/fixtures/**') }}
+      - run: pnpm fixtures
+      - uses: actions/cache/save@v4
+        if: steps.fixtures.outputs.cache-hit != 'true'
+        with:
+          path: fixtures/media
+          key: ${{ steps.fixtures.outputs.cache-primary-key }}
+
       - run: pnpm test --maxWorkers=2 --shard=${{ matrix.shard }}/8
 
       - name: Upload golden / fuzz failure artefacts
