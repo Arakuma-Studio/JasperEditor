@@ -19,8 +19,8 @@ import {
 	type SequenceColorInfo,
 } from '@jasper/project';
 import { type ReactNode, useMemo, useState } from 'react';
-import { AbsoluteFill, HtmlInCanvas } from 'remotion';
-import { CanvasScopeContext } from '../fx/canvas-scope.tsx';
+import { AbsoluteFill } from 'remotion';
+import { CanvasScopeContext, DrawableHtmlInCanvas } from '../fx/canvas-scope.tsx';
 import { canUseHtmlInCanvas } from '../fx/FxPicture.tsx';
 import { FlatDisplayContext } from '../fx/flat.tsx';
 import { useFxStatus } from '../fx/status.ts';
@@ -102,7 +102,7 @@ export function DisplayStage({
 		);
 	return (
 		<CanvasScopeContext.Provider value={enclosing}>
-			<HtmlInCanvas
+			<DrawableHtmlInCanvas
 				width={width}
 				height={height}
 				effects={effects}
@@ -115,7 +115,7 @@ export function DisplayStage({
 				>
 					{children}
 				</div>
-			</HtmlInCanvas>
+			</DrawableHtmlInCanvas>
 		</CanvasScopeContext.Provider>
 	);
 }

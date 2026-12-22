@@ -23,3 +23,13 @@ export function installCaptureSafeCanvases(): void {
 	Object.defineProperty(proto, 'getContext', { value: patched, writable: true, configurable: true });
 	Object.defineProperty(proto, '__jasperCaptureSafe', { value: true, configurable: true });
 }
+
+/**
+ * Marks an HTML-in-Canvas host and the element it draws. Chrome 158 replaced the `layoutsubtree` attribute (the only
+ * one Remotion 4.0.499 sets) with `content="drawable"` on the canvas and `drawable` on the captured element, and
+ * refuses a capture without them; earlier versions ignore both.
+ */
+export function markDrawable(canvas: HTMLCanvasElement): void {
+	canvas.setAttribute('content', 'drawable');
+	for (const child of canvas.children) child.setAttribute('drawable', '');
+}
