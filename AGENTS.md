@@ -128,11 +128,12 @@
 - Don't add sleeps, deadline polling, timing assertions or per-test timeouts.
 - Don't export production symbols solely for tests.
 - Don't skip verification, weaken tests or suppress failures to make a change pass.
-- During development, run affected tests with
-  `pnpm exec vitest run <files> --maxWorkers=2` and `pnpm --filter <package> typecheck`.
-- Before merging, pass `pnpm verify`: lint, typecheck, tests and build.
-- On shared hosts, the equivalent gate is `pnpm lint && pnpm typecheck &&
-  pnpm test --maxWorkers=2 && pnpm build`; cap workers rather than dropping tests.
+- During development, run the tests of what you are changing: `pnpm exec vitest run <files> --maxWorkers=2`.
+- Before committing, pass `pnpm check:changed`: lint, the affected typechecks and the tests closest to the change.
+  Read its list (`--dry-run`) and run any test of the changed behavior it missed.
+- Leave the full suite to CI: never run `pnpm verify`, `pnpm test` or a whole package's tests locally unless the
+  user asks.
+- After a push, wait with `gh run watch <id> --exit-status` and fix every failure `main` does not already have.
 - Follow [docs/testing.md](docs/testing.md) for required tooling, oracle, fuzz, GL and golden checks.
 - Run the relevant specialized suites when changing behavior they cover; the default gate
   omits opt-in rendering, extended fuzz runs, Playwright, desktop and packaged-app suites.

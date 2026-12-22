@@ -1,4 +1,6 @@
-# The gate (`pnpm verify`) on every push and pull request: lint, typecheck, tests, build.
+# The gate, for every pull request and every push to main: lint, typecheck and build in one job, the whole test suite
+# split over parallel runners. Agents run `pnpm check:changed` locally and leave the suite to this (docs/testing.md).
+# Another branch: `gh workflow run ci.yml --ref <branch>`.
 #
 # - No GPU: the WebGL tests run on SwiftShader in the runner's Google Chrome (headless, software GL); without a Chrome
 #   they skip.
@@ -10,7 +12,9 @@ name: CI
 
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -20,10 +24,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: lint, typecheck, test, build
+  static:
+    name: lint, typecheck, build
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 30
+    env:
+      NODE_OPTIONS: --max-old-space-size=4096
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.19
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm lint
+      - run: pnpm typecheck
+      - run: pnpm build
+
+  test:
+    name: test ${{ matrix.shard }}/8
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      # every shard reports: one failure must not hide the others
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
     env:
       JASPER_REQUIRE_ORACLES: "1"
       JASPER_BROWSER_EXECUTABLE: /usr/bin/google-chrome
@@ -31,9 +58,7 @@ jobs:
       JASPER_TEST_RESULTS: ${{ github.workspace }}/test-results
     steps:
       - uses: actions/checkout@v4
-
       - uses: pnpm/action-setup@v4
-
       - uses: actions/setup-node@v4
         with:
           node-version: 20.19
@@ -46,30 +71,14 @@ jobs:
           ffmpeg -hide_banner -version | head -n 1
           ffprobe -hide_banner -version | head -n 1
 
-      - name: Install dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Lint
-        run: pnpm lint
-
-      - name: Typecheck
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: pnpm typecheck
-
-      - name: Test
-        run: pnpm test --maxWorkers=2
-
-      - name: Build
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-        run: pnpm build
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm test --maxWorkers=2 --shard=${{ matrix.shard }}/8
 
       - name: Upload golden / fuzz failure artefacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-results
+          name: test-results-${{ matrix.shard }}
           path: test-results/
           if-no-files-found: ignore
           retention-days: 14
