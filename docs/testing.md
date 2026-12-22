@@ -1,15 +1,33 @@
 # Testing
 
 ```sh
-pnpm test                                   # every package and app (vitest projects); GL tests run when a Chrome is found
-pnpm vitest run <files> --maxWorkers=2      # targeted runs (shared machines)
-pnpm verify                                 # lint + typecheck + test + build (the gate; CI runs the same)
-JASPER_REQUIRE_ORACLES=1 pnpm test          # a missing ffmpeg/ffprobe fails instead of skipping (CI sets it)
+pnpm check:changed                          # before a commit: lint, affected typechecks, the tests closest to the change
+pnpm vitest run <files> --maxWorkers=2      # targeted runs
+pnpm verify                                 # lint + typecheck + every test + build, locally (CI runs the same; ≈ 50 min of tests)
+JASPER_REQUIRE_ORACLES=1 pnpm vitest run <files>  # a missing ffmpeg/ffprobe fails instead of skipping (CI sets it)
 JASPER_BLESS=1 pnpm vitest run <files>      # (re)write golden frames, fingerprints and pins, then review the diff
 FUZZ=1 pnpm vitest run <files>              # 20× more fuzz cases; FUZZ_SEED=<n> for another seed
 REMOTION_E2E=1 pnpm vitest run <files>      # suites that bundle the compositions and render with Remotion
 pnpm perf                                   # the benchmarks, including the scale benchmark (§6)
 ```
+
+## Which checks to run
+
+`pnpm check:changed` (`scripts/check-changed.mjs`) compares the tree with the merge base with `origin/main` (`--base
+<ref>` for another), uncommitted and untracked files included. `--dry-run` prints the plan with the reason for each
+test. It runs lint, the typecheck of the changed packages and their dependents, and at most 15 test files (`--max <n>`),
+plus the changed ones and the few that pin a whole area (`PINNED`: schema migrations, MCP text).
+
+The import graph cannot choose them: most files import `@jasper/project` through its index, so `vitest --changed` picks
+1,018 of 1,188 files for a two-line fix. The script reads what each changed line belongs to (exported declaration, class
+member, command type or tool name) and ranks the tests by the changed names they mention, by importing the changed file
+and by their file name. Measured on 91 commits that changed both code and tests (a mass edit of 56 tests left out), choosing from
+the code alone: 178 of the 240 tests their authors touched, at least one in 80 commits (`PINNED` was written from the
+misses of the same commits). Changed tests always run, so a real commit does better. It can miss a test that shares no name with the change,
+and it runs nothing for Rust: CI runs the suite.
+
+`pnpm test` and `vitest run` without files refuse to start outside CI (`vitest.config.ts`); `JASPER_ALL_TESTS=1` runs
+everything.
 
 The [suite audit](test-audit/README.md) records per-test contract decisions, cleanup,
 regression probes and comparable whole-suite profiling. Its runner notes explain the
@@ -43,8 +61,8 @@ protocol fixture; no remote host or SSH credentials are needed.
 
 Opt-in switches: `REMOTION_E2E=1` (Remotion renders), `FUZZ=1` (long fuzz), `PERF=1` (exact budgets), `MG_E2E=1`
 (motion-graphics bundles). CI (`.github/workflows/ci.yml`) runs `pnpm lint`,
-`pnpm typecheck`, `pnpm test --maxWorkers=2` and `pnpm build` on every push and pull request with ffmpeg from apt
-and `JASPER_REQUIRE_ORACLES=1`, no GPU (SwiftShader), no LGPL FFmpeg and none of the opt-in suites; it uploads
+`pnpm typecheck`, `pnpm build` and the whole suite, split over 8 runners, on every pull request and push to `main`
+(`gh workflow run ci.yml --ref <branch>` for another branch) with ffmpeg from apt and `JASPER_REQUIRE_ORACLES=1`, no GPU (SwiftShader), no LGPL FFmpeg and none of the opt-in suites; it uploads
 `test-results/` (golden and fuzz failure artefacts) when a step fails.
 
 MCP text and behaviour have their own eval, on real agents: [`apps/mcp/eval`](../apps/mcp/eval/README.md). It calls paid
