@@ -82,10 +82,17 @@ import { isRebuildReport, runRebuild } from './rebuild.ts';
 // ---------------------------------------------------------------------------------------------------------------
 // Dependencies (structural, so tests fake them at the service boundary)
 
+type ScoringEntry = {
+	id: string;
+	multilingual: boolean;
+	engine?: string;
+	parameters?: number;
+	gpuOnly?: boolean;
+};
 /** The part of the speech model store the job reads (`SpeechModelStore`). */
 export type FixSpeechModels = {
-	entries: ReadonlyArray<{ id: string; multilingual: boolean }>;
-	entry(id: string): { id: string; multilingual: boolean } | null;
+	entries: ReadonlyArray<ScoringEntry>;
+	entry(id: string): ScoringEntry | null;
 	defaultId(): string;
 	installed(e: never): Promise<boolean>;
 };
@@ -251,13 +258,13 @@ export function scopeMedia(doc: ProjectDocument, seq: Sequence, scope: FixSettin
 
 const LANG_RE = /^[a-z]{2,3}$/;
 
-/** The model that scores a transcript: the one that made it, else the default, else any installed that fits. */
+/** The Whisper model that scores a transcript: the one that made it, else the default, else the largest installed (those for GPUs last). */
 async function scoringModel(models: FixSpeechModels, t: Transcript): Promise<string | null> {
 	const lang = String(t.language ?? '').toLowerCase();
 	const fits = async (id: string | undefined) => {
 		if (!id) return false;
 		const e = models.entry(id);
-		if (!e || (!e.multilingual && lang !== 'en')) return false;
+		if (!e || e.engine === 'parakeet' || (!e.multilingual && lang !== 'en')) return false;
 		try {
 			return await models.installed(e as never);
 		} catch {
@@ -265,7 +272,10 @@ async function scoringModel(models: FixSpeechModels, t: Transcript): Promise<str
 		}
 	};
 	const tried = new Set<string>();
-	for (const id of [t.model, models.defaultId(), ...models.entries.map((e) => e.id)]) {
+	const largest = [...models.entries].sort(
+		(a, b) => Number(!!a.gpuOnly) - Number(!!b.gpuOnly) || (b.parameters ?? 0) - (a.parameters ?? 0),
+	);
+	for (const id of [t.model, models.defaultId(), ...largest.map((e) => e.id)]) {
 		if (!id || tried.has(id)) continue;
 		tried.add(id);
 		if (await fits(id)) return id;
@@ -386,7 +396,7 @@ export async function prepare(
 		}
 	if (!modelProblem && media.every((m) => !models.get(m.mediaId)))
 		modelProblem =
-			'No speech model that can score these transcripts is downloaded (Preferences ▸ Transcription, or install_speech_model)';
+			'No speech model that can check these transcripts against the audio (a Whisper one) is downloaded (Preferences ▸ Transcription, or install_speech_model)';
 	if ((mode === 'propose' || rebuild) && modelProblem)
 		return refuse(409, 'SPEECH_MODEL_NOT_INSTALLED', modelProblem, 'E_NO_SPEECH_MODEL');
 	return {

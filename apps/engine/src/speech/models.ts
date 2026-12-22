@@ -35,7 +35,7 @@ export const SpeechModelFileSchema = z.strictObject({
 });
 
 /** SG-021 tiers the recommendation picks from. */
-export const RecommendTierSchema = z.enum(['turbo-fp16', 'turbo', 'small']);
+export const RecommendTierSchema = z.enum(['parakeet', 'turbo-fp16', 'turbo', 'small']);
 
 export const SpeechCatalogEntrySchema = z
 	.strictObject({
@@ -45,8 +45,16 @@ export const SpeechCatalogEntrySchema = z
 			.max(80)
 			.regex(/^[a-z0-9][a-z0-9._-]*$/, 'ids are lower-case names'),
 		name: z.string().min(1).max(120),
+		/** The recogniser of the files (default Whisper). */
+		engine: z.enum(['whisper', 'parakeet']).optional(),
 		parameters: z.number().positive(),
 		multilingual: z.boolean(),
+		/** ISO 639-1 codes of the languages it knows (default: Whisper's 99, or English when not multilingual). */
+		languages: z
+			.array(z.string().regex(/^[a-z]{2,3}$/))
+			.min(1)
+			.max(200)
+			.optional(),
 		default: z.boolean().optional(),
 		description: z.string().max(1000),
 		license: z.string().min(1).max(300),
@@ -57,7 +65,7 @@ export const SpeechCatalogEntrySchema = z
 		revision: z.string().min(1).max(100),
 		files: z.array(SpeechModelFileSchema).min(1).max(32),
 		/** fp16 weights take and return float16 tensors (converted by the worker). */
-		precision: z.enum(['fp32', 'fp16']).optional(),
+		precision: z.enum(['fp32', 'fp16', 'int8']).optional(),
 		/** The encoder / decoder files when not `encoder_model.onnx` / `decoder_model_merged.onnx`. */
 		encoderFile: FileName.optional(),
 		decoderFile: FileName.optional(),
@@ -69,11 +77,20 @@ export const SpeechCatalogEntrySchema = z
 		const names = e.files.map((f) => f.path);
 		if (new Set(names).size !== names.length)
 			ctx.addIssue({ code: 'custom', message: 'duplicate file paths' });
-		for (const f of [
-			e.encoderFile ?? 'encoder_model.onnx',
-			e.decoderFile ?? 'decoder_model_merged.onnx',
-			'config.json',
-		])
+		const needed =
+			e.engine === 'parakeet'
+				? [
+						e.encoderFile ?? 'encoder-model.int8.onnx',
+						e.decoderFile ?? 'decoder_joint-model.int8.onnx',
+						'nemo128.onnx',
+						'vocab.txt',
+					]
+				: [
+						e.encoderFile ?? 'encoder_model.onnx',
+						e.decoderFile ?? 'decoder_model_merged.onnx',
+						'config.json',
+					];
+		for (const f of needed)
 			if (!names.includes(f)) ctx.addIssue({ code: 'custom', message: `missing file ${f}` });
 	});
 
@@ -81,8 +98,10 @@ type SpeechModelFile = z.infer<typeof SpeechModelFileSchema>;
 export type SpeechCatalogEntry = {
 	id: string;
 	name: string;
+	engine?: 'whisper' | 'parakeet';
 	parameters: number;
 	multilingual: boolean;
+	languages?: string[];
 	default?: boolean;
 	description: string;
 	license: string;
@@ -92,10 +111,10 @@ export type SpeechCatalogEntry = {
 	upstreamUrl: string;
 	revision: string;
 	files: SpeechModelFile[];
-	precision?: 'fp32' | 'fp16';
+	precision?: 'fp32' | 'fp16' | 'int8';
 	encoderFile?: string;
 	decoderFile?: string;
-	recommend?: 'turbo-fp16' | 'turbo' | 'small';
+	recommend?: 'parakeet' | 'turbo-fp16' | 'turbo' | 'small';
 	gpuOnly?: boolean;
 };
 
@@ -125,6 +144,29 @@ export function validateSpeechCatalog(raw: unknown): { entries: SpeechCatalogEnt
 		entries.push(r.data);
 	});
 	return { entries, errors };
+}
+
+/**
+ * Why `e` cannot do a request, or null. `scoring`: teacher-forced readings (spec 17) need Whisper's decoder.
+ */
+export function modelRefusal(
+	e: SpeechCatalogEntry,
+	o: { language?: string; task?: string; glossary?: readonly string[]; initialPrompt?: string },
+	scoring = false,
+): string | null {
+	const language = o.language && o.language !== 'auto' ? o.language : null;
+	if (e.engine === 'parakeet') {
+		if (scoring) return `${e.name} cannot check readings against the audio (a Whisper model does)`;
+		if (o.task === 'translate') return `${e.name} cannot translate (a Whisper model does)`;
+		if (o.glossary?.length || o.initialPrompt?.trim())
+			return `${e.name} takes no glossary or prompt (a Whisper model does)`;
+	}
+	if (e.languages && language && !e.languages.includes(language))
+		return `${e.name} does not know the language "${language}"`;
+	if (!e.multilingual && o.task === 'translate') return `${e.name} is English-only and cannot translate`;
+	if (!e.multilingual && language && language !== 'en')
+		return `${e.name} is English-only; choose a multilingual model for "${language}"`;
+	return null;
 }
 
 export class SpeechModelError extends Error {
@@ -256,7 +298,9 @@ export class SpeechModelStore {
 					installed,
 					missingBytes: installed ? 0 : await this.missingBytes(e),
 					precision: e.precision ?? 'fp32',
-					languages: e.multilingual ? 99 : 1,
+					languages: e.languages?.length ?? (e.multilingual ? 99 : 1),
+					...(e.languages ? { languageCodes: e.languages } : {}),
+					engine: e.engine ?? 'whisper',
 					recommended: rec !== null && e.id === rec,
 				};
 			}),

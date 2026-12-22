@@ -259,6 +259,7 @@ function result(
 }
 
 beforeEach(() => {
+	localStorage.clear();
 	toasts.dismissAll();
 	toasts.clearLog();
 });
@@ -309,6 +310,54 @@ describe('Generate Transcript dialog', () => {
 			projectId: 'prj_speech',
 		});
 		expect(transcriptionWatcher.list().some((w) => w.jobId === 'job_tr')).toBe(true);
+	});
+
+	it('Parakeet: Whisper options are off and not sent, and a language it does not know blocks the request', async () => {
+		const parakeet = model('parakeet', true, {
+			name: 'Parakeet',
+			engine: 'parakeet',
+			default: true,
+			languages: 2,
+			languageCodes: ['en', 'es'],
+		});
+		// options an older version remembered with the model it offered by default
+		localStorage.setItem(
+			'jasper:speech-options',
+			JSON.stringify({
+				...defaultOptions('whisper-base'),
+				task: 'translate',
+				accuracy: 'best',
+				verbatim: true,
+			}),
+		);
+		const { session, mediaId } = makeSession();
+		const { client, calls } = fakeEngine({
+			models: [parakeet, model('whisper-base', true, { default: false })],
+		});
+		render(
+			<EngineProvider client={client}>
+				<GenerateTranscriptDialog
+					session={session}
+					target={{ kind: 'media', mediaIds: [mediaId] }}
+					close={() => {}}
+				/>
+			</EngineProvider>,
+		);
+		const translate = await screen.findByRole('checkbox', { name: 'Translate to English' });
+		expect((translate as HTMLButtonElement).disabled).toBe(true);
+		const go = () => screen.getByRole('button', { name: 'Transcribe' }) as HTMLButtonElement;
+		await chooseOption(screen.getByRole('combobox', { name: 'Language' }), 'Japanese');
+		expect(go().disabled).toBe(true);
+		expect(screen.getByTestId('speech-language-blocked').textContent).toMatch(/choose a Whisper model/);
+		await chooseOption(screen.getByRole('combobox', { name: 'Language' }), 'Spanish');
+		await act(async () => {
+			fireEvent.click(go());
+		});
+		await waitFor(() => expect(calls.some((c) => c.url === `/api/media/${KEY}/transcribe`)).toBe(true));
+		expect(calls.find((c) => c.url === `/api/media/${KEY}/transcribe`)?.body).toEqual({
+			language: 'es',
+			projectId: 'prj_speech',
+		});
 	});
 
 	it('shows the licence of a missing model and downloads it before transcribing', async () => {
@@ -422,18 +471,24 @@ describe('Generate Transcript dialog', () => {
 
 	it('Names from is off by default: no glossary is sent', () => {
 		expect(defaultOptions('whisper-base').namesFrom).toBe('off');
-		expect(requestOptions(defaultOptions('whisper-base'), true, ['Glimmerbox'])).not.toHaveProperty(
-			'glossary',
-		);
 		expect(
-			requestOptions({ ...defaultOptions('whisper-base'), namesFrom: 'script' }, true, ['Glimmerbox'])
-				.glossary,
+			requestOptions(defaultOptions('whisper-base'), model('whisper-base', true), ['Glimmerbox']),
+		).not.toHaveProperty('glossary');
+		expect(
+			requestOptions(
+				{ ...defaultOptions('whisper-base'), namesFrom: 'script' },
+				model('whisper-base', true),
+				['Glimmerbox'],
+			).glossary,
 		).toEqual(['Glimmerbox']);
 	});
 
 	it('English-only models fix the language and cannot translate', () => {
 		expect(
-			requestOptions({ ...defaultOptions('whisper-tiny.en'), language: 'de', task: 'translate' }, false),
+			requestOptions(
+				{ ...defaultOptions('whisper-tiny.en'), language: 'de', task: 'translate' },
+				{ multilingual: false, default: false },
+			),
 		).toEqual({
 			model: 'whisper-tiny.en',
 			language: 'en',

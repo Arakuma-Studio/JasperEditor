@@ -17,6 +17,8 @@ import { useEngine } from '../state/engine.tsx';
 import { transcribeMedia, transcribeSequenceMix } from './jobs.ts';
 import {
 	type GenerateOptions,
+	hasWhisperOptions,
+	languageBlocker,
 	languageName,
 	loadOptions,
 	requestOptions,
@@ -168,6 +170,8 @@ export function GenerateTranscriptDialog(props: HostedDialogProps<Props>) {
 		[target, seq, doc],
 	);
 	const model = models?.find((m) => m.id === opts?.model);
+	const whisper = !model || hasWhisperOptions(model);
+	const blocked = opts ? languageBlocker(model, opts.language) : null;
 	const set = (patch: Partial<GenerateOptions>) => setOpts((o) => (o ? { ...o, ...patch } : o));
 	const hasInOut = !!seq && seq.inPoint !== null && seq.outPoint !== null;
 	// SC-074: the script of the sequence (for media: the active sequence's), the glossary when asked for
@@ -181,7 +185,7 @@ export function GenerateTranscriptDialog(props: HostedDialogProps<Props>) {
 			return null;
 		}
 	}, [scriptSeq]);
-	const namesFrom: NamesFrom = opts?.namesFrom ?? 'off';
+	const namesFrom: NamesFrom = whisper ? (opts?.namesFrom ?? 'off') : 'off';
 	const [glossary, setGlossary] = useState<{
 		entries: { to: string; lang?: string; count?: number }[] | null;
 		error: string | null;
@@ -247,8 +251,8 @@ export function GenerateTranscriptDialog(props: HostedDialogProps<Props>) {
 
 	const run = async () => {
 		if (!opts || !model) return false;
-		saveOptions(opts);
-		const options = requestOptions(opts, model.multilingual, terms);
+		saveOptions(opts, defaultModel);
+		const options = requestOptions(opts, model, terms);
 		setBusy(true);
 		try {
 			if (target.kind === 'sequence' && opts.analysis === 'mix') {
@@ -294,7 +298,7 @@ export function GenerateTranscriptDialog(props: HostedDialogProps<Props>) {
 			title={title}
 			size="medium"
 			primaryLabel="Transcribe"
-			primaryDisabled={!opts || !model?.installed || busy || nothing || !!downloading}
+			primaryDisabled={!opts || !model?.installed || busy || nothing || !!downloading || !!blocked}
 			onPrimary={async () => {
 				// the dialog closes itself (with a result) only when the jobs were submitted
 				if (await run()) props.close(true);
@@ -353,11 +357,17 @@ export function GenerateTranscriptDialog(props: HostedDialogProps<Props>) {
 								{[runsOnText(model), speedText(model)].filter(Boolean).join(' · ')}
 							</p>
 						) : null}
+						{!whisper ? (
+							<p className="text-pr-small text-pr-muted" data-testid="speech-whisper-options">
+								{t('Accuracy, translation, filler words and names are options of the Whisper models.')}
+							</p>
+						) : null}
 						<Row label="Accuracy">
 							<Select
 								label="Accuracy"
 								className="w-56"
-								value={opts.accuracy ?? settings?.accuracy ?? 'standard'}
+								disabled={!whisper}
+								value={whisper ? (opts.accuracy ?? settings?.accuracy ?? 'standard') : 'standard'}
 								onValueChange={(v) => set({ accuracy: v as 'standard' | 'best' })}
 								options={[
 									{ value: 'standard', label: 'Standard' },
@@ -377,18 +387,28 @@ export function GenerateTranscriptDialog(props: HostedDialogProps<Props>) {
 							{!model?.multilingual ? (
 								<span className="text-pr-small text-pr-muted">English-only model</span>
 							) : null}
+							{blocked ? (
+								<span
+									className="text-pr-small text-pr-warning"
+									role="alert"
+									data-testid="speech-language-blocked"
+								>
+									{blocked}
+								</span>
+							) : null}
 						</Row>
 						<Row label="">
 							<Checkbox
-								checked={!!model?.multilingual && opts.task === 'translate'}
-								disabled={!model?.multilingual}
+								checked={whisper && !!model?.multilingual && opts.task === 'translate'}
+								disabled={!whisper || !model?.multilingual}
 								onCheckedChange={(v) => set({ task: v ? 'translate' : 'transcribe' })}
 								label="Translate to English"
 							/>
 						</Row>
 						<Row label="">
 							<Checkbox
-								checked={opts.verbatim}
+								checked={whisper && opts.verbatim}
+								disabled={!whisper}
 								onCheckedChange={(v) => set({ verbatim: v })}
 								label="Keep filler words (verbatim: eh, um, so…)"
 							/>
@@ -398,6 +418,7 @@ export function GenerateTranscriptDialog(props: HostedDialogProps<Props>) {
 								<Select
 									label={t('Names from')}
 									className="w-56"
+									disabled={!whisper}
 									value={namesFrom}
 									onValueChange={(v) => set({ namesFrom: v as NamesFrom })}
 									options={[

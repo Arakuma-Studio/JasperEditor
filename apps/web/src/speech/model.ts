@@ -185,39 +185,58 @@ export function loadOptions(defaultModel: string): GenerateOptions {
 	const base = defaultOptions(defaultModel);
 	try {
 		const raw = globalThis.localStorage?.getItem(KEY);
-		return parseGenerateOptions(raw ? JSON.parse(raw) : null, defaultModel);
+		const stored: unknown = raw ? JSON.parse(raw) : null;
+		const o = parseGenerateOptions(stored, defaultModel);
+		return z.object({ modelChosen: z.literal(true) }).safeParse(stored).success
+			? o
+			: { ...o, model: defaultModel };
 	} catch {
 		return base;
 	}
 }
 
-export function saveOptions(o: GenerateOptions): void {
+/** The model is remembered only when it is not the default, so a new default reaches whoever never chose one. */
+export function saveOptions(o: GenerateOptions, defaultModel: string): void {
 	try {
-		globalThis.localStorage?.setItem(KEY, JSON.stringify(o));
+		globalThis.localStorage?.setItem(KEY, JSON.stringify({ ...o, modelChosen: o.model !== defaultModel }));
 	} catch {
 		/* storage unavailable */
 	}
 }
 
+type ModelKind = Pick<SpeechModel, 'name' | 'multilingual' | 'engine' | 'languageCodes'>;
+
+/** Accuracy, translation, verbatim prompts and carried names are Whisper's: Parakeet has none of them. */
+export const hasWhisperOptions = (m: Pick<SpeechModel, 'engine'>): boolean => m.engine !== 'parakeet';
+
+/** Why a model cannot transcribe `language` (null: it can, or the language is detected). */
+export function languageBlocker(m: ModelKind | undefined, language: string): string | null {
+	if (!m?.languageCodes || language === 'auto' || m.languageCodes.includes(language)) return null;
+	return t('{0} does not know this language: choose a Whisper model', m.name);
+}
+
 /**
  * The engine request options of the dialog options. `glossary`: the names to carry (SC-074, `promptTerms`; ≤ 40),
- * sent only when the dialog's "Names from" is on.
+ * sent only when the dialog's "Names from" is on. Options the model does not have are left out, and so is
+ * Parakeet itself when it is the default: the engine may then use Whisper for speech in a language it does not know.
  */
 export function requestOptions(
 	o: GenerateOptions,
-	multilingual: boolean,
+	model: Pick<SpeechModel, 'multilingual' | 'engine' | 'default'>,
 	glossary: readonly string[] = [],
 ): TranscribeOptions {
+	const { multilingual } = model;
+	const whisper = hasWhisperOptions(model);
 	return {
-		model: o.model,
+		...(model.default && !whisper ? {} : { model: o.model }),
 		...(multilingual && o.language !== 'auto' ? { language: o.language } : {}),
 		...(!multilingual ? { language: 'en' } : {}),
-		...(multilingual && o.task === 'translate' ? { task: 'translate' as const } : {}),
+		...(whisper && multilingual && o.task === 'translate' ? { task: 'translate' as const } : {}),
 		...(o.speakerLabels ? { speakerLabels: true } : {}),
 		...(o.speakerLabels && o.speakerCount > 0 ? { speakerCount: o.speakerCount } : {}),
-		...(o.accuracy ? { accuracy: o.accuracy } : {}),
-		...(o.verbatim ? { verbatim: true } : {}),
-		...(o.namesFrom !== 'off' && glossary.length ? { glossary: glossary.slice(0, 40) } : {}),
+		...(whisper && o.accuracy ? { accuracy: o.accuracy } : {}),
+		...(whisper && o.verbatim ? { verbatim: true } : {}),
+		...(whisper && o.namesFrom !== 'off' && glossary.length ? { glossary: glossary.slice(0, 40) } : {}),
 	};
 }
 

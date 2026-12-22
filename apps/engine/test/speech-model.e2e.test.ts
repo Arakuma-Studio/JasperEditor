@@ -12,7 +12,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadCatalog } from '../src/processing/models.ts';
 import { WhisperTokenizer } from '../src/speech/core/tokenizer.ts';
 import { SpeechModelStore } from '../src/speech/models.ts';
-import { decodeAudio } from '../src/speech/worker/run.ts';
+import { decodeAudio, runSpeechJob } from '../src/speech/worker/run.ts';
 import { VERBATIM_PROMPTS } from '../src/speech/worker/whisper.ts';
 import { resolveBinaries } from '../src/tools/ffmpeg.ts';
 import { coreServices } from '../src/tools/services.ts';
@@ -122,10 +122,8 @@ describe.skipIf(!enabled)('speech-to-text with real Whisper models (wp speech)',
 
 	it('lists the installed models and reports the capability', async () => {
 		const r = await app.inject({ method: 'GET', url: '/api/speech/models', headers: H });
-		const models = (r.json() as { models: Array<{ id: string; installed: boolean; license: string }> })
-			.models;
+		const models = (r.json() as { models: Array<{ id: string; installed: boolean }> }).models;
 		for (const id of MODELS) expect(models.find((m) => m.id === id)?.installed).toBe(true);
-		expect(models.every((m) => /MIT/.test(m.license))).toBe(true);
 		const caps = (await app.inject({ method: 'GET', url: '/api/capabilities', headers: H })).json() as {
 			features?: { speech?: { status: string; modelsInstalled: number } };
 		};
@@ -366,6 +364,33 @@ describe.skipIf(!enabled)('speech-to-text with real Whisper models (wp speech)',
 			if (job) await queue.wait(job.id);
 		}
 	}, 300_000);
+});
+
+const PARAKEET = 'parakeet-tdt-0.6b-v3';
+const parakeet = process.env.SPEECH_E2E === '1' || (await store.installed(store.entry(PARAKEET)!));
+describe.skipIf(!parakeet)('speech-to-text with the real Parakeet (speech.md §15)', () => {
+	it('transcribes the media: WER ≤ 2 %, word bounds within 60 ms, no word lost, language read from the words', async () => {
+		if (!(await store.installed(store.entry(PARAKEET)!))) await store.install(PARAKEET);
+		const out = await runSpeechJob({
+			modelDir: join(CACHE, PARAKEET),
+			modelId: PARAKEET,
+			engine: 'parakeet',
+			input: { path: FIXTURE, ffmpeg: (await resolveBinaries()).ffmpeg! },
+			language: null,
+			threads: 4,
+		});
+		const flicks = FLICKS_PER_SECOND / 16_000;
+		const t = timing(out.words.map((w) => ({ ...w, start: w.start * flicks, end: w.end * flicks })));
+		const wer = wordErrorRate(reference, out.words.map((w) => w.text).join(' '));
+		console.log(
+			`${PARAKEET}: WER ${(wer * 100).toFixed(2)} %, boundary mean ${(t.mean * 1000).toFixed(0)} ms max ${(t.max * 1000).toFixed(0)} ms, ${out.timings.transcribeMs} ms`,
+		);
+		expect(wer).toBeLessThanOrEqual(0.02);
+		expect(t.mean).toBeLessThanOrEqual(0.06);
+		expect(t.outside).toBe(0);
+		expect(out.guard.droppedWords).toBe(0);
+		expect(out.language).toBe('en');
+	}, 1_800_000);
 });
 
 describe.skipIf(!enabled || !TURBO_DIR)(

@@ -205,7 +205,7 @@ behaviour still counts as done here; gaps.md tracks that separately.
 | Id | Feature | Tier | Status | Evidence | Workstream |
 |---|---|---|---|---|---|
 | CP-1 | Caption tracks: create, style, import / export SRT and VTT | P1 | done | caption tracks, styles, SRT / VTT / SCC / MCC import and export, burn-in (wp-notes/captions.md; `packages/project/test/captions-commands.test.ts`, `apps/engine/test/captions-export.test.ts`, `e2e/captions.spec.ts`); burn-in needs the layer bake | captions |
-| CP-2 | Speech to text, transcripts, text-based editing | P1 | done | local Whisper (ONNX, CPU), word timings, diarization, captions from transcripts, text-based editing (wp-notes/speech.md; `apps/engine/test/speech.test.ts`, `apps/web/test/speech.test.tsx`) | speech |
+| CP-2 | Speech to text, transcripts, text-based editing | P1 | done | local Parakeet / Whisper (ONNX, CPU), word timings, diarization, captions from transcripts, text-based editing (wp-notes/speech.md; `apps/engine/test/speech.test.ts`, `apps/web/test/speech.test.tsx`) | speech |
 
 ### Interchange
 

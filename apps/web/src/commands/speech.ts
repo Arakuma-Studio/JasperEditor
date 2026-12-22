@@ -37,7 +37,7 @@ export const speechCommands: UiCommand[] = [
 	{
 		id: 'transcript.generate',
 		label: 'Generate Transcript…',
-		description: 'Transcribe the active sequence (its clip media, or its mix) with Whisper on this computer',
+		description: 'Transcribe the active sequence (its clip media, or its mix) on this computer',
 		scope: 'global',
 		capability: 'transcription',
 		agentExposed: true,

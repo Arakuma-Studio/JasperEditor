@@ -87,12 +87,21 @@ export function fixInputs(doc: ProjectDocument, seq: Sequence): FixInputs {
 	};
 }
 
-export type SpeechModelLite = { id: string; installed: boolean; multilingual?: boolean };
+export type SpeechModelLite = { id: string; installed: boolean; multilingual?: boolean; engine?: string };
+
+/** Why no installed model can check readings against the audio (null: one can, or the list is not known yet). */
+export function scoringModelBlocker(models: readonly SpeechModelLite[] | null): string | null {
+	const installed = models?.filter((m) => m.installed);
+	if (!installed || installed.some((m) => m.engine !== 'parakeet')) return null;
+	return installed.length
+		? t('Checking the audio needs a Whisper model: download one in Preferences ▸ Transcription')
+		: t('No speech model is installed: download one in Preferences ▸ Transcription');
+}
 
 /**
  * Why Fix Transcript cannot run (null: it can), in the order the user fixes them (SC-081): no transcript; no script and
- * no glossary (or only switched-off ones); no speech model installed (the dry run still counts; Run needs the audio
- * check). `models` null = not known yet (not a reason); `glossaryEntries` null = unknown (assumed none).
+ * no glossary (or only switched-off ones); no speech model installed, or only Parakeet (the dry run still counts; Run needs the audio
+ * check, which only a Whisper model does). `models` null = not known yet (not a reason); `glossaryEntries` null = unknown (assumed none).
  */
 export function fixBlocker(
 	inputs: FixInputs,
@@ -114,9 +123,7 @@ export function fixBlocker(
 			: t(
 					'Your speech glossary is empty: add names in Preferences ▸ Transcription ▸ Glossary or use the script',
 				);
-	if (opts.forRun && models && !models.some((m) => m.installed))
-		return t('No speech model is installed: download one in Preferences ▸ Transcription');
-	return null;
+	return opts.forRun ? scoringModelBlocker(models) : null;
 }
 
 /** The request settings a set of choices makes (sources the sequence cannot use are left out). */

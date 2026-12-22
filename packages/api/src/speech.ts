@@ -33,7 +33,9 @@ export const SpeechModelSchema = z.object({
 	name: z.string(),
 	/** Millions of parameters. */
 	parameters: z.number(),
-	/** Recognises 99 languages (detects the language, translates to English); `.en` models are English only. */
+	/** `whisper`, or `parakeet`: much faster on a CPU; no translation, glossary or prompt, and one decoding mode. */
+	engine: z.enum(['whisper', 'parakeet']).optional(),
+	/** Recognises several languages and detects them; `.en` models are English only. */
 	multilingual: z.boolean(),
 	/** The engine's default model (follows the recommendation for this computer, SG-021). */
 	default: z.boolean(),
@@ -48,10 +50,12 @@ export const SpeechModelSchema = z.object({
 	installed: z.boolean(),
 	/** Bytes still to download (files already present are kept). */
 	missingBytes: z.number().int().min(0),
-	/** Weight precision; fp16 models are meant for GPUs (2–4× slower on a CPU). */
-	precision: z.enum(['fp32', 'fp16']).optional(),
+	/** Weight precision; fp16 models are meant for GPUs (2–4× slower on a CPU), int8 ones run on the CPU only. */
+	precision: z.enum(['fp32', 'fp16', 'int8']).optional(),
 	/** Number of languages (1 for English-only models). */
 	languages: z.number().int().min(1).optional(),
+	/** ISO 639-1 codes of those languages; absent for Whisper models (all of Whisper's 99, or English). */
+	languageCodes: z.array(z.string()).optional(),
 	/** "Recommended for this computer" (SG-021). */
 	recommended: z.boolean().optional(),
 	/** Where it would run with the current Processor setting (SG-030). */
@@ -67,7 +71,10 @@ export const SpeechModelDeleteResponseSchema = z.object({
 
 /** Options shared by every transcription request. */
 export const TranscribeOptionsSchema = z.object({
-	/** Catalogue id (default: the catalogue default, `whisper-base`). */
+	/**
+	 * Catalogue id. Default: the recommended model; when it is not installed or cannot do the request (language,
+	 * translation, glossary), the best installed one that can (`modelFallback`).
+	 */
 	model: z.string().optional(),
 	/** ISO 639-1 code, or `auto` (default) = detect from the first 30 s. English-only models always use `en`. */
 	language: z.string().optional(),
@@ -90,7 +97,7 @@ export const TranscribeOptionsSchema = z.object({
 	device: z.enum(['auto', 'cpu', 'gpu']).optional(),
 	/**
 	 * Verbatim transcription (spec 14 TC-003): prompt the model with the language's filler words so it keeps
-	 * "eh", "em", "um"… instead of cleaning them up.
+	 * "eh", "em", "um"… instead of cleaning them up. No effect on Parakeet, which writes what it hears.
 	 */
 	verbatim: z.boolean().optional(),
 	/** A custom initial prompt (vocabulary, names, style); with `verbatim` it follows the filler prompt. */
@@ -267,8 +274,8 @@ export const SpeechGuardReportSchema = z.object({
 export type SpeechGuardReport = z.infer<typeof SpeechGuardReportSchema>;
 
 /**
- * The model a transcription used instead of the default, which is not installed (the request named no model):
- * `requested` = the default's id, `reason` in words.
+ * The model a transcription used instead of the default, which is not installed or cannot do the request (its
+ * language, translation, a glossary); the request named no model. `requested` = the default's id, `reason` in words.
  */
 export const SpeechModelFallbackSchema = z.object({ requested: z.string(), reason: z.string() });
 export type SpeechModelFallback = z.infer<typeof SpeechModelFallbackSchema>;
@@ -287,7 +294,7 @@ export const TranscriptionResultSchema = z.object({
 		}),
 	]),
 	model: z.string(),
-	/** Present when `model` replaced the default model, which is not installed. */
+	/** Present when `model` replaced the default model (not installed, or not able to do the request). */
 	modelFallback: SpeechModelFallbackSchema.optional(),
 	language: z.string(),
 	/** Probability of the detected language (null when the language was given). */

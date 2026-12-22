@@ -212,7 +212,7 @@ describe('resumable downloads (SG-022)', () => {
 });
 
 describe('speech catalogue validation (SG-020, SG-023)', () => {
-	it('the built-in catalogue is valid: turbo fp32 (external data) and fp16, small/base/tiny (+ .en), no medium or int8', () => {
+	it('the built-in catalogue is valid: Parakeet, Whisper turbo fp32 (external data) and fp16, small/base/tiny (+ .en), no medium or int8 Whisper', () => {
 		const c = loadCatalog({});
 		expect(c.speechErrors).toEqual([]);
 		const ids = c.speech.map((e) => e.id);
@@ -230,11 +230,12 @@ describe('speech catalogue validation (SG-020, SG-023)', () => {
 		);
 		expect(ids.some((id) => /medium|int8|q8|quant/.test(id))).toBe(false);
 		for (const e of c.speech) {
-			expect(e.license).toMatch(/MIT/);
+			const whisper = e.engine !== 'parakeet';
+			expect(e.license).toMatch(whisper ? /MIT/ : /CC-BY-4\.0/);
 			for (const f of e.files) {
 				expect(f.url).toContain(e.revision);
 				expect(f.sha256).toMatch(/^[0-9a-f]{64}$/);
-				expect(f.url).not.toMatch(/quantized|int8|q8/);
+				if (whisper) expect(f.url).not.toMatch(/quantized|int8|q8/);
 			}
 		}
 		const turbo = c.speech.find((e) => e.id === 'whisper-large-v3-turbo')!;
@@ -246,7 +247,7 @@ describe('speech catalogue validation (SG-020, SG-023)', () => {
 	});
 
 	it('bad entries are refused with a reason; good ones stay', () => {
-		const good = loadCatalog({}).speech[0]!;
+		const good = loadCatalog({}).speech.find((e) => e.id === 'whisper-tiny')!;
 		const bad = [
 			{ ...good, id: 'bad-sha', files: good.files.map((f, i) => (i === 0 ? { ...f, sha256: 'xyz' } : f)) },
 			{ ...good, id: 'bad-path', files: [...good.files, { ...good.files[0]!, path: '../evil.onnx' }] },

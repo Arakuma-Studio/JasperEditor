@@ -6,6 +6,7 @@
 import type { EngineJob, SpeechModel, SpeechProbe } from '@jasper/api';
 import { Button, Checkbox, confirmDialog, Select, toast } from '@jasper/ui';
 import { useCallback, useEffect, useState } from 'react';
+import { t } from '../i18n/runtime.ts';
 import { errorText, followJob, formatBytes } from '../processing/engine-jobs.ts';
 import { PrefGroup } from '../shell/preferences/GeneralPage.tsx';
 import { useEngine } from '../state/engine.tsx';
@@ -16,7 +17,7 @@ import {
 	useSpeechModels,
 	useSpeechSettings,
 } from './GenerateTranscriptDialog.tsx';
-import { runsOnText, speedText, WHISPER_LANGUAGES } from './model.ts';
+import { languageBlocker, runsOnText, speedText, WHISPER_LANGUAGES } from './model.ts';
 
 const PROVIDER_NAMES: Record<string, string> = {
 	cpu: 'CPU',
@@ -76,6 +77,7 @@ export function SpeechPreferencesPage() {
 			return next;
 		});
 	const autoModel = models?.find((m) => m.id === auto.model);
+	const autoBlocked = autoModel?.multilingual ? languageBlocker(autoModel, auto.language) : null;
 	const speech = (capabilities?.features as { speech?: { status: string; reason?: string } } | undefined)
 		?.speech;
 
@@ -182,8 +184,8 @@ export function SpeechPreferencesPage() {
 		<div className="flex flex-col gap-2" data-testid="prefs-speech">
 			<PrefGroup title="Speech to text" testId="prefs-speech-status">
 				<p className="text-pr-small text-pr-muted">
-					Transcripts are made on this computer with OpenAI Whisper (ONNX Runtime, on the GPU when it helps);
-					no audio leaves the machine. Models are downloaded once, on request.
+					Transcripts are made on this computer with NVIDIA Parakeet or OpenAI Whisper (ONNX Runtime); no
+					audio leaves the machine. Models are downloaded once, on request.
 				</p>
 				{speech && speech.status !== 'ready' ? (
 					<p className="text-pr-small text-pr-warning" role="alert">
@@ -260,9 +262,10 @@ export function SpeechPreferencesPage() {
 							))}
 						</ul>
 						<p className="text-pr-dim">
-							Accuracy: Standard decodes greedily (with temperature fallback); Best searches 5 beams and is
-							about 1.3–3× slower. With the GPU, the encoder runs there and the decoder on the CPU unless a
-							short measurement shows the GPU faster.
+							These settings are for Whisper models; Parakeet runs on the CPU and has one accuracy. Standard
+							decodes greedily (with temperature fallback); Best searches 5 beams and is about 1.3–3× slower.
+							With the GPU, the encoder runs there and the decoder on the CPU unless a short measurement shows
+							the GPU faster.
 						</p>
 					</div>
 				) : !probeError ? (
@@ -336,6 +339,11 @@ export function SpeechPreferencesPage() {
 				{auto.enabled && autoModel && !autoModel.installed ? (
 					<p className="pl-6 text-pr-small text-pr-warning">Download {autoModel.name} below to use it.</p>
 				) : null}
+				{auto.enabled && autoBlocked ? (
+					<p className="pl-6 text-pr-small text-pr-warning" role="alert">
+						{autoBlocked}
+					</p>
+				) : null}
 			</PrefGroup>
 			<PrefGroup title="Speech models" testId="prefs-speech-models">
 				{error ? (
@@ -362,7 +370,7 @@ export function SpeechPreferencesPage() {
 									</span>
 								) : null}
 								<span className="shrink-0 text-pr-small text-pr-muted">
-									{m.parameters} M · {m.multilingual ? '99 languages' : 'English'} ·{' '}
+									{m.parameters} M · {m.multilingual ? t('{0} languages', m.languages ?? 99) : 'English'} ·{' '}
 									{formatBytes(m.sizeBytes)}
 									{m.precision === 'fp16' ? ' · half precision (GPU)' : ''}
 									{m.default ? ' · default' : ''}

@@ -53,6 +53,9 @@ describe('when Fix Transcript can run (SC-081)', () => {
 		expect(
 			fixBlocker(inputs(), ['script'], 0, [{ id: 'm', installed: false }], { forRun: false }),
 		).toBeNull();
+		expect(fixBlocker(inputs(), ['script'], 0, [{ id: 'm', installed: true, engine: 'parakeet' }])).toMatch(
+			/needs a Whisper model/,
+		);
 		expect(fixBlocker(inputs(), ['script'], 0, null)).toBeNull();
 		expect(fixBlocker(inputs({ script: null }), ['glossary'], 2, ok)).toBeNull();
 	});

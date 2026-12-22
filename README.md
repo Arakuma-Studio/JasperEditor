@@ -731,8 +731,9 @@ schemas):
   each clip's In, on clip ids, `"$selection"` or a subtitle group, one undo step) `list_text_styles`
   `create_text_style` `apply_text_style` (apply / detach / reset) `update_text_style` `delete_text_style`
   (`docs/wp-notes/text-styles.md`).
-- Speech to text (local Whisper; GPU when it helps — `engine_status` shows the provider probe, `transcribe`
-  takes `device`, `accuracy` and a names `glossary` carried into every window): `list_speech_models`
+- Speech to text (local: Parakeet on the CPU by default, Whisper for other languages, translation and a names
+  `glossary`, on the GPU when it helps — `engine_status` shows the provider probe, `transcribe` takes `device` and
+  `accuracy`): `list_speech_models`
   `install_speech_model` `remove_speech_model` `transcribe` `get_transcript` (`docs/wp-notes/speech.md`) · personal
   glossary (names and words the recogniser gets wrong, the same list as Edit ▸ Preferences ▸ Transcription ▸ Glossary,
   shared by every project): `list_glossary` `save_glossary_entry` `remove_glossary_entry` (approval card)

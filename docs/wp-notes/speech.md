@@ -1,11 +1,11 @@
-# wp speech: local speech-to-text (Whisper), VAD word bounds, speaker labels
+# wp speech: local speech-to-text (Parakeet, Whisper), VAD word bounds, speaker labels
 
-Workstream `speech` of the parity program. Transcripts are made on the user's computer with OpenAI Whisper on ONNX
-Runtime, with word timestamps, language detection or a chosen language, translation to English and speaker labels.
+Workstream `speech` of the parity program. Transcripts are made on the user's computer with NVIDIA Parakeet (the default,
+§15) or OpenAI Whisper (§§1–14) on ONNX Runtime, with word timestamps, language detection or a chosen language, translation to English and speaker labels.
 They are written into the existing `TranscriptSchema` (one transcript per media, reused by every clip of it), so the
 captions workstream's Text panel, text-based editing and Create Captions work on them unchanged. Ported from
 FilmCraft `crates/speech` and OpenAI Whisper (records: `licenses/ported/speech.md`,
-`licenses/ported/speech-openai-whisper.md`).
+`licenses/ported/speech-openai-whisper.md`, `licenses/ported/parakeet-onnx-asr.md`).
 
 ## 1. Runtime decision
 
@@ -701,3 +701,59 @@ opts)`:
 Test: `apps/engine/test/speech-hidden-takes.test.ts` "kept spans (Rebuild from script)…" (fake decoder: only the kept
 take's words, chunked, no re-decode pass). Not measured with a real model here (no Whisper on this host): the speed is
 the `chunking: "vad"` figure of §11.3 over the kept audio only.
+
+## 15. Parakeet: the default model
+
+NVIDIA Parakeet TDT 0.6B v3 (CC BY 4.0), int8 ONNX by Ilya Stupakov, pinned in the catalogue (`engine: "parakeet"`,
+660 MB). It is a transducer: one encoder pass over the audio and a small step per token, where Whisper decodes 30 s
+windows with a language model. It runs in the same worker on the same ONNX Runtime (`worker/parakeet.ts`).
+
+**What it does not do.** 25 European languages; no translation, prompt, glossary, verbatim mode or accuracy setting;
+no reading scores (Fix Transcript); CPU only (ONNX Runtime's GPU providers do not run its int8 products).
+
+**Choice** (`SpeechService.checkModel`, `modelRefusal`). It is the recommended model on every computer. A request that
+names no model and asks for something it cannot do runs on an installed Whisper model, the recommended one first, and
+the result says why (`modelFallback`); with none installed the refusal names the one to download. A request that names
+Parakeet is refused instead. The Transcribe dialog leaves the default Parakeet unnamed, so speech in an unknown language
+can still go to Whisper. It remembers a model only when the user picks another than the default; models remembered by
+earlier builds are dropped once, because those builds also stored an untouched default.
+
+**Audio.** VAD chunks (`core/chunks.ts`), one pass, each decoded alone; a chunk over 30 s is split at its quietest frame.
+Then the wordless-voice net of §11.3. The hidden-take pass is Whisper's: a transducer writes a repeated phrase each time.
+
+**Word times.** A token's frame and duration (80 ms grid), refined against the audio like Whisper's. The first word after
+a pause comes ≈ 0.2 s early (median 0.20 s over 35 Spanish chunks, 0.24 s over 12 English sentences), so short ones lay
+in the silence and the guard dropped them (7 in 5 min); `settleInVoice` moves them onto the voice within 0.5 s.
+
+**Guard.** The energy mask only, never the voice analysis: that took quiet asides Whisper hears too, and Parakeet
+often finishes before the analysis, so the text depended on which came first. In the app, 2 min of speech: 226 → 230
+words clean, 158 → 198 under loud music. Music alone (2 min) and modulated noise (1 min) give 0 words.
+
+**Language.** The model does not report it. `core/language.ts` reads it from function words. A mean word confidence
+below 0.7 over ≥ 5 words means a language it does not know: Japanese, Mandarin, Cantonese, Korean and Hindi clips gave
+0.45–0.61; German, English, French and Spanish gave 0.88–0.99, music louder than the voice included. A Vietnamese clip
+gave no words, which reads as "no speech". A recording partly in an unknown language is judged as a whole.
+
+**CPUs without VNNI.** The int8 products overflow there in ONNX Runtime's default kernels and the text is garbage: on an
+emulated Haswell (qemu) a 24 s clip came out as three words, confidence 0.53. `session.x64quantprecision` selects the
+exact kernels: the same words as here but one, confidence 0.95 (0.95 with VNNI). Not timed on such a CPU.
+
+**Measured** (Ryzen 7 7700, 8 threads, CPU, shared host at load ≈ 4):
+
+| | Parakeet | Whisper large-v3-turbo |
+|---|---|---|
+| Private Spanish recording, first 5 min | 3.0–3.4 s + 2.8 s load | 153 s, 5.6 GB |
+| The whole recording (55 min) | 42 s with load, 1.4 GB | not run |
+| Word errors on 158 scripted words (retakes inflate both) | 24.1 % (38) | 24.7 % (39) |
+| LJ fixture (71.6 s) | WER 1.28 %, word bounds 19 ms mean, 40 ms max | §11 |
+
+On that recording Whisper wrote an outro nobody said, twice; Parakeet wrote none. Both misspell product names: Fix
+Transcript corrects them from the script or the glossary, and needs a Whisper model.
+
+**`origin`.** Its transcripts keep `origin: "whisper-local"` (local recognition) and name the model in `model`: a new
+enum value would need a schema bump and make the projects read-only in older builds.
+
+**Not run:** macOS, Windows, ARM, a real CPU without VNNI, and the 21 other languages.
+
+Tests: `speech-parakeet.test.ts` (worker, fake runtime), `speech-parakeet-choice.test.ts` (choice of model),
+`speech-model.e2e.test.ts` (real weights when installed).

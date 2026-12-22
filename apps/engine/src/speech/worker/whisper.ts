@@ -167,7 +167,8 @@ export type WhisperSegment = {
 	end: number;
 	text: string;
 	avgLogprob: number;
-	noSpeechProb: number;
+	/** Absent for models without a no-speech token (Parakeet). */
+	noSpeechProb?: number;
 	compressionRatio: number;
 	temperature: number;
 };

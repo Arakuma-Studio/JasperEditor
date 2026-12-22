@@ -135,7 +135,7 @@ class TranscriptionWatcher {
 		toast({
 			kind: 'success',
 			title: `Transcript of ${w.target.name} ready`,
-			detail: built.summary,
+			detail: res.modelFallback ? `${built.summary} · ${res.modelFallback.reason}` : built.summary,
 			source: 'engine',
 		});
 	}

@@ -214,6 +214,7 @@ type Fake = {
 	calls: SpeechScoreRequest[];
 	spanCalls?: SpanTranscriptionRequest[];
 	installed: boolean;
+	engine?: 'parakeet';
 	mode: 'ok' | 'block' | 'fail' | 'offline';
 	onScore?: (signal: AbortSignal) => void;
 };
@@ -222,7 +223,7 @@ const fake: Fake = { calls: [], installed: true, mode: 'ok' };
 const fakeSpeech = {
 	models: {
 		entries: [{ id: 'whisper-fake', multilingual: true }],
-		entry: (id: string) => (id === 'whisper-fake' ? { id, multilingual: true } : null),
+		entry: (id: string) => (id === 'whisper-fake' ? { id, multilingual: true, engine: fake.engine } : null),
 		defaultId: () => 'whisper-fake',
 		installed: async () => fake.installed,
 	},
@@ -345,6 +346,7 @@ beforeEach(() => {
 	fake.spanCalls = [];
 	delete fake.onScore;
 	fake.installed = true;
+	fake.engine = undefined;
 	fake.mode = 'ok';
 });
 
@@ -385,6 +387,11 @@ describe('transcript-fix route refusals', () => {
 		const { result } = await runFix(seed(), { mode: 'dryRun' });
 		expect(result.report.speech.model).toBeNull();
 		expect(result.report.speech.problem).toMatch(/speech model/);
+		// Parakeet writes transcripts but cannot score a reading
+		fake.installed = true;
+		fake.engine = 'parakeet';
+		r = await post(fixUrl(seed()), { mode: 'propose' });
+		expect(r.body).toContain('E_NO_SPEECH_MODEL');
 	});
 });
 

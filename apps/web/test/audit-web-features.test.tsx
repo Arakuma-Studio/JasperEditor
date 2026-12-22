@@ -130,7 +130,7 @@ describe('stored feature preferences', () => {
 			'jasper:speech-auto',
 			JSON.stringify({ enabled: 'false', model: {}, language: 'es' }),
 		);
-		expect(loadAuto()).toEqual({ enabled: false, model: 'whisper-base', language: 'es' });
+		expect(loadAuto()).toEqual({ enabled: false, model: 'parakeet-tdt-0.6b-v3', language: 'es' });
 		localStorage.setItem(
 			'jasper:speech-options',
 			JSON.stringify({ model: {}, speakerCount: 100, analysis: 'mix', replace: 'false' }),

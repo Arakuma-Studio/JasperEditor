@@ -53,7 +53,7 @@ import { normalizeGlossary } from './core/glossary.ts';
 import { CudaError, CudaProvider } from './cuda.ts';
 import { speechCommand } from './entry.ts';
 import type { SpanTranscriptionRequest, SpanTranscriptionResult } from './kept-spans.ts';
-import { type SpeechCatalogEntry, SpeechModelError, type SpeechModelStore } from './models.ts';
+import { modelRefusal, type SpeechCatalogEntry, SpeechModelError, type SpeechModelStore } from './models.ts';
 import {
 	bestGpu,
 	type DevicePlan,
@@ -79,6 +79,8 @@ const PROBE_TIMEOUT_MS = 60_000;
 
 type MediaInput = {
 	target: 'media';
+	/** The request named the model: it is never swapped for another. */
+	modelNamed?: boolean;
 	mediaKey: string;
 	streamIndex: number | null;
 	options: TranscribeOptions;
@@ -87,6 +89,7 @@ type MediaInput = {
 };
 type SequenceInput = {
 	target: 'sequence';
+	modelNamed?: boolean;
 	request: TranscribeSequenceRequest;
 	modelFallback?: SpeechModelFallback;
 };
@@ -432,6 +435,7 @@ export class SpeechService {
 			beamSize: s.accuracy === 'best' ? 5 : 1,
 			modelId: this.models.defaultId(),
 			calibrations,
+			cpuOnly: this.cpuOnly(this.models.defaultId()),
 		});
 		const providers = [...probe.providers];
 		for (const ex of policyExcluded(this.platform, this.arch))
@@ -454,14 +458,24 @@ export class SpeechService {
 		};
 	}
 
-	/** SG-021: the model recommended for this computer (sync: uses the cached probe; CPU rules without one). */
-	recommendation(): string | null {
+	private cpuOnly(modelId: string): boolean {
+		return this.models.entry(modelId)?.engine === 'parakeet';
+	}
+
+	/**
+	 * SG-021: the model recommended for this computer (sync: uses the cached probe; CPU rules without one). `whisper`:
+	 * among the Whisper models only, for what Parakeet cannot do.
+	 */
+	recommendation(whisper = false): string | null {
 		const m = this.machine();
 		const g = this.memProbe?.gpu ?? null;
 		const s = this.settingsCache;
 		// Processor: CPU → recommend for the CPU
 		const gpu = g && s?.processor !== 'cpu' ? { provider: g.provider, vramMb: g.vramMb } : null;
-		return recommendModel({ entries: this.models.entries, gpu, ramBytes: m.ramBytes, cores: m.cores });
+		const entries = whisper
+			? this.models.entries.filter((e) => e.engine !== 'parakeet')
+			: this.models.entries;
+		return recommendModel({ entries, gpu, ramBytes: m.ramBytes, cores: m.cores });
 	}
 
 	async features(): Promise<NonNullable<M2Features['speech']>> {
@@ -485,6 +499,7 @@ export class SpeechService {
 				beamSize: s.accuracy === 'best' ? 5 : 1,
 				modelId: this.models.defaultId(),
 				calibrations: await this.state.calibrations(),
+				cpuOnly: this.cpuOnly(this.models.defaultId()),
 			});
 			chosen = { encoder: plan.encoder, decoder: plan.calibrate ? 'cpu' : plan.decoder };
 		}
@@ -524,10 +539,13 @@ export class SpeechService {
 				beamSize: s.accuracy === 'best' ? 5 : 1,
 				modelId: m.id,
 				calibrations,
+				cpuOnly: this.cpuOnly(m.id),
 			});
 			const decoder = plan.calibrate ? 'cpu' : plan.decoder;
+			// Parakeet has one way of decoding
+			const accuracy = e.engine === 'parakeet' ? 'standard' : s.accuracy;
 			const meas = measurements.find(
-				(x) => x.modelId === m.id && x.encoder === plan.encoder && x.accuracy === s.accuracy,
+				(x) => x.modelId === m.id && x.encoder === plan.encoder && x.accuracy === accuracy,
 			);
 			const rtf =
 				meas?.rtf ??
@@ -536,7 +554,7 @@ export class SpeechService {
 					parameters: e.parameters,
 					precision: e.precision ?? 'fp32',
 					encoder: plan.encoder,
-					accuracy: s.accuracy,
+					accuracy,
 					threads,
 				});
 			return {
@@ -551,7 +569,7 @@ export class SpeechService {
 					minutesPer10Min: Math.round(rtf * 100) / 10,
 					basis: meas ? 'measured' : 'estimated',
 					...(meas ? { at: meas.at } : {}),
-					accuracy: s.accuracy,
+					accuracy,
 				},
 			};
 		});
@@ -621,42 +639,57 @@ export class SpeechService {
 	// ---------------------------------------------------------------- jobs
 
 	/**
-	 * Validates the model choice (sync errors become HTTP 4xx). A model the caller named must be installed; when the
-	 * caller named none and the default is not installed, the best installed model that fits is used instead
-	 * (`SpeechModelStore.fallbackFor`) and reported as `fallback`.
+	 * Validates the model choice (sync errors become HTTP 4xx). A model the caller named must be able to do the request
+	 * and be installed. When the caller named none, the default is swapped for the best installed model that can
+	 * (`alternative`) if it is not installed or cannot do the request, and the swap is reported as `fallback`.
 	 */
-	private async checkModel(o: TranscribeOptions): Promise<{ id: string; fallback?: SpeechModelFallback }> {
+	private async checkModel(
+		o: TranscribeOptions,
+		scoring = false,
+	): Promise<{ id: string; fallback?: SpeechModelFallback }> {
 		const id = o.model ?? this.models.defaultId();
-		const e = this.models.entry(id);
+		let e = this.models.entry(id);
 		if (!e) throw new JobError('SPEECH_MODEL_UNKNOWN', `Unknown speech model ${id}`, false);
-		if (o.task === 'translate' && !e.multilingual)
-			throw new JobError('INVALID_SPEC', `${e.name} is English-only and cannot translate`, false);
-		if (o.language && o.language !== 'auto' && !e.multilingual && o.language !== 'en')
-			throw new JobError(
-				'INVALID_SPEC',
-				`${e.name} is English-only; choose a multilingual model for "${o.language}"`,
-				false,
-			);
-		if (await this.models.installed(e)) return { id };
+		const refusal = modelRefusal(e, o, scoring);
+		if (refusal && o.model) throw new JobError('INVALID_SPEC', refusal, false);
+		if (!refusal && (await this.models.installed(e))) return { id };
 		if (!o.model) {
-			// an English-only model only for English speech; translation needs a multilingual one
-			const fits = (x: SpeechCatalogEntry) =>
-				x.multilingual || (o.language === 'en' && o.task !== 'translate');
-			const alt = await this.models.fallbackFor(id, fits);
+			const alt = await this.alternative(id, o, scoring);
 			if (alt)
 				return {
 					id: alt.id,
 					fallback: {
 						requested: id,
-						reason: `the default model ${e.name} is not downloaded; used ${alt.name}, the best installed one`,
+						reason: refusal
+							? `${refusal}; used ${alt.name}`
+							: `the default model ${e.name} is not downloaded; used ${alt.name}, the best installed one`,
 					},
 				};
+			if (refusal) {
+				// name the model to download: the default cannot do this
+				const whisper = this.models.entry(this.recommendation(true) ?? '');
+				if (!whisper || modelRefusal(whisper, o, scoring)) throw new JobError('INVALID_SPEC', refusal, false);
+				e = whisper;
+			}
 		}
 		throw new JobError(
 			'SPEECH_MODEL_NOT_INSTALLED',
-			`The speech model ${e.name} is not downloaded. Download it in Preferences ▸ Transcription (or install_speech_model).`,
+			`${refusal ? `${refusal}. ` : ''}The speech model ${e.name} is not downloaded. Download it in Preferences ▸ Transcription (or install_speech_model).`,
 			false,
 		);
+	}
+
+	/** The best installed model other than `id` that can do the request: the recommended Whisper model first. */
+	private async alternative(
+		id: string,
+		o: TranscribeOptions,
+		scoring = false,
+	): Promise<SpeechCatalogEntry | null> {
+		const fits = (x: SpeechCatalogEntry) => x.id !== id && !modelRefusal(x, o, scoring);
+		const whisper = this.recommendation(true);
+		const e = whisper ? this.models.entry(whisper) : null;
+		if (e && fits(e) && (await this.models.installed(e))) return e;
+		return this.models.fallbackFor(whisper ?? id, fits);
 	}
 
 	private audioStreamOf(record: MediaRecord, streamIndex: number | undefined): number {
@@ -679,6 +712,7 @@ export class SpeechService {
 		const duration = Number((record.probe as { duration?: unknown }).duration);
 		const input: MediaInput = {
 			target: 'media',
+			...(req.model ? { modelNamed: true } : {}),
 			mediaKey,
 			streamIndex: stream,
 			options,
@@ -724,6 +758,7 @@ export class SpeechService {
 			dedupeKey: `transcribe-seq:${req.sequenceId}:${mixFingerprint(planned.document, planned.sequenceId)}:${planned.range.start}-${planned.range.end}:${hashOf(pickOptions(request))}`,
 			input: {
 				target: 'sequence',
+				...(req.model ? { modelNamed: true } : {}),
 				request,
 				...(fallback ? { modelFallback: fallback } : {}),
 			} satisfies SequenceInput,
@@ -753,14 +788,19 @@ export class SpeechService {
 	}
 
 	/** Accuracy, beam and device request of a job (job options over the Transcription preferences). */
-	private async decodingOf(o: TranscribeOptions): Promise<{
+	private async decodingOf(
+		o: TranscribeOptions,
+		entry?: SpeechCatalogEntry,
+	): Promise<{
 		accuracy: 'standard' | 'best';
 		beamSize: number;
 		request: 'auto' | 'cpu' | 'gpu';
 	}> {
 		const s = await this.settings();
-		const accuracy = o.accuracy ?? s.accuracy;
-		const beamSize = o.beamSize ?? (accuracy === 'best' ? 5 : 1);
+		// Parakeet has one way of decoding
+		const single = entry?.engine === 'parakeet';
+		const accuracy = single ? 'standard' : (o.accuracy ?? s.accuracy);
+		const beamSize = single ? 1 : (o.beamSize ?? (accuracy === 'best' ? 5 : 1));
 		const request = o.device && o.device !== 'auto' ? o.device : s.processor;
 		return { accuracy, beamSize, request };
 	}
@@ -770,7 +810,8 @@ export class SpeechService {
 		request: 'auto' | 'cpu' | 'gpu',
 		beamSize: number,
 	): Promise<{ plan: DevicePlan; env: Record<string, string>; gpuName: string | null }> {
-		const probe = request === 'cpu' ? null : await this.probe().catch(() => null);
+		const cpuOnly = this.cpuOnly(modelId);
+		const probe = request === 'cpu' || cpuOnly ? null : await this.probe().catch(() => null);
 		const plan = planDevices({
 			providers: probe?.providers ?? [{ id: 'cpu', available: true }],
 			order: gpuCandidates(this.platform, this.arch),
@@ -778,17 +819,23 @@ export class SpeechService {
 			beamSize,
 			modelId,
 			calibrations: await this.state.calibrations(),
+			cpuOnly,
 		});
-		if (probe === null && request === 'gpu') plan.unavailableReason = 'the provider probe failed';
+		if (probe === null && request === 'gpu' && !cpuOnly) plan.unavailableReason = 'the provider probe failed';
 		const usesCuda = [plan.encoder, plan.decoder, plan.calibrate].includes('cuda');
 		const env = usesCuda ? ((await this.cudaUse(await this.settings())).env ?? {}) : {};
 		return { plan, env, gpuName: probe?.gpu?.name ?? null };
 	}
 
-	private async run(ctx: JobContext): Promise<TranscriptionResult> {
+	/** `swap`: another model than the submitted one, chosen while running (the speech is in no language it knows). */
+	private async run(
+		ctx: JobContext,
+		swap?: { id: string; fallback: SpeechModelFallback },
+	): Promise<TranscriptionResult> {
 		const input = ctx.input as MediaInput | SequenceInput;
 		const options = input.target === 'media' ? input.options : pickOptions(input.request);
-		const modelId = options.model ?? this.models.defaultId();
+		const modelId = swap?.id ?? options.model ?? this.models.defaultId();
+		const modelFallback = swap?.fallback ?? input.modelFallback;
 		let modelDir: string;
 		let entry: SpeechCatalogEntry;
 		try {
@@ -802,7 +849,7 @@ export class SpeechService {
 		const ffmpeg = this.core.ffmpeg.bins.ffmpeg;
 		if (!ffmpeg) throw new JobError('BINARY_MISSING', 'ffmpeg was not found', false);
 		const scratch = await ctx.scratchDir();
-		const { accuracy, beamSize, request } = await this.decodingOf(options);
+		const { accuracy, beamSize, request } = await this.decodingOf(options, entry);
 		ctx.progress(0, { stage: 'Choosing the processor' });
 		const { plan, env, gpuName } = await this.devicePlan(modelId, request, beamSize);
 		const threads = Math.max(1, Math.min(ctx.slots, this.threads()));
@@ -868,6 +915,7 @@ export class SpeechService {
 		const spec: SpeechJobSpec = {
 			modelDir,
 			modelId,
+			engine: entry.engine ?? 'whisper',
 			input: source,
 			...specOptions(options),
 			beamSize,
@@ -901,6 +949,19 @@ export class SpeechService {
 			trackChild: (c) => ctx.trackChild(c),
 		};
 		let run = await this.runWorker<SpeechJobOutput>(host, 'transcribe', spec, scratch, span, env, gpuName);
+		if (!run.out && run.code === 'SPEECH_LANGUAGE_UNSUPPORTED') {
+			const reason = run.error ?? `the speech is in no language ${entry.name} knows`;
+			const alt = input.modelNamed || swap ? null : await this.alternative(modelId, options);
+			if (!alt) throw new JobError('SPEECH_LANGUAGE_UNSUPPORTED', reason, false);
+			ctx.log(`${reason} Running again with ${alt.name}.`);
+			return this.run(ctx, {
+				id: alt.id,
+				fallback: {
+					requested: modelId,
+					reason: `the speech is in no language ${entry.name} knows; used ${alt.name}`,
+				},
+			});
+		}
 		if (!run.out) {
 			// SG-003: a GPU failure the worker could not handle itself (it crashed, or failed before its own CPU
 			// retry) → the job once more on the CPU; the original error when that fails too
@@ -946,7 +1007,7 @@ export class SpeechService {
 		return {
 			target,
 			model: modelId,
-			...(input.modelFallback ? { modelFallback: input.modelFallback } : {}),
+			...(modelFallback ? { modelFallback } : {}),
 			language: out.language,
 			languageProbability: out.languageProbability,
 			task: out.task,
@@ -964,7 +1025,7 @@ export class SpeechService {
 				end: s.end + offsetSec,
 				text: s.text,
 				avgLogprob: s.avgLogprob,
-				noSpeechProb: s.noSpeechProb,
+				...(s.noSpeechProb !== undefined ? { noSpeechProb: s.noSpeechProb } : {}),
 				compressionRatio: s.compressionRatio,
 				temperature: s.temperature,
 			})),
@@ -1048,10 +1109,10 @@ export class SpeechService {
 		const record = this.core.registry.get(req.mediaId);
 		if (!record) throw new JobError('ASSET_NOT_FOUND', 'Unknown media key', false);
 		const stream = this.audioStreamOf(record, req.streamIndex);
-		const { id: modelId } = await this.checkModel({
-			...(req.model ? { model: req.model } : {}),
-			language: req.language,
-		});
+		const { id: modelId } = await this.checkModel(
+			{ ...(req.model ? { model: req.model } : {}), language: req.language },
+			true,
+		);
 		let modelDir: string;
 		let entry: SpeechCatalogEntry;
 		try {
@@ -1254,10 +1315,10 @@ export class SpeechService {
 		if (!file) throw new JobError('MEDIA_OFFLINE', 'The media file is not available on the engine', false);
 		const ffmpeg = this.core.ffmpeg.bins.ffmpeg;
 		if (!ffmpeg) throw new JobError('BINARY_MISSING', 'ffmpeg was not found', false);
-		const { beamSize, request: processor } = await this.decodingOf({
-			accuracy: req.accuracy ?? 'best',
-			...(req.device ? { device: req.device } : {}),
-		});
+		const { beamSize, request: processor } = await this.decodingOf(
+			{ accuracy: req.accuracy ?? 'best', ...(req.device ? { device: req.device } : {}) },
+			entry,
+		);
 		const { plan, env, gpuName } = await this.devicePlan(modelId, processor, beamSize);
 		const threads = Math.max(1, Math.min(opts.threads ?? this.threads(), this.threads()));
 		const owned = !opts.scratchDir;
@@ -1276,6 +1337,7 @@ export class SpeechService {
 			const spec: SpeechJobSpec = {
 				modelDir,
 				modelId,
+				engine: entry.engine ?? 'whisper',
 				input: { path: file, ffmpeg, stream },
 				language: language ?? null,
 				task: 'transcribe',

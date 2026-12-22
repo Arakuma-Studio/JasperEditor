@@ -89,9 +89,16 @@ export function planDevices(opts: {
 	beamSize: number;
 	modelId: string;
 	calibrations: readonly StoredCalibration[];
+	/** The model has no GPU kernels (Parakeet's int8 weights). */
+	cpuOnly?: boolean;
 }): DevicePlan {
-	if (opts.request === 'cpu')
-		return { encoder: 'cpu', decoder: 'cpu', calibrate: null, unavailableReason: null };
+	if (opts.request === 'cpu' || opts.cpuOnly)
+		return {
+			encoder: 'cpu',
+			decoder: 'cpu',
+			calibrate: null,
+			unavailableReason: opts.request === 'gpu' ? 'this model runs on the CPU only' : null,
+		};
 	const gpu = bestGpu(opts.providers, opts.order);
 	if (!gpu) {
 		const reasons = opts.order
@@ -127,20 +134,28 @@ export function deviceLabel(p: { encoder: ProviderId; decoder: ProviderId }, gpu
 }
 
 export type RecommendInput = {
-	entries: ReadonlyArray<{ id: string; recommend?: 'turbo-fp16' | 'turbo' | 'small'; default?: boolean }>;
+	entries: ReadonlyArray<{
+		id: string;
+		recommend?: 'parakeet' | 'turbo-fp16' | 'turbo' | 'small';
+		default?: boolean;
+	}>;
 	gpu: { provider: ProviderId; vramMb: number | null } | null;
 	ramBytes: number;
 	cores: number;
 };
 
 /**
- * SG-021 "Recommended for this computer": a usable GPU → turbo; CPU only with ≥ 16 GB of memory and ≥ 8 cores →
+ * SG-021 "Recommended for this computer": Parakeet when the entries hold it (on a CPU it is faster than Whisper on a
+ * GPU, at Whisper turbo's accuracy; wp-note §15). Among Whisper models: a usable GPU → turbo; CPU only with ≥ 16 GB of memory and ≥ 8 cores →
  * turbo (fp32); else small. Half precision only on CUDA with ≥ 6 GB of VRAM: there the decoder can run on the GPU
  * too; with WebGPU the decoder stays on the CPU, where fp16 weights run 2–4× slower (measured, spec 16 §0), so
  * WebGPU gets fp32 (deviation from the spec's "CUDA/WebGPU", recorded in the wp-note).
  */
 export function recommendModel(r: RecommendInput): string | null {
-	const tier = (t: 'turbo-fp16' | 'turbo' | 'small') => r.entries.find((e) => e.recommend === t)?.id ?? null;
+	const tier = (t: 'parakeet' | 'turbo-fp16' | 'turbo' | 'small') =>
+		r.entries.find((e) => e.recommend === t)?.id ?? null;
+	const parakeet = tier('parakeet');
+	if (parakeet) return parakeet;
 	const GB = 1024 ** 3;
 	let pick: string | null = null;
 	if (r.gpu) {
@@ -157,6 +172,8 @@ export function recommendModel(r: RecommendInput): string | null {
  * 0.454; tiny/base scaled from the M4 Max ratios — estimates) and the greedy/beam ratios measured there.
  */
 const CPU_RTF_BEAM5: Array<[test: (id: string, params: number) => boolean, rtf: number, greedy: number]> = [
+	// measured 0.011–0.014 on a Ryzen 7 7700 (wp-note §15); doubled for slower computers (estimate). One decoding mode
+	[(id) => id.includes('parakeet'), 0.025, 1],
 	[(id) => id.includes('turbo'), 0.454, 0.78],
 	[(_id, p) => p >= 200, 0.467, 0.4],
 	[(_id, p) => p >= 60, 0.2, 0.45],
@@ -169,7 +186,7 @@ const GPU_FACTOR: Partial<Record<ProviderId, number>> = { webgpu: 0.84, cuda: 0.
 export function estimateRtf(o: {
 	modelId: string;
 	parameters: number;
-	precision?: 'fp32' | 'fp16';
+	precision?: 'fp32' | 'fp16' | 'int8';
 	encoder: ProviderId;
 	accuracy: 'standard' | 'best';
 	threads: number;

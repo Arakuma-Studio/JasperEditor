@@ -116,13 +116,13 @@ export type SpeechInput = {
 	threshold: number;
 	/** 1 = speech (or breath) per 10 ms frame. */
 	mask: Uint8Array;
-	/** Log-mel frames of the audio + 30 s of zeros (Whisper framing). */
+	/** Log-mel frames of the audio + 30 s of zeros (Whisper framing); empty when opened with 0 bands. */
 	mel: MelFrames;
 	/** The samples (speaker labelling); throws when they were not kept. */
 	audio(): Promise<Float32Array>;
 	/**
-	 * Samples [start, end) when they were kept (an in-memory clip, or ranges named by `keepRanges` while decoding:
-	 * spec 17 SC-030 muted gaps), else null.
+	 * Samples [start, end) when they were kept (an in-memory clip, the scratch file of `keepAudio`, or ranges named by
+	 * `keepRanges` while decoding: spec 17 SC-030 muted gaps), else null.
 	 */
 	samplesIn?(start: number, end: number): Float32Array | null;
 	dispose(): void;
@@ -146,7 +146,8 @@ export function mergeRanges(ranges: ReadonlyArray<readonly [number, number]>): A
 /** Accumulates the input chunk by chunk. */
 export class InputBuilder {
 	private readonly mel: MelFrames;
-	private readonly stream: LogMelStream;
+	/** Null with 0 bands (a model with its own front end). */
+	private readonly stream: LogMelStream | null;
 	/** Samples pushed so far. */
 	get sampleCount(): number {
 		return this.samples;
@@ -174,7 +175,7 @@ export class InputBuilder {
 		} = {},
 	) {
 		this.mel = new MelFrames(nMels, () => this.scratchDir(), opts.memoryBytes);
-		this.stream = new LogMelStream(nMels, (row) => this.mel.append(row));
+		this.stream = nMels > 0 ? new LogMelStream(nMels, (row) => this.mel.append(row)) : null;
 		this.snippets = mergeRanges(opts.keepRanges ?? []).map(([a, b]) => ({
 			start: a,
 			data: new Float32Array(b - a),
@@ -209,7 +210,7 @@ export class InputBuilder {
 
 	push(chunk: Float32Array): void {
 		if (!chunk.length) return;
-		this.stream.push(chunk);
+		this.stream?.push(chunk);
 		if (this.snippets.length) this.keepSnippets(chunk, this.samples);
 		for (let i = 0; i < chunk.length; i++) {
 			const v = chunk[i];
@@ -241,8 +242,7 @@ export class InputBuilder {
 	/** Ends the audio (pads Whisper's 30 s) and returns the input. */
 	finish(memoryAudio?: Float32Array): SpeechInput {
 		if (this.accN > 0) this.flushDb();
-		const { max } = this.stream.end(PAD_SAMPLES);
-		this.mel.max = max;
+		if (this.stream) this.mel.max = this.stream.end(PAD_SAMPLES).max;
 		const db = this.db.slice(0, this.dbFrames);
 		const threshold = vadThreshold(db);
 		const mask = voicedMask(db, threshold);
@@ -255,6 +255,7 @@ export class InputBuilder {
 		const audioFile = this.audioFile;
 		const mel = this.mel;
 		const dir = this.dir;
+		let readFd: number | null = null;
 		return {
 			samples,
 			db,
@@ -267,7 +268,16 @@ export class InputBuilder {
 				for (const sn of this.snippets)
 					if (start >= sn.start && end <= sn.start + sn.data.length)
 						return sn.data.subarray(start - sn.start, end - sn.start);
-				return null;
+				if (!audioFile || end > samples) return null;
+				readFd ??= openSync(audioFile, 'r');
+				const out = new Float32Array(end - start);
+				const view = new Uint8Array(out.buffer);
+				for (let got = 0; got < view.length; ) {
+					const n = readSync(readFd, view, got, view.length - got, start * 4 + got);
+					if (n <= 0) return null;
+					got += n;
+				}
+				return out;
 			},
 			audio: async () => {
 				if (this.kept) return this.kept;
@@ -277,6 +287,8 @@ export class InputBuilder {
 			},
 			dispose: () => {
 				mel.dispose();
+				if (readFd !== null) closeSync(readFd);
+				readFd = null;
 				if (audioFile) rmSync(audioFile, { force: true });
 				if (dir) rmSync(dir, { recursive: true, force: true });
 			},

@@ -21,7 +21,7 @@ import { defaultOptions, hasAudio, requestOptions } from './model.ts';
 
 const AutoTranscribeSchema = z.object({
 	enabled: z.boolean().catch(false),
-	model: z.string().min(1).catch('whisper-base'),
+	model: z.string().min(1).catch('parakeet-tdt-0.6b-v3'),
 	language: z.string().min(1).catch('auto'),
 });
 export type AutoTranscribe = z.infer<typeof AutoTranscribeSchema>;
@@ -117,7 +117,7 @@ export function AutoTranscribeHost({ session }: Pick<ProgramOverlayHostProps, 's
 					});
 					return;
 				}
-				const options = requestOptions({ ...defaultOptions(m.id), language: auto.language }, m.multilingual);
+				const options = requestOptions({ ...defaultOptions(m.id), language: auto.language }, m);
 				await transcribeMedia({ engine: client, session, mediaIds: ids, options, replace: false });
 			})().catch((error) =>
 				toast({ kind: 'error', title: 'Automatic transcription failed', detail: errorText(error) }),

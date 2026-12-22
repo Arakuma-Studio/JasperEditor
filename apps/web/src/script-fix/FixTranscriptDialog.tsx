@@ -42,6 +42,7 @@ import {
 	pct,
 	requestSources,
 	type SpeechModelLite,
+	scoringModelBlocker,
 	scriptSummary,
 	scriptSummaryText,
 	skipReasonsText,
@@ -110,7 +111,12 @@ function useSpeechModelList(engine: FixDialogEngine | null): {
 					models: Array.isArray(list)
 						? list
 								.filter((m): m is SpeechModelLite => !!m && typeof (m as SpeechModelLite).id === 'string')
-								.map((m) => ({ id: m.id, installed: !!m.installed, multilingual: !!m.multilingual }))
+								.map((m) => ({
+									id: m.id,
+									installed: !!m.installed,
+									multilingual: !!m.multilingual,
+									...(m.engine ? { engine: m.engine } : {}),
+								}))
 						: [],
 					error: null,
 				});
@@ -253,9 +259,7 @@ export function FixTranscriptDialog(props: HostedDialogProps<FixTranscriptDialog
 					? t('The sequence has no transcript yet: generate or import one in Text ▸ Transcript first')
 					: !inputs.script
 						? t('Attach the video script (Script…) first: the rebuild writes from it')
-						: models && !models.some((m) => m.installed)
-							? t('No speech model is installed: download one in Preferences ▸ Transcription')
-							: null;
+						: scoringModelBlocker(models);
 	const request = useMemo(
 		() =>
 			settings && inputs

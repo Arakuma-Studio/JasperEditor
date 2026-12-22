@@ -21,13 +21,13 @@
     "+audio": 18907,
     "+sound": 20869,
     "+sound-design": 40231,
-    "+transcript": 35670,
+    "+transcript": 35665,
     "+captions": 25857,
     "+review": 3188,
     "+automation": 27494,
     "+export": 13017,
     "+ui": 13941,
-    "all": 509017
+    "all": 509012
   },
   "tool": 10493
 }

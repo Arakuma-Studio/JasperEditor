@@ -1,5 +1,6 @@
-// One transcription, in-process: decode (streamed) → Whisper → wordless voiced spans decoded again → windows around
-// stretched words, short wordless voice and garbled words decoded again (hidden takes) → word-bound repair (pauses, voice) →
+// One transcription, in-process: decode (streamed) → Whisper (or Parakeet over VAD chunks) → wordless voiced spans
+// decoded again → windows around stretched words, short wordless voice and garbled words decoded again (hidden takes,
+// Whisper only) → word-bound repair (pauses, voice) →
 // hallucination guards → VAD tightening → speakers. Used by the `jasper-speech` child process (cli.ts) and by tests.
 //
 // Execution providers (spec 16 SG-002/SG-003): the job spec says which provider each model part uses (the engine
@@ -31,6 +32,7 @@ import {
 	wordlessVoicedSpans,
 } from '../core/gaps.ts';
 import { knownPhraseRuns, phraseOverNonSpeech } from '../core/hallucination.ts';
+import { identifyLanguage } from '../core/language.ts';
 import { SAMPLE_RATE } from '../core/mel.ts';
 import {
 	amidVoice,
@@ -44,6 +46,7 @@ import {
 	voicedFraction,
 } from '../core/vad.ts';
 import { CancelledError, decodeToInput, inputFromSamples, type SpeechInput } from './audio.ts';
+import { ParakeetModel } from './parakeet.ts';
 import {
 	type GlossaryGuard,
 	type LoadOptions,
@@ -65,6 +68,8 @@ export type SpeechDevicePlan = {
 export type SpeechJobSpec = {
 	modelDir: string;
 	modelId: string;
+	/** Which recogniser reads `modelDir` (default Whisper). */
+	engine?: 'whisper' | 'parakeet';
 	/** Audio source: decoded with ffmpeg (`stream` = absolute stream index; default the first audio stream). */
 	input: { path: string; stream?: number; ffmpeg: string } | { f32: string };
 	language?: string | null;
@@ -372,6 +377,24 @@ export type RunOptions = {
 
 const isGpu = (p: ProviderId) => p !== 'cpu';
 
+/**
+ * Parakeet's mean word confidence below which the speech is in a language it does not know: measured ≤ 0.61 on seven
+ * clips in six such languages and ≥ 0.87 on its own languages, under music as loud as the voice too (speech.md §15).
+ */
+const UNKNOWN_LANGUAGE_CONFIDENCE = 0.7;
+/** Fewer words than this do not show it. */
+const UNKNOWN_LANGUAGE_WORDS = 5;
+
+/** What recognition uses of a model: Whisper's or Parakeet's. */
+type Recogniser = {
+	readonly providers: { encoder: ProviderId; decoder: ProviderId };
+	readonly fallbacks: ReadonlyArray<{ part: 'encoder' | 'decoder'; from: ProviderId; reason: string }>;
+	readonly calibration: WhisperModel['calibration'];
+	readonly multilingual: boolean;
+	transcribe(input: SpeechInput, opts: WhisperOptions): Promise<WhisperResult>;
+	release(): Promise<void>;
+};
+
 /** What loading a model needs (transcription and scoring specs). */
 type ModelSpec = {
 	modelDir: string;
@@ -385,11 +408,12 @@ type ModelSpec = {
  * error during `use` runs it once more with a CPU-only model, and when that fails too the original error is thrown.
  * Cancellation and refusals (`SpeechRefusal`) are never retried. The model is released after each attempt.
  */
-export async function withDeviceFallback<T>(
+export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>(
 	spec: ModelSpec,
 	opts: Pick<RunOptions, 'onProgress' | 'onDevice' | 'signal' | 'ort' | 'onLog'>,
-	use: (model: WhisperModel) => Promise<T>,
+	use: (model: M) => Promise<T>,
 	progressAt = 0.02,
+	load: (dir: string, opts: LoadOptions) => Promise<Recogniser> = WhisperModel.load,
 ): Promise<{
 	value: T;
 	providers: { encoder: ProviderId; decoder: ProviderId };
@@ -406,7 +430,7 @@ export async function withDeviceFallback<T>(
 	const attempt = async (p: SpeechDevicePlan, n: number) => {
 		const tl = Date.now();
 		opts.onProgress?.(progressAt, 'Loading the model');
-		const model = await WhisperModel.load(spec.modelDir, {
+		const model = (await load(spec.modelDir, {
 			threads,
 			encoder: p.encoder,
 			decoder: p.decoder,
@@ -414,7 +438,7 @@ export async function withDeviceFallback<T>(
 			...(opts.ort ? { ort: opts.ort } : {}),
 			...(spec.files?.encoder ? { encoderFile: spec.files.encoder } : {}),
 			...(spec.files?.decoder ? { decoderFile: spec.files.decoder } : {}),
-		});
+		})) as M;
 		loadMs += Date.now() - tl;
 		try {
 			for (const f of model.fallbacks)
@@ -511,8 +535,10 @@ export async function openInput(
 export async function runSpeechJob(spec: SpeechJobSpec, opts: RunOptions = {}): Promise<SpeechJobOutput> {
 	const t0 = Date.now();
 	opts.onProgress?.(0, 'Decoding audio');
-	const cfg = WhisperModel.readConfig(spec.modelDir);
-	const input = await openInput(spec, cfg.num_mel_bins, opts, !!spec.speakers?.enabled);
+	// Parakeet has its own front end and reads the samples of each chunk
+	const parakeet = spec.engine === 'parakeet';
+	const bands = parakeet ? 0 : WhisperModel.readConfig(spec.modelDir).num_mel_bins;
+	const input = await openInput(spec, bands, opts, parakeet || !!spec.speakers?.enabled);
 	try {
 		return await recognise(spec, input, opts, t0);
 	} finally {
@@ -562,7 +588,7 @@ class ExtraDecodes {
  * order, never over an existing word). A decoder failure is thrown (the job fails or runs again on the CPU).
  */
 async function recoverWordlessSpans(
-	model: Pick<WhisperModel, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe'>,
 	input: SpeechInput,
 	r: WhisperResult,
 	mask: SpeechMask,
@@ -601,7 +627,7 @@ async function recoverWordlessSpans(
  * `GAP_MAX_SPANS` decodes. A decoder failure is thrown.
  */
 async function recoverReplaced(
-	model: Pick<WhisperModel, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe'>,
 	input: SpeechInput,
 	r: WhisperResult,
 	mask: SpeechMask,
@@ -688,7 +714,7 @@ function mergeRecovered(a: RecoveredReport | null, b: RecoveredReport | null): R
  * judged by the same rule. A decoder failure is thrown.
  */
 async function redecodeSuspects(
-	model: Pick<WhisperModel, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe'>,
 	input: SpeechInput,
 	r: WhisperResult,
 	mask: SpeechMask,
@@ -777,22 +803,25 @@ async function redecodeSuspects(
 	return { result: extra.result(r, words), report };
 }
 
+type ChunkOptions = WhisperOptions & { singlePass?: boolean };
+
 /**
  * `chunking: "vad"` (`core/chunks.ts`): decodes the chunks of `mask` (within `range`, frames; default all) each alone
  * without the previous text (the language detected on the first chunk when not given), then the shifted chunks, and
  * takes the shifted pass's words in each merge zone where it has at least as many (with its segments there).
+ * `opts.singlePass` (Parakeet, which writes restarts and drops no words at a pause) leaves the shifted pass out.
  * Progress `onProgress(0…1)`.
  */
 async function transcribeChunked(
-	model: Pick<WhisperModel, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe'>,
 	input: SpeechInput,
 	mask: SpeechMask,
-	opts: WhisperOptions,
+	opts: ChunkOptions,
 	onProgress: (f: number) => void,
 	range?: Chunk,
 ): Promise<{ result: WhisperResult; report: ChunkedReport }> {
 	const first = vadChunks(mask, range);
-	const shifted = shiftedChunks(mask, first, range);
+	const shifted = opts.singlePass ? [] : shiftedChunks(mask, first, range);
 	const total = first.length + shifted.length;
 	let language = opts.language ?? null;
 	const results: WhisperResult[] = [];
@@ -863,10 +892,10 @@ async function transcribeChunked(
  * detected on the first range that has voice and kept for the others; the words whose midpoint lies inside their range.
  */
 async function transcribeSpans(
-	model: Pick<WhisperModel, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe'>,
 	input: SpeechInput,
 	spans: ReadonlyArray<{ start: number; end: number }>,
-	opts: WhisperOptions,
+	opts: ChunkOptions,
 	onProgress: (f: number) => void,
 ): Promise<{ result: WhisperResult; report: ChunkedReport }> {
 	const ranges = spans
@@ -940,7 +969,8 @@ async function recognise(
 	t0: number,
 ): Promise<SpeechJobOutput> {
 	const t1 = Date.now();
-	const options: WhisperOptions = {
+	const parakeet = spec.engine === 'parakeet';
+	const options: ChunkOptions = {
 		language: spec.language ?? null,
 		task: spec.task ?? 'transcribe',
 		beamSize: spec.beamSize ?? 1,
@@ -948,19 +978,24 @@ async function recognise(
 		...(spec.initialPrompt ? { initialPrompt: spec.initialPrompt } : {}),
 		...(spec.glossary?.length ? { glossary: spec.glossary } : {}),
 		...(spec.conditionOnPreviousText === false ? { conditionOnPreviousText: false } : {}),
+		...(parakeet ? { singlePass: true } : {}),
 		signal: opts.signal,
 	};
-	const ran = await withDeviceFallback(spec, opts, async (model) => {
+	// what guards against Whisper's inventions takes quiet asides from Parakeet, which writes nothing over music or noise;
+	// and it finishes before or after the analysis by chance
+	const voiceMask = async (x: SpeechInput) =>
+		spec.voiceAnalysis && !parakeet ? await voiceAnalysisMask(spec.voiceAnalysis, x.db.length) : null;
+	const recogniseWith = async (model: Recogniser) => {
 		let chunked: ChunkedReport | null = null;
 		let first: WhisperResult;
 		if (spec.spans?.length) {
-			const va = spec.voiceAnalysis ? await voiceAnalysisMask(spec.voiceAnalysis, input.db.length) : null;
+			const va = await voiceMask(input);
 			const c = await transcribeSpans(model, input, spec.spans, options, (f) =>
 				opts.onProgress?.(0.03 + f * 0.92, `Transcribing the kept speech ${Math.round(f * 100)}%`),
 			);
 			return { result: c.result, report: null, redecoded: null, chunked: c.report, va };
 		}
-		if (spec.chunking === 'vad') {
+		if (parakeet || spec.chunking === 'vad') {
 			// chunks split at the energy VAD's pauses (the voice analysis may not exist yet)
 			const c = await transcribeChunked(model, input, input.mask, options, (f) =>
 				opts.onProgress?.(0.03 + f * 0.92, `Transcribing ${Math.round(f * 100)}%`),
@@ -975,12 +1010,13 @@ async function recognise(
 					return true;
 				},
 			});
-		const va = spec.voiceAnalysis ? await voiceAnalysisMask(spec.voiceAnalysis, input.db.length) : null;
+		const va = await voiceMask(input);
 		opts.onProgress?.(0.95, 'Checking for missed speech');
 		// the voice analysis' speech class tells voice from music and noise; else the energy VAD
 		const mask = va?.speech ?? input.mask;
 		const again = await recoverWordlessSpans(model, input, first, mask, options);
-		if (spec.redecode === false) return { ...again, redecoded: null, chunked, va };
+		// hidden takes are Whisper's: a transducer writes what it hears each time it is said
+		if (parakeet || spec.redecode === false) return { ...again, redecoded: null, chunked, va };
 		opts.onProgress?.(0.955, 'Checking for hidden takes');
 		const hidden = await redecodeSuspects(
 			model,
@@ -1016,7 +1052,14 @@ async function recognise(
 			chunked,
 			va,
 		};
-	});
+	};
+	const ran = await withDeviceFallback(
+		spec,
+		opts,
+		recogniseWith,
+		undefined,
+		parakeet ? ParakeetModel.load : WhisperModel.load,
+	);
 	const { result: r, report: recovered, redecoded, chunked, va: vaMask } = ran.value;
 	const { threads, fallbacks, loadMs } = ran;
 	const model = { providers: ran.providers, multilingual: ran.multilingual, calibration: ran.calibration };
@@ -1028,6 +1071,21 @@ async function recognise(
 		r.words.map((w) => ({ ...w })),
 	);
 	const words = refined.words;
+	let language = r.language;
+	let languageProbability = r.languageProbability;
+	if (parakeet && !spec.language) {
+		// Speech in another language comes out as unsure nonsense in one it knows
+		const sure = words.reduce((n, w) => n + w.probability, 0) / Math.max(1, words.length);
+		if (words.length >= UNKNOWN_LANGUAGE_WORDS && sure < UNKNOWN_LANGUAGE_CONFIDENCE)
+			throw new SpeechRefusal(
+				'SPEECH_LANGUAGE_UNSUPPORTED',
+				'The speech seems to be in none of the 25 languages Parakeet knows. Transcribe it with a Whisper model, or choose its language to use Parakeet anyway.',
+			);
+		// Parakeet recognises the language but does not say which: read it from the words
+		const id = identifyLanguage(words.map((w) => w.text));
+		language = id?.language ?? 'en';
+		languageProbability = id?.probability ?? 0;
+	}
 	let labels: number[] | null = null;
 	let speakers = 0;
 	if (spec.speakers?.enabled && words.length) {
@@ -1044,8 +1102,8 @@ async function recognise(
 	const removed = [...r.guard.removed, ...refined.removed].slice(0, 200);
 	return {
 		modelId: spec.modelId,
-		language: r.language,
-		languageProbability: r.languageProbability,
+		language,
+		languageProbability,
 		task: spec.task === 'translate' && model.multilingual ? 'translate' : 'transcribe',
 		samples: input.samples,
 		speakers,
