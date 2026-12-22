@@ -3,6 +3,7 @@
 // with Corner Pin motion blur first draws the blurred layer picture (`pinBlurFrame`) into the worker's own canvas.
 import { Worker } from 'node:worker_threads';
 import { mbJitter, mbPoseAt, mbTapTime } from '@jasper/project';
+import { sharedFrames } from '../shared-frames.ts';
 import { ExportWorkerPool, framePoolSize } from '../worker-pool.ts';
 import { frameBytes, pinBlurFrame, type WarpOutputFormat, warpFrame } from './kernel.ts';
 
@@ -71,7 +72,7 @@ export class WarpPool {
 		const dstLen = frameBytes(size.format, size.dw, size.dh);
 		const shared: { buf: SharedArrayBuffer; srcLen: number; dstLen: number }[] = [];
 		for (let i = 0; i < counts.slots; i++) {
-			const buf = new SharedArrayBuffer(srcLen + dstLen);
+			const buf = sharedFrames.take(srcLen + dstLen);
 			shared.push({ buf, srcLen, dstLen });
 			this.slots.push({
 				index: i,
@@ -90,7 +91,9 @@ export class WarpPool {
 		return this.pool.run({ ...task, slot: task.slot.index, ...this.size }).then(() => undefined);
 	}
 
-	close(): Promise<void> {
-		return this.pool.close();
+	/** Ends the workers, then gives the slots back: they must not be used after this. */
+	async close(): Promise<void> {
+		await this.pool.close();
+		for (const s of this.slots) sharedFrames.give(s.src.buffer as SharedArrayBuffer);
 	}
 }

@@ -1412,3 +1412,22 @@ the plan's 24.9 GB estimate for the four).
 - The Remotion path has no memory budget; its render browser held 25–31 GB here (12 pages), under the half.
 - The watchdog's machine-wide measure is conservative: memory other applications take during an export counts
   against it (the export slows down to fewer segments rather than the machine running out).
+
+## 18. Engine memory: reused kernel buffers (implemented)
+
+The kernels' frame slots and pictures are SharedArrayBuffers. V8 gives their size no weight when it decides to collect,
+so one per graphic (`stream/taps.ts`) or per clip (`stream/pool.ts`, `warp/pool.ts`, `blend/pool.ts`) piled up, and
+glibc kept most of it after a collection. `export/shared-frames.ts` reuses them across streams and exports; the engine
+keeps at most what was in use at one moment.
+
+Measured on the shared build host (16 threads, other work running), `streamTaps` alone, 1920×1080 graphics of three
+frames, 8 workers, a sink that discards the frames:
+
+| Graphics | Peak RSS before | after | RSS after a forced collection, before | after |
+|---|---|---|---|---|
+| 200 | 2 274 MB | 705 MB | 1 323 MB | 590 MB |
+| 400 | 3 963 MB | 703 MB | 3 595 MB | 526 MB |
+
+400 graphics took 14 s before and 10 s after (one run each). Not measured: a whole export of a real project. A Sound
+Check of a 13.6 min sequence still leaves the engine at ≈ 2 GB (heap peak and measurement workers), unchanged here.
+Test: `apps/engine/test/shared-frames.test.ts`.

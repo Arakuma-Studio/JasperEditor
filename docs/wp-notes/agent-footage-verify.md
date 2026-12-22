@@ -33,9 +33,9 @@ tolerances and pinning documented thresholds to code by a test — [`licenses/po
   time); the engine keeps its last 500 finished jobs and all of the last 7 days (`JobQueue.prune`). The result keeps
   the overall verdict `verified` and `counts` per status.
 - **Rows.** `{id, kind: 'format' | 'judgement', status: 'pass' | 'warn' | 'fail' | 'unverified', measured, expected,
-  tolerance, at?: {sec, frame, timecode}, message}`; `verified` = no `fail` row and no `unverified` format row; `counts`
-  per status. A check with findings lists one row per finding (at most 50, then one row counting the rest); a clean
-  check is one `pass` row. `at.frame` is the sequence frame the file time shows (range start + ⌊sec × fps⌋), its
+  tolerance, at?: {sec, frame, timecode}, frames?, message}`; `verified` = no `fail` row and no `unverified` format row; `counts`
+  per status. A check with findings lists one row per finding (at most 50, then one row counting the rest, whose
+  `frames` are their `at.frame`s); a clean check is one `pass` row. `at.frame` is the sequence frame the file time shows (range start + ⌊sec × fps⌋), its
   timecode with the sequence's start timecode and drop-frame setting.
   - `decode` (format): both streams decode with no decoder error lines.
   - `streams` (format): video codec, frame size, frame rate (±0.01 fps), pixel format (same chroma subsampling, at

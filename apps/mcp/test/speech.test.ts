@@ -9,6 +9,7 @@ import {
 	mixFingerprint,
 	type ProjectDocument,
 	ProjectDocumentSchema,
+	unknownCommandKeyIssues,
 } from '@jasper/project';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -191,10 +192,14 @@ function fakeEngine() {
 	const client = {
 		agentQuery: async () => ({ result: doc, revision, via: 'headless' }),
 		listProjects: async () => ({ projects: [{ projectId: 'prj_test', name: 'Speech' }] }),
-		agentTx: async (req: { transaction: Record<string, unknown> }) => ({
-			result: apply(req.transaction),
-			appliedBy: 'headless',
-		}),
+		// the engine refuses unknown keys in a command before it applies the transaction
+		agentTx: async (req: { transaction: { commands: unknown[] } & Record<string, unknown> }) => {
+			const unknown = unknownCommandKeyIssues(req.transaction.commands);
+			return {
+				result: unknown.length ? { ok: false, revision: -1, errors: unknown } : apply(req.transaction),
+				appliedBy: 'headless',
+			};
+		},
 		getJob: async (id: string) => {
 			const left = held.get(id);
 			if (!left) return jobs.get(id);

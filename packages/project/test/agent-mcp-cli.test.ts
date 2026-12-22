@@ -22,6 +22,21 @@ describe('unknown keys in agent commands', () => {
 		expect(issues[1]!.message).toContain('"enabeld" → "enabled"');
 	});
 
+	it('reports a mistake repeated through a list once, with the count', () => {
+		const words = Array.from({ length: 3000 }, (_, i) => ({ text: 'a', start: i, end: i, nmae: 'x' }));
+		const issues = unknownCommandKeyIssues([
+			{
+				type: 'transcript.attach',
+				mediaId: 'med_1',
+				language: 'es',
+				words: [...words, { text: 'b', start: 0, end: 0, other: 1 }],
+			},
+		]);
+		expect(issues).toHaveLength(2);
+		expect(issues[0]!.message).toContain('"nmae" in words[0] (and 2999 more like it)');
+		expect(issues[1]!.message).toContain('"other" in words[3000];');
+	});
+
 	it('passes valid commands', () => {
 		expect(
 			unknownCommandKeyIssues([

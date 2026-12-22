@@ -16,6 +16,7 @@ import type { Writable } from 'node:stream';
 import { Worker } from 'node:worker_threads';
 import type { Ffmpeg } from '../../tools/ffmpeg.ts';
 import { terminateTree } from '../../tools/process.ts';
+import { sharedFrames } from '../shared-frames.ts';
 import { decoderArgs } from '../warp/render.ts';
 import { ExportWorkerPool, framePoolSize } from '../worker-pool.ts';
 import { drawLayer, drawTaps } from './kernel.ts';
@@ -39,7 +40,7 @@ var __name = (f) => f;
 const { parentPort, workerData } = require('node:worker_threads');
 const drawLayer = ${drawLayer.toString()};
 const drawTaps = ${drawTaps.toString()};
-const dsts = workerData.slots.map((b) => new Uint8Array(b));
+const dsts = workerData.slots.map((b) => new Uint8Array(b, 0, workerData.frameBytes));
 let acc = new Float32Array(0);
 parentPort.on('message', (m) => {
 	const dst = dsts[m.slot];
@@ -71,20 +72,21 @@ type TaskMsg = {
 	rect: [number, number, number, number] | null;
 };
 
-/** Decodes one picture (one RGBA frame of `w × h`) into shared memory. */
+/** Decodes one picture (one RGBA frame of `w × h`) into a `sharedFrames` buffer (the caller gives it back). */
 async function decodePicture(
 	ff: Ffmpeg,
 	pic: TapPicture,
 	opts: { signal: AbortSignal; onSpawn?(c: ChildProcess): void },
 ): Promise<SharedArrayBuffer> {
 	const bytes = pic.w * pic.h * 4;
-	const buf = new SharedArrayBuffer(bytes);
-	const view = new Uint8Array(buf);
+	const buf = sharedFrames.take(bytes);
+	const view = new Uint8Array(buf, 0, bytes);
 	if (pic.png) {
 		let px: Uint8Array | null;
 		try {
 			px = await decodePngRgba(await readFile(pic.png), pic.w, pic.h);
 		} catch (e) {
+			sharedFrames.give(buf);
 			throw new StreamLayerError('TOOL_FAILED', `picture ${pic.png}: ${(e as Error).message}`);
 		}
 		if (px) {
@@ -128,6 +130,10 @@ async function decodePicture(
 				resolve();
 			});
 		});
+	} catch (e) {
+		// the decoder may still be writing
+		sharedFrames.lose(buf);
+		throw e;
 	} finally {
 		if (child.exitCode === null && child.signalCode === null) await terminateTree(child, 500);
 	}
@@ -182,14 +188,19 @@ function memberPictures(
 					}
 				}
 				const out: SharedArrayBuffer[] = [];
-				for (const pic of m.pictures) {
-					await acquire();
-					try {
-						const px = await decodePicture(ff, pic, opts);
-						out.push(gpu ? canvasOf(px, pic, gpu) : px);
-					} finally {
-						release();
+				try {
+					for (const pic of m.pictures) {
+						await acquire();
+						try {
+							const px = await decodePicture(ff, pic, opts);
+							out.push(gpu ? canvasOf(px, pic, gpu) : px);
+						} finally {
+							release();
+						}
 					}
+				} catch (e) {
+					for (const b of out) sharedFrames.give(b);
+					throw e;
 				}
 				return out;
 			})();
@@ -198,16 +209,36 @@ function memberPictures(
 		}
 		return p;
 	};
-	return { of, drop: (i: number) => pictures.delete(i), clear: () => pictures.clear() };
+	/** Gives a member's buffers back once they are decoded; call it when nothing draws the member any more. */
+	const drop = (i: number) => {
+		const p = pictures.get(i);
+		if (!p) return;
+		pictures.delete(i);
+		p.then(
+			(bufs) => {
+				for (const b of bufs) sharedFrames.give(b);
+			},
+			() => undefined,
+		);
+	};
+	return {
+		of,
+		drop,
+		clear: () => {
+			for (const i of [...pictures.keys()]) drop(i);
+		},
+	};
 }
 
-/** A `w × h` picture as the picture rows of an OpenCL stream's input frame (`inW × picH`, top-left). */
+/** A `w × h` picture as the picture rows of an OpenCL stream's input frame (`inW × picH`, top-left); takes `px` over. */
 function canvasOf(px: SharedArrayBuffer, pic: TapPicture, gpu: GpuTapLayout): SharedArrayBuffer {
 	if (pic.w === gpu.inW && pic.h === gpu.picH) return px;
-	const out = new SharedArrayBuffer(gpu.inW * gpu.picH * 4);
-	const dst = new Uint8Array(out);
+	const bytes = gpu.inW * gpu.picH * 4;
+	const out = sharedFrames.take(bytes);
+	const dst = new Uint8Array(out, 0, bytes).fill(0);
 	const src = new Uint8Array(px);
 	for (let y = 0; y < pic.h; y++) dst.set(src.subarray(y * pic.w * 4, (y + 1) * pic.w * 4), y * gpu.inW * 4);
+	sharedFrames.give(px);
 	return out;
 }
 
@@ -232,12 +263,12 @@ export async function streamTaps(
 	// A stream is paced by the composite reading it; more threads than this only cost memory (a V8 heap each).
 	const threads = Math.max(1, Math.min(opts.workers, MAX_TAP_WORKERS));
 	const counts = framePoolSize({ workers: threads, slots: threads + 3 });
-	const slots = Array.from({ length: counts.slots }, () => new SharedArrayBuffer(frameBytes));
+	const slots = Array.from({ length: counts.slots }, () => sharedFrames.take(frameBytes));
 	const zero = Buffer.alloc(frameBytes);
 	const pool = new ExportWorkerPool<TaskMsg, number>(
 		'taps',
 		counts.workers,
-		() => new Worker(WORKER_SOURCE, { eval: true, workerData: { slots } }),
+		() => new Worker(WORKER_SOURCE, { eval: true, workerData: { slots, frameBytes } }),
 	);
 	const members = plan.members;
 	const pictures = memberPictures(ff, plan, opts, undefined);
@@ -327,7 +358,7 @@ export async function streamTaps(
 				if (slot === null) await write(zero);
 				else {
 					try {
-						await write(Buffer.from(slots[slot]!));
+						await write(Buffer.from(slots[slot]!, 0, frameBytes));
 					} finally {
 						giveSlot(slot);
 					}
@@ -345,11 +376,12 @@ export async function streamTaps(
 		throw e;
 	} finally {
 		opts.signal.removeEventListener('abort', onAbort);
-		pictures.clear();
 		// The chain's last link may have no handler yet (the loop stopped between links): its rejection is this
 		// stream's failure, already thrown — never an unhandled rejection (the engine would exit).
 		writeChain.catch(() => undefined);
 		await pool.close();
+		pictures.clear();
+		for (const s of slots) sharedFrames.give(s);
 	}
 }
 
@@ -408,7 +440,7 @@ async function streamGpuTaps(
 			const words = new Float32Array(progWords);
 			encodeGpuFrame(gpu, fr, lv.w, lv.h, plan.outW, plan.outH, words);
 			await write(Buffer.from(words.buffer));
-			await write(Buffer.from(pics[fr.level]!));
+			await write(Buffer.from(pics[fr.level]!, 0, gpu.inW * gpu.picH * 4));
 		}
 		if (failed) throw failed;
 		sink.end();

@@ -28,7 +28,8 @@ recorded in `licenses/ported/mcp-cli-effectcraft.md` and `licenses/ported/mcp-cl
   path meets**: the engine's `/api/agent/tx` and the in-page bridge both run `unknownCommandKeyIssues` (nested
   keys too — command schemas strip unknown nested keys, which used to drop e.g. `patch.opactiy` silently). The
   message lists the command's accepted keys, suggests the typo and, when the command declares `ref`, how temp refs
-  work. An undeclared temp ref (`$b`) now names the refs declared so far and how to declare one.
+  work. The same mistake in many items of a list (every word of a transcript) is one issue, at the first item with the
+  count. An undeclared temp ref (`$b`) now names the refs declared so far and how to declare one.
 - Annotations: `defineTool` requires all four hints (`FullToolAnnotations`); presets `READ_ONLY`, `EDIT`
   (additive, not idempotent), `EDIT_IDEMPOTENT` (setters), `DESTRUCTIVE`, `DESTRUCTIVE_IDEMPOTENT`. All 163 tools —
   including the ≈60 added by masks, process, edit-structure, captions, keyframes-blend and audio-mix — were

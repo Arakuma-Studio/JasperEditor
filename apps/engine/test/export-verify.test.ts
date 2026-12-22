@@ -259,6 +259,21 @@ describe('verify_export on fixture exports with known defects', () => {
 		expect(failing(r.rows)).toEqual(['cut-click']);
 	});
 
+	it('gives the frames of the findings past the row cap', { timeout: 60_000 }, async () => {
+		const file = make('capped.mp4', video(), SINE);
+		const uncovered = Array.from({ length: 60 }, (_, i) => ({ start: i, end: i + 1, audible: true }));
+		const r = await verifyExportFile({
+			ff,
+			file,
+			context: context({ uncovered }),
+			target: null,
+			checks: 'full',
+		});
+		const rows = rowsOf(r.rows, 'uncovered-video');
+		expect(rows).toHaveLength(51);
+		expect(rows[50]).toMatchObject({ measured: 10, frames: [50, 51, 52, 53, 54, 55, 56, 57, 58, 59] });
+	});
+
 	it('finds an audio stream that ends early (A/V skew)', { timeout: 60_000 }, async () => {
 		const file = make('short-audio.mp4', video(), SINE, 2.5);
 		const r = await verifyExportFile({ ff, file, context: context(), target: null, checks: 'full' });
