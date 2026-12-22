@@ -1,12 +1,12 @@
 // Spec 16 SG-022 / SG-023: resumable verified downloads against an HTTP server that drops connections, and the
 // zod validation of the speech model catalogue.
 import { createHash, randomBytes } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import fs, { existsSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import fc from 'fast-check';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { writeStoredZip } from '../src/imports/zip.ts';
 import { loadCatalog } from '../src/processing/models.ts';
 import { cudaGuidance, listZipEntries } from '../src/speech/cuda.ts';
@@ -99,6 +99,27 @@ describe('resumable downloads (SG-022)', () => {
 			// never restarted from zero: far less than twice the file went over the wire
 			expect(s.reqs.reduce((a, r) => a + r.sent, 0)).toBeLessThan(PAYLOAD.length * 1.2);
 		} finally {
+			await s.close();
+		}
+	});
+
+	it('a transfer cut while the disk is still writing resumes after that write, not on top of it', async () => {
+		const { write, writev } = fs;
+		// the disk finishes each write after the connection has dropped
+		const slow =
+			(real: (...a: never[]) => void) =>
+			(...a: unknown[]) =>
+				void setTimeout(() => real(...(a as never[])), 40);
+		vi.spyOn(fs, 'write').mockImplementation(slow(write) as never);
+		vi.spyOn(fs, 'writev').mockImplementation(slow(writev) as never);
+		const s = await server({ cutAfter: (n) => (n === 1 ? 200 * 1024 : null) });
+		try {
+			const dest = join(dir, 'slow.onnx');
+			writeFileSync(`${dest}.partial`, PAYLOAD.subarray(0, 1000));
+			await downloadVerified(spec(s.url), dest, { backoffMs: 1 });
+			expect(readFileSync(dest).equals(PAYLOAD)).toBe(true);
+		} finally {
+			vi.restoreAllMocks();
 			await s.close();
 		}
 	});

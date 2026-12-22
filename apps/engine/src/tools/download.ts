@@ -173,14 +173,19 @@ async function fetchRange(
 			cb(null, chunk);
 		},
 	});
+	const file = createWriteStream(partial, { flags: append ? 'a' : 'w' });
+	const closed = new Promise<void>((res) => file.once('close', res));
 	try {
 		await pipeline(
 			Readable.fromWeb(res.body as import('node:stream/web').ReadableStream),
 			meter,
-			createWriteStream(partial, { flags: append ? 'a' : 'w' }),
+			file,
 			...(opts.signal ? [{ signal: opts.signal }] : []),
 		);
 	} catch (e) {
+		// A failed pipeline rejects while its last write is still on its way to the disk: measured before that write lands,
+		// the partial file would be resumed too early and hold those bytes twice.
+		await closed;
 		if (opts.signal?.aborted) throw e;
 		if (e instanceof DownloadError) {
 			if (e.code === 'CHECKSUM') await rm(partial, { force: true });

@@ -543,7 +543,9 @@ whisper evaluation (53 configurations; the numbers of spec 16 §0). This section
   `.partial` files resumed with HTTP Range after a transient error (network, 408/425/429/5xx) with exponential
   backoff (1 s, 2 s, … 5 retries), a server that ignores Range restarts the file (the only restart), the sha256 covers
   the whole file, cancellation keeps the partial file for the next attempt, a checksum mismatch deletes it,
-  `install.json` written atomically. Tested against a server that drops connections mid-body.
+  `install.json` written atomically. A retry measures the partial file only after its last write has landed (Node 20
+  fails the transfer while that write is pending, and the bytes ended up in the file twice). Tested against a server that
+  drops connections mid-body.
 
 ### 11.5 Streaming and JS hot spots (SG-013, SG-014)
 
