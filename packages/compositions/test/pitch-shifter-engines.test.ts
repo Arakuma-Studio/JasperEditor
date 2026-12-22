@@ -122,7 +122,9 @@ describe('Pitch Shifter as a track effect across butt cuts (offline mixer)', () 
 			-1,
 			-50,
 		]);
-		expect(h.tx([{ type: 'param.set', target: ['effect', id, 'engine'], value: 'rubberband' }]).ok).toBe(false);
+		expect(h.tx([{ type: 'param.set', target: ['effect', id, 'engine'], value: 'rubberband' }]).ok).toBe(
+			false,
+		);
 	});
 
 	/** A1 with the take, optionally cut at `cuts` (frames), and a Pitch Shifter track effect on A1; the mono mix. */
