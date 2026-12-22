@@ -451,7 +451,10 @@ describe('Link Media: a file re-rendered at the same path', () => {
 		render(<DialogHost />);
 		render(<LinkMediaDialog session={session} engine={engine} close={() => undefined} />);
 		const dlg = await screen.findByTestId('link-media-dialog');
-		await waitFor(() => expect(screen.queryByTestId('link-media-cancel-search')).toBeNull());
+		// the last known paths are checked when the dialog opens; its buttons are disabled until then
+		await waitFor(() =>
+			expect((within(dlg).getByTestId('link-media-use-updated') as HTMLButtonElement).disabled).toBe(false),
+		);
 		const row = within(dlg).getByTestId('link-media-row');
 		expect(row.textContent).toContain('Changed on disk');
 		await act(async () => {
@@ -482,7 +485,10 @@ describe('Link Media: a file re-rendered at the same path', () => {
 		render(<DialogHost />);
 		render(<LinkMediaDialog session={session} engine={engine} close={() => undefined} />);
 		const dlg = await screen.findByTestId('link-media-dialog');
-		await waitFor(() => expect(screen.queryByTestId('link-media-cancel-search')).toBeNull());
+		// the last known paths are checked when the dialog opens; its buttons are disabled until then
+		await waitFor(() =>
+			expect((within(dlg).getByTestId('link-media-use-updated') as HTMLButtonElement).disabled).toBe(false),
+		);
 		await act(async () => {
 			fireEvent.click(within(dlg).getByTestId('link-media-use-updated'));
 		});

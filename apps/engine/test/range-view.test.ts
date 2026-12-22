@@ -275,8 +275,10 @@ describe('range audio', () => {
 			});
 		const spawn = core.ffmpeg.spawnRaw.bind(core.ffmpeg);
 		const spy = vi.spyOn(core.ffmpeg, 'spawnRaw').mockImplementation((args, opts) => {
-			const child = spawn(args, opts);
-			if (args.includes(long) && args.includes('f32le')) {
+			const decodes = args.includes(long) && args.includes('f32le');
+			// read at real time: the decode cannot reach its end before the cancel reaches it
+			const child = spawn(decodes ? args.flatMap((a) => (a === '-i' ? ['-re', a] : [a])) : args, opts);
+			if (decodes) {
 				const closed = new Promise<number | null>((resolve) => child.once('close', resolve));
 				child.stdout!.once('data', () => entered?.({ closed }));
 			}

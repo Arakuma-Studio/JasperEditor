@@ -81,10 +81,8 @@ describe('a failed layer bake', { timeout: 600_000 }, () => {
 				`color=c=blue:s=${width}x${height}:r=30`,
 				'-frames:v',
 				String(frames),
-				'-c:v',
-				'prores_ks',
-				'-profile:v',
-				'3',
+				// an intermediate, or the MP4 a development setup lets Remotion write itself
+				...(input.output.endsWith('.mov') ? ['-c:v', 'prores_ks', '-profile:v', '3'] : ['-c:v', 'mpeg4']),
 				'-y',
 				input.output,
 			]);
