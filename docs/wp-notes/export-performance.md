@@ -1413,7 +1413,7 @@ the plan's 24.9 GB estimate for the four).
 - The watchdog's machine-wide measure is conservative: memory other applications take during an export counts
   against it (the export slows down to fewer segments rather than the machine running out).
 
-## Engine memory: reused kernel buffers
+## 18. Engine memory: reused kernel buffers (implemented)
 
 The kernels' frame slots and pictures are SharedArrayBuffers. V8 gives their size no weight when it decides to collect,
 so one per graphic (`stream/taps.ts`) or per clip (`stream/pool.ts`, `warp/pool.ts`, `blend/pool.ts`) piled up, and

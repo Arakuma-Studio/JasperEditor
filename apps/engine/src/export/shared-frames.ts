@@ -1,6 +1,6 @@
 // Reused SharedArrayBuffers for the export kernels' frame slots and pictures. V8 gives a SharedArrayBuffer's size no
 // weight when it decides to collect, so one per graphic or per clip piles up: 400 full-frame graphics took the engine
-// to 4 GB, and glibc kept 3.6 GB of it after a collection (docs/wp-notes/export-performance.md "Engine memory").
+// to 4 GB, and glibc kept 3.6 GB of it after a collection (docs/wp-notes/export-performance.md §18).
 // Everything taken here is given back when its stream or worker pool ends.
 
 /** Smallest buffer; sizes are powers of two from here, so pictures of slightly different sizes share buffers. */
