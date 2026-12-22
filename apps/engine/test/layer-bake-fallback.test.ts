@@ -51,6 +51,12 @@ describe('a failed layer bake', { timeout: 600_000 }, () => {
 		const bakes = app.jasper.services.layerBake as LayerBakeService;
 		// The renderer is a test double: the bake fails as the user's did, the Remotion path draws a solid
 		vi.spyOn(core.remotion, 'state').mockReturnValue('ready');
+		// with the LGPL FFmpeg we ship, whatever this machine has: it writes a ProRes intermediate that our FFmpeg encodes
+		vi.spyOn(core.remotion, 'ffmpegInfo', 'get').mockReturnValue({
+			lgpl: true,
+			encoders: null,
+			filters: null,
+		});
 		vi.spyOn(bakes, 'unavailableReason').mockReturnValue(null);
 		vi.spyOn(bakes, 'environment').mockResolvedValue({
 			bundleId: 'b1',
@@ -81,8 +87,10 @@ describe('a failed layer bake', { timeout: 600_000 }, () => {
 				`color=c=blue:s=${width}x${height}:r=30`,
 				'-frames:v',
 				String(frames),
-				// an intermediate, or the MP4 a development setup lets Remotion write itself
-				...(input.output.endsWith('.mov') ? ['-c:v', 'prores_ks', '-profile:v', '3'] : ['-c:v', 'mpeg4']),
+				'-c:v',
+				'prores_ks',
+				'-profile:v',
+				'3',
 				'-y',
 				input.output,
 			]);
