@@ -719,6 +719,7 @@ can still go to Whisper. It remembers a model only when the user picks another t
 earlier builds are dropped once, because those builds also stored an untouched default.
 
 **Audio.** VAD chunks (`core/chunks.ts`), one pass, each decoded alone; a chunk over 30 s is split at its quietest frame.
+The samples are read back from a scratch file (≈ 230 MB per hour of audio).
 Then the wordless-voice net of §11.3. The hidden-take pass is Whisper's: a transducer writes a repeated phrase each time.
 
 **Word times.** A token's frame and duration (80 ms grid), refined against the audio like Whisper's. The first word after

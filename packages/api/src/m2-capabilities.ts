@@ -69,7 +69,7 @@ export const M2FeaturesSchema = z.object({
 			templates: z.number().int().min(0),
 		})
 		.optional(),
-	/** Local speech-to-text (Whisper on ONNX Runtime). */
+	/** Local speech-to-text (Parakeet and Whisper on ONNX Runtime). */
 	speech: z
 		.object({
 			status: z.enum(['ready', 'unavailable']),

@@ -145,8 +145,8 @@ export type RecommendInput = {
 };
 
 /**
- * SG-021 "Recommended for this computer": Parakeet when the entries hold it (on a CPU it is faster than Whisper on a
- * GPU, at Whisper turbo's accuracy; wp-note §15). Among Whisper models: a usable GPU → turbo; CPU only with ≥ 16 GB of memory and ≥ 8 cores →
+ * SG-021 "Recommended for this computer": Parakeet when the entries hold it (wp-note §15). Among
+ * Whisper models: a usable GPU → turbo; CPU only with ≥ 16 GB of memory and ≥ 8 cores →
  * turbo (fp32); else small. Half precision only on CUDA with ≥ 6 GB of VRAM: there the decoder can run on the GPU
  * too; with WebGPU the decoder stays on the CPU, where fp16 weights run 2–4× slower (measured, spec 16 §0), so
  * WebGPU gets fp32 (deviation from the spec's "CUDA/WebGPU", recorded in the wp-note).

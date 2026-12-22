@@ -258,7 +258,10 @@ export function scopeMedia(doc: ProjectDocument, seq: Sequence, scope: FixSettin
 
 const LANG_RE = /^[a-z]{2,3}$/;
 
-/** The Whisper model that scores a transcript: the one that made it, else the default, else the largest installed (those for GPUs last). */
+/**
+ * The Whisper model that scores a transcript: the one that made it, else the default, else the largest installed
+ * (those for GPUs last).
+ */
 async function scoringModel(models: FixSpeechModels, t: Transcript): Promise<string | null> {
 	const lang = String(t.language ?? '').toLowerCase();
 	const fits = async (id: string | undefined) => {
