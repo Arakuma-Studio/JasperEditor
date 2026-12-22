@@ -72,6 +72,8 @@ describe('AgentPresenceTracker', () => {
 		expect(t.list(60).agents.map((x) => x.name)).toEqual(['b']);
 		t.note('a');
 		expect(t.list(60).agents.map((x) => x.name)).toEqual(['a', 'b']);
+		t.note('b'); // in the same millisecond as 'a'
+		expect(t.list(60).agents.map((x) => x.name)).toEqual(['b', 'a']);
 		for (let i = 0; i < 40; i++) {
 			now += 1;
 			t.note(`agent-${i}`);
