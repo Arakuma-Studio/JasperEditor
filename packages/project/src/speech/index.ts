@@ -377,7 +377,8 @@ export function transcriptAttachPlan(
 			type: 'transcript.attach',
 			mediaId: m.mediaId,
 			...meta,
-			words: m.words,
+			// the command takes no `breakBefore`, and agent transactions refuse unknown keys
+			words: m.words.map(({ breakBefore: _, ...w }) => w),
 			speakers: res.speakers,
 			...(mediaSegs.length ? { segments: normalizeTranscriptSegments(mediaSegs) } : {}),
 			...(mediaRed.length ? { redecoded: mediaRed } : {}),

@@ -764,6 +764,8 @@ export const VerifyRowSchema = z.object({
 	expected: VerifyValueSchema,
 	tolerance: VerifyValueSchema,
 	at: VerifyAtSchema.optional(),
+	/** On the row that counts the findings past the listed ones: the sequence frame of each (their `at.frame`). */
+	frames: z.array(z.number().int()).optional(),
 	message: z.string().max(2000),
 });
 export type VerifyRow = z.infer<typeof VerifyRowSchema>;

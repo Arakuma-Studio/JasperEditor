@@ -178,15 +178,23 @@ export const TEMP_REF_HINT =
 
 /**
  * Unknown keys in agent commands, nested objects included (E_SCHEMA issues naming the keys, the accepted
- * ones and a typo suggestion). Command types that are not in the catalogue are left to `applyTransaction`.
+ * ones and a typo suggestion). The same keys at the same place of several list items are one issue, at the first item
+ * and with the count. Command types that are not in the catalogue are left to `applyTransaction`.
  */
 export function unknownCommandKeyIssues(commands: readonly unknown[]): Issue[] {
 	const issues: Issue[] = [];
 	commands.forEach((c, i) => {
 		const type = (c as { type?: unknown })?.type;
 		if (!isCommandType(type)) return;
+		const groups = new Map<string, { first: UnknownKeys; count: number }>();
 		for (const f of findUnknownKeys(COMMAND_CATALOG[type].schema as AnySchema, c)) {
-			const where = f.path ? ` in ${f.path}` : '';
+			const id = JSON.stringify([f.path.replace(/\[\d+\]/g, '[]'), f.keys, f.accepted]);
+			const g = groups.get(id);
+			if (g) g.count++;
+			else groups.set(id, { first: f, count: 1 });
+		}
+		for (const { first: f, count } of groups.values()) {
+			const where = f.path ? ` in ${f.path}${count > 1 ? ` (and ${count - 1} more like it)` : ''}` : '';
 			const refs = f.accepted.includes('ref') || f.keys.some((k) => k.startsWith('$'));
 			issues.push({
 				commandIndex: i,

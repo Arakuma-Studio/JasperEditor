@@ -482,6 +482,7 @@ function capped(rows: VerifyRow[], id: VerifyRow['id'], kind: VerifyRow['kind'],
 	if (rows.length <= MAX_ROWS_PER_CHECK) return rows;
 	const more = rows.length - MAX_ROWS_PER_CHECK;
 	const worst = rows.some((r) => r.status === 'fail') ? 'fail' : 'warn';
+	const frames = rows.slice(MAX_ROWS_PER_CHECK).flatMap((r) => (r.at ? [r.at.frame] : []));
 	return [
 		...rows.slice(0, MAX_ROWS_PER_CHECK),
 		{
@@ -491,6 +492,7 @@ function capped(rows: VerifyRow[], id: VerifyRow['id'], kind: VerifyRow['kind'],
 			measured: more,
 			expected: 0,
 			tolerance: null,
+			...(frames.length ? { frames } : {}),
 			message: `${more} more ${what} not listed.`,
 		},
 	];
