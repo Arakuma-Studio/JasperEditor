@@ -17,6 +17,7 @@ import {
 	type ComponentProps,
 	createContext,
 	type ReactNode,
+	useCallback,
 	useContext,
 	useEffect,
 	useLayoutEffect,
@@ -30,6 +31,7 @@ import {
 	getRemotionEnvironment,
 	HtmlInCanvas,
 } from 'remotion';
+import { markDrawable } from './capture-safe-canvas.ts';
 
 type Enclosing =
 	| { kind: 'display'; register: () => void }
@@ -66,6 +68,22 @@ function nestedScopeMessage(inner: string, outer: string, frame: number | undefi
 	return `${CANVAS_NESTED}: ${inner} cannot be drawn inside ${outer}${at} (the browser cannot nest HTML-in-Canvas scopes)`;
 }
 
+/**
+ * Remotion's `<HtmlInCanvas>`, marked for the Chrome versions that capture only what the page declares
+ * (`markDrawable`). Use it, or `ScopedHtmlInCanvas`, instead of Remotion's own.
+ */
+export function DrawableHtmlInCanvas({ ref, ...props }: ComponentProps<typeof HtmlInCanvas>) {
+	const attach = useCallback(
+		(canvas: HTMLCanvasElement | null) => {
+			if (canvas) markDrawable(canvas);
+			if (typeof ref === 'function') ref(canvas);
+			else if (ref) ref.current = canvas;
+		},
+		[ref],
+	);
+	return <HtmlInCanvas {...props} ref={attach} />;
+}
+
 export function ScopedHtmlInCanvas({ scope, frame, children, ...props }: ScopedHtmlInCanvasProps) {
 	const enclosing = useContext(CanvasScopeContext);
 	const owner = useContext(CanvasOwnerContext);
@@ -89,7 +107,7 @@ export function ScopedHtmlInCanvas({ scope, frame, children, ...props }: ScopedH
 	}
 	return (
 		<CanvasScopeContext.Provider value={{ kind: 'scope', name: scope, flatten: owner }}>
-			<HtmlInCanvas {...props}>{children}</HtmlInCanvas>
+			<DrawableHtmlInCanvas {...props}>{children}</DrawableHtmlInCanvas>
 		</CanvasScopeContext.Provider>
 	);
 }

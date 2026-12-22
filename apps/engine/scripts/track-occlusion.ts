@@ -150,7 +150,7 @@ function matteOf(f: number): Uint8Array | null {
 	return data;
 }
 
-// Encoder: OpenH264 (LGPL builds), libx264 when allowed, else lossless FFV1.
+// Encoder: OpenH264, else lossless FFV1.
 const encoders = await new Promise<string>((resolve) => {
 	const c = spawn(ff.bins.ffmpeg!, ['-hide_banner', '-encoders']);
 	let s = '';
@@ -159,12 +159,9 @@ const encoders = await new Promise<string>((resolve) => {
 	});
 	c.on('close', () => resolve(s));
 });
-const lgplOnly = process.env.JASPER_FFMPEG_LGPL_ONLY === '1';
 const venc = /\blibopenh264\b/.test(encoders)
 	? ['-c:v', 'libopenh264', '-b:v', '6M', '-pix_fmt', 'yuv420p']
-	: !lgplOnly && /\blibx264\b/.test(encoders)
-		? ['-c:v', 'libx264', '-crf', '12', '-pix_fmt', 'yuv420p']
-		: ['-c:v', 'ffv1', '-pix_fmt', 'gray'];
+	: ['-c:v', 'ffv1', '-pix_fmt', 'gray'];
 const rate = `${result.fps.num}/${result.fps.den}`;
 const enc = spawn(
 	ff.bins.ffmpeg!,

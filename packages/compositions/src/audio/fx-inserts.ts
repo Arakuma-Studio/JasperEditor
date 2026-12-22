@@ -115,8 +115,9 @@ class FxInsert implements PreviewInsert {
 		set.add(this);
 		// Silent until the processor exists: never play the slot's input unprocessed. A Pitch Shifter also waits for the
 		// Rubber Band module (loaded once), so its first quantum already runs the engine it is set to.
-		const rb = wantsRubberBand(effect) ? previewRubberBand.module() : Promise.resolve(rbModule);
-		void Promise.all([mixWorkletReady(ctx), rb]).then(([ok, module]) => {
+		// Every other effect gets its processor as soon as the worklet is ready, in the order the slots were made: a slot
+		// that comes even a few microtasks later leaves a hole in an edit's audio.
+		const create = (ok: boolean, module: typeof rbModule) => {
 			if (!ok || this.disposed) return;
 			this.sentModule = !!module;
 			const node = new AudioWorkletNode(ctx, FX_PROCESSOR_NAME, {
@@ -148,7 +149,11 @@ class FxInsert implements PreviewInsert {
 			node.connect(this.output);
 			this.sentKey = JSON.stringify(this.effect.params);
 			if (meterListeners.has(this.effect.id)) this.meters(true);
-		});
+		};
+		const ready = mixWorkletReady(ctx);
+		if (wantsRubberBand(effect))
+			void Promise.all([ready, previewRubberBand.module()]).then(([ok, module]) => create(ok, module));
+		else void ready.then((ok) => create(ok, rbModule));
 	}
 
 	private post(m: FxSlotMessage): void {

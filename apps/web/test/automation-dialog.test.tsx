@@ -318,7 +318,7 @@ describe('the overlay pass dialogs (EA-023…EA-026)', () => {
 			'3 files: Happy, Surprised, Thinking',
 		);
 		expect(within(summary).getByTestId('automation-summary-cost').textContent).toContain(
-			'baked by the Remotion renderer',
+			'rendered by Remotion (jasper.s.shake)',
 		);
 		fireEvent.click(screen.getByRole('checkbox', { name: /face tracking sees no face/ }));
 		const cta = within(dialog).getByTestId('automation-words-cta') as HTMLTextAreaElement;

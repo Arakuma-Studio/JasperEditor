@@ -332,7 +332,8 @@ describe('Apply Style (real engine, indexed kit, cleanup analysis)', { timeout: 
 		process.env.JASPER_SOUND_STARTER_DIR = makeKit(tempAppdir('jasper-style-kit-'));
 		process.env.JASPER_SOUND_SYNTH_VARIANTS = '1';
 		process.env.JASPER_SOUND_AUTO_INDEX = '0';
-		app = await makeApp({ dev: false, token: TOKEN, editorKey: KEY });
+		// a packaged engine without the LGPL binaries refuses Remotion, and with it the hybrid route planned here
+		app = await makeApp({ dev: true, token: TOKEN, editorKey: KEY });
 		// 47 s: the edits read 1 360 frames of source
 		cameraFile = await coreServices(app).media.registerPath(
 			writeSolidVideo(join(tempAppdir('jasper-style-cam-'), 'cam.mp4'), 47, {

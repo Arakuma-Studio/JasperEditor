@@ -38,6 +38,7 @@ export class AgentPresenceTracker {
 		const cutoff = this.now() - windowSec * 1000;
 		const agents = [...this.seen.entries()]
 			.filter(([, t]) => t >= cutoff)
+			.reverse() // `seen` is in call order: within one millisecond the later call comes first
 			.sort((a, b) => b[1] - a[1])
 			.map(([name, t]) => ({ name, lastSeenAt: new Date(t).toISOString() }));
 		return { agents, windowSec };

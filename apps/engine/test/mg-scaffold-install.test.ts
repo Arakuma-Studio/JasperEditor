@@ -20,10 +20,12 @@ function fakeCorepack(body: string, mode = 0o755): { env: NodeJS.ProcessEnv; dir
 	return { dir, env: { PATH: `${bin}${delimiter}${process.env.PATH ?? ''}` } };
 }
 
-/** True when the process is gone (or only a zombie awaiting its reaper). */
+/** True when the process has ended: gone, a zombie awaiting its reaper, or past its last instruction (PF_EXITING). */
 function gone(pid: number): boolean {
 	try {
-		return readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]?.startsWith('Z') ?? true;
+		const [state, ...rest] = readFileSync(`/proc/${pid}/stat`, 'utf8').split(') ')[1]!.split(' ');
+		// its pipes, which the install waits for, close a moment before the state changes
+		return state === 'Z' || state === 'X' || (Number(rest[5]) & 0x4) !== 0;
 	} catch {
 		return true;
 	}

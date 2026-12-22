@@ -58,6 +58,7 @@ before FFmpeg starts.
   `[<demuxer> @ …] Format not on whitelist` stderr lines. A run that logged a refusal fails even when FFmpeg exited 0,
   for example an HLS playlist that skipped the segment: the output would otherwise be missing media without notice.
   Media registration reports the code per file.
+  An export gives the same code when a decoder of the streaming kernels or the composite reports the refusal.
 
 ### GPL-only filters (AF-SEC-003, AF-SEC-004)
 

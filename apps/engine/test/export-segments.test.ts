@@ -146,6 +146,19 @@ const probe = (file: string, args: string[]) =>
 	spawnSync('ffprobe', ['-v', 'error', ...args, '-of', 'json', file], { encoding: 'utf8' });
 
 /** Decoded frame hashes of a stream (`v` or `a`). */
+/** Every sample of the sound: a MOV's PCM comes in packets of any length, which its interleaving with the picture sets. */
+function soundHash(file: string): string {
+	const r = spawnSync(
+		'ffmpeg',
+		['-v', 'error', '-i', file, '-map', '0:a:0', '-c:a', 'pcm_s24le', '-f', 'md5', '-'],
+		{
+			encoding: 'utf8',
+		},
+	);
+	expect(r.status, r.stderr).toBe(0);
+	return r.stdout.trim();
+}
+
 function frameHashes(file: string, stream: 'v' | 'a'): string[] {
 	const r = spawnSync('ffmpeg', ['-v', 'error', '-i', file, '-map', `0:${stream}:0`, '-f', 'framemd5', '-'], {
 		encoding: 'utf8',
@@ -170,7 +183,7 @@ describe('parallel picture segments (native)', { timeout: 600_000 }, () => {
 		const ref = frameHashes(one.file, 'v');
 		expect(ref).toHaveLength(FRAMES);
 		expect(frameHashes(three.file, 'v')).toEqual(ref);
-		expect(frameHashes(three.file, 'a')).toEqual(frameHashes(one.file, 'a'));
+		expect(soundHash(three.file)).toBe(soundHash(one.file));
 		// the job's scratch (segment files) is gone
 		expect(existsSync(join(appdirPaths(app.appdir).tmpDir, three.id))).toBe(false);
 	});

@@ -82,7 +82,12 @@ import { audioEncodeArgs, type EncoderService, pixFmtFor, videoEncodeArgs } from
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { exists, fsyncDir, randomId } from '../tools/fs.ts';
 import { ToolError, terminateTree } from '../tools/process.ts';
-import { LOCAL_PROTOCOLS } from '../tools/protocols.ts';
+import {
+	blockedReference,
+	blockedReferenceMessage,
+	LOCAL_PROTOCOLS,
+	REMOTE_REFERENCE_BLOCKED,
+} from '../tools/protocols.ts';
 import { runBlendPipeline } from './blend/run.ts';
 import {
 	embedArgs,
@@ -262,6 +267,15 @@ type ExportServiceDeps = {
 	capabilities(): Promise<PlanCapabilities>;
 };
 
+/**
+ * A render failure caused by a network reference FFmpeg refused, by that name: the kernels' decoders and the composite
+ * report the tool's text only, and a retry cannot help.
+ */
+function refusedReference(e: unknown): unknown {
+	const b = e instanceof Error ? blockedReference(e.message) : null;
+	return b ? new JobError(REMOTE_REFERENCE_BLOCKED, blockedReferenceMessage(b), false) : e;
+}
+
 export class ExportService {
 	private mgProvider: MgMasterProvider | null = null;
 	/** M2 native extensions (ARCHITECTURE §19.6). */
@@ -413,7 +427,8 @@ export class ExportService {
 	private async withRequestCleanup(ctx: JobContext, run: () => Promise<unknown>): Promise<unknown> {
 		try {
 			return await run();
-		} catch (e) {
+		} catch (thrown) {
+			const e = refusedReference(thrown);
 			const file = (ctx.input as { request?: unknown } | undefined)?.request;
 			const final = e instanceof JobError && e.retryable === false && !ctx.signal.aborted;
 			if (final && typeof file === 'string') await rm(file, { force: true }).catch(() => {});
