@@ -1163,7 +1163,9 @@ export class ExportService {
 			`${o.fps.num}/${o.fps.den}`,
 			'-frames:v',
 			String(o.frames),
-			...(audioIn ? [...audioIn.args, '-shortest'] : ['-an']),
+			// (never `-shortest` with a copied sound: it is over before an encoder that holds frames back wrote them, and a
+			// short file would lose its last ones; the picture ends at its frame count and the sound is as long)
+			...(audioIn ? [...audioIn.args, ...(deliveredEncode(planned, audio) ? [] : ['-shortest'])] : ['-an']),
 			'-threads',
 			String(Math.max(1, ctx.slots)),
 			...(o.encoder?.container !== 'webm' ? ['-movflags', '+faststart'] : []),

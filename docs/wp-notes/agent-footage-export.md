@@ -131,6 +131,8 @@ concat, because `start_export` took one `range`.
 - **One-frame ranges** (a review sheet of cuts): FFmpeg's `concat` measures a piece's last frame by the ones before it,
   so a one-frame piece lasted nothing and the next one took its time (50 ranges gave 2 frames, `FRAME_COUNT_MISMATCH`).
   The joined frames are numbered again after the concat (`concatFilter`).
+  A normalised delivery's copied sound is muxed without `-shortest`, which ended a 5-frame file before the encoder had
+  delivered its frames (`h264_nvenc`: 1 of 5, libopenh264: 4 of 5).
 - **Normalised first** (`joinedRanges`, `overlapRefusal`). Ranges that touch (one ends on the frame the next starts,
   e.g. 1869–3000, 3000–6000, 6000–8346) are one continuous stretch and merge into one piece: no join fade, no join cut in
   `verify.json`, no intermediate. A list that merges into one range is planned, stored and rendered as that plain
