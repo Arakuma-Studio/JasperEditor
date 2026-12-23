@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { EngineJob, EventEnvelope } from '@jasper/api';
 import fc from 'fast-check';
@@ -30,12 +30,14 @@ afterEach(async () => {
 	await closeApps();
 });
 
-function makeQueue(opts: { slots?: number; journal?: string | null; broadcaster?: Broadcaster } = {}) {
+function makeQueue(
+	opts: { slots?: number; journal?: string | null; broadcaster?: Broadcaster; logDir?: string } = {},
+) {
 	const dir = tempAppdir('jasper-jobs-');
 	const q = new JobQueue({
 		journalPath: opts.journal === undefined ? join(dir, 'jobs.jsonl') : opts.journal,
 		tmpDir: join(dir, 'tmp'),
-		logDir: join(dir, 'logs'),
+		logDir: opts.logDir ?? join(dir, 'logs'),
 		totalSlots: opts.slots ?? 4,
 		broadcaster: opts.broadcaster ?? null,
 	});
@@ -458,6 +460,20 @@ describe('cancellation (S04:JB-020, QA-007)', () => {
 			pgids = [];
 		}
 	}, 180_000);
+
+	it('a cancelled export keeps its log, with where it was', async () => {
+		const logDir = join(tempAppdir('jasper-cancel-log-'), 'logs');
+		const q = makeQueue({ logDir });
+		q.registerRunner('export', (ctx) => {
+			ctx.progress(0, { stage: 'Planning layers' });
+			return hang(ctx);
+		});
+		q.start();
+		const job = q.submit({ kind: 'export', title: 'export', priority: 'user', cpuSlots: 1 });
+		q.cancel(job.id);
+		await q.wait(job.id);
+		expect(readFileSync(join(logDir, `${job.id}.log`), 'utf8')).toContain('cancelled at "Planning layers"');
+	});
 
 	it('cancels queued jobs immediately and cascades to child jobs', async () => {
 		const q = makeQueue({ slots: 1 });

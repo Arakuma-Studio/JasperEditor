@@ -128,6 +128,9 @@ concat, because `start_export` took one `range`.
 - **Settings.** `ExportSettings.range` takes `{type: 'ranges', ranges: [{startFrame, endFrame}, …]}` (2 to
   `MAX_EXPORT_RANGES` = 50; one range is `custom`). The ranges are joined in the order given, never reordered: a later
   range may go back in the sequence or repeat a moment.
+- **One-frame ranges** (a review sheet of cuts): FFmpeg's `concat` measures a piece's last frame by the ones before it,
+  so a one-frame piece lasted nothing and the next one took its time (50 ranges gave 2 frames, `FRAME_COUNT_MISMATCH`).
+  The joined frames are numbered again after the concat (`concatFilter`).
 - **Normalised first** (`joinedRanges`, `overlapRefusal`). Ranges that touch (one ends on the frame the next starts,
   e.g. 1869–3000, 3000–6000, 6000–8346) are one continuous stretch and merge into one piece: no join fade, no join cut in
   `verify.json`, no intermediate. A list that merges into one range is planned, stored and rendered as that plain

@@ -6,6 +6,8 @@ import { writeFileSync } from 'node:fs';
 import { setPriority } from 'node:os';
 
 const KILL_GRACE_MS = 3000;
+/** How long after SIGKILL a process may take to end before nobody waits for it (one stuck in a driver call never does). */
+const KILLED_EXIT_MS = 2000;
 /**
  * spec 13 AS-074: Linux OOM-killer preference of tool processes (−1000…1000; the engine keeps its own, normally 0).
  * When memory runs out, a composite or decoder is killed — the job fails with that error — rather than the engine
@@ -38,7 +40,10 @@ function signalTree(child: ChildProcess, signal: NodeJS.Signals): void {
 	}
 }
 
-/** Graceful then forced termination of a child's process tree; resolves when the child has exited. */
+/**
+ * Graceful then forced termination of a child's process tree; resolves when the child has exited, or shortly after
+ * SIGKILL when even that does not end it.
+ */
 export function terminateTree(child: ChildProcess, graceMs = KILL_GRACE_MS): Promise<void> {
 	return new Promise((resolve) => {
 		if (child.exitCode !== null || child.signalCode !== null) {
@@ -47,7 +52,10 @@ export function terminateTree(child: ChildProcess, graceMs = KILL_GRACE_MS): Pro
 			resolve();
 			return;
 		}
-		const force = setTimeout(() => signalTree(child, 'SIGKILL'), graceMs);
+		let force = setTimeout(() => {
+			signalTree(child, 'SIGKILL');
+			force = setTimeout(resolve, KILLED_EXIT_MS);
+		}, graceMs);
 		child.once('exit', () => {
 			clearTimeout(force);
 			signalTree(child, 'SIGKILL');

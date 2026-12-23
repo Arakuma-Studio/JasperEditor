@@ -524,6 +524,11 @@ export class JobQueue {
 		patch: Pick<Partial<EngineJob>, 'result' | 'error'>,
 	): Promise<void> {
 		if (TERMINAL_JOB_STATES.has(e.job.state)) return;
+		// a cancelled export keeps its log too: where one that hung was when somebody stopped it
+		if (state === 'cancelled' && SUCCESS_LOG_KINDS.has(e.job.kind)) {
+			e.logLines.push(`cancelled at "${e.job.stage ?? ''}" (${Math.round((e.job.progress ?? 0) * 100)} %)`);
+			this.writeLog(e);
+		}
 		if (state !== 'succeeded') {
 			for (const c of e.children) await terminateTree(c);
 			for (const p of e.partials) await rm(p, { recursive: true, force: true }).catch(() => undefined);

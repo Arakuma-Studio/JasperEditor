@@ -66,7 +66,9 @@ export function concatFilter(o: {
 			`[${i}:v]setpts=N/(${rate(o.fps)})/TB,scale=${W}:${H}:${SWS_FLAGS},setsar=1,format=${o.pixFmt ?? 'yuv444p'},trim=end_frame=${n}[p${i}]`,
 		);
 	});
-	const vout: string[] = [];
+	// FFmpeg's concat measures a piece's last frame by the ones before it, so a one-frame piece lasts nothing and the next
+	// one lands on its time (the rate conversion then drops frames): number the joined frames again.
+	const vout: string[] = [`setpts=N/(${rate(o.fps)})/TB`];
 	const out = o.output;
 	if (out.fps.num * o.fps.den !== o.fps.num * out.fps.den) vout.push(`fps=${rate(out.fps)}`);
 	if (out.width !== W || out.height !== H) {
