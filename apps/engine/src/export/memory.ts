@@ -174,7 +174,10 @@ export function compositeProfile(
 			byClip.set(c, item);
 			if (k === 'master') masters.push(c);
 		}
-		for (const run of shakeRuns(masters.filter(runEligible), (c) => c)) {
+		for (const run of shakeRuns(
+			masters.filter((c) => runEligible(c, t.transitions)),
+			(c) => c,
+		)) {
 			runId++;
 			for (const c of run) byClip.get(c)!.run = runId;
 		}

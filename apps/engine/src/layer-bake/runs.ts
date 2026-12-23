@@ -2,7 +2,7 @@
 // RGB split or wrap: `loweredRefusal`) is baked as a master; the masters of a track that follow each other closely
 // bake as ONE master per run (one render's fixed cost and one composite input instead of one each). The layer bake
 // (extension.ts) and the memory preflight (export/memory.ts) group with this one rule.
-import type { RenderVisualClip } from '@jasper/project';
+import type { RenderTransition, RenderVisualClip } from '@jasper/project';
 
 const SHAKE = 'jasper.s.shake';
 /** A run spans clips at most this far apart (frames) … */
@@ -10,9 +10,17 @@ export const RUN_GAP = 60;
 /** … and at most this long in all (frames), which bounds one render's length and a failed run's retry. */
 export const RUN_MAX_FRAMES = 3600;
 
-/** Whether a master-baked layer may join a run (shaken, normal blend, no handles or fades: drawn as one input). */
-export function runEligible(c: RenderVisualClip): boolean {
+/**
+ * Whether a master-baked layer may join a run (shaken, normal blend, no handles or fades: drawn as one input). Never a
+ * side of one of its track's GPU `transitions`: its span draws the clip there, and a run is drawn whole, so the clip
+ * would show twice (a one-sided transition leaves neither handle nor fade).
+ */
+export function runEligible(
+	c: RenderVisualClip,
+	transitions: readonly RenderTransition[] | undefined,
+): boolean {
 	return (
+		!transitions?.some((t) => t.outgoingClipId === c.clipId || t.incomingClipId === c.clipId) &&
 		c.effects.some((fx) => fx.enabled && fx.effectId === SHAKE) &&
 		(c.blendMode ?? 'normal') === 'normal' &&
 		!c.headHandle &&

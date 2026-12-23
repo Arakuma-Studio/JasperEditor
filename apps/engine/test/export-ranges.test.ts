@@ -209,7 +209,12 @@ describe('several ranges in one file', () => {
 			settings({
 				range: { type: 'ranges', ranges: at.map((f) => ({ startFrame: f, endFrame: f + 1 })) },
 				// (a normalised delivery's sound is copied into the file, not encoded with the picture)
-				audio: { codec: 'aac', sampleRate: 48000, channels: 2, normalize: { targetLufs: -14, truePeakDb: -1 } },
+				audio: {
+					codec: 'aac',
+					sampleRate: 48000,
+					channels: 2,
+					normalize: { targetLufs: -14, truePeakDb: -1 },
+				},
 			}),
 		);
 		expect(videoFrames(file)).toBe(at.length);

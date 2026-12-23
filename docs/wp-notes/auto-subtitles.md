@@ -657,11 +657,12 @@ inputs), one Remotion render per caption (≈ 3.4 s fixed cost per still), a 50 
 
 - **Run masters (AS-073):** shaken layers the kernel does not draw (S_Shake with Motion Blur, RGB split or Wrap) stay
   masters, but those of one track that follow each other (no overlap, gaps ≤ 60 frames, a run ≤ 3 600 frames,
-  normal blend, no fades or handles, no colour grade: `layer-bake/runs.ts`) bake as **one master per run**
-  (`planRun`: the clips shifted to the run's start in one transparent document, child job `Bake graphics – N layers
+  normal blend, no fades or handles, not a side of a GPU transition, no colour grade: `layer-bake/runs.ts`) bake as
+  **one master per run** (`planRun`: the clips shifted to the run's start in one transparent document, child job `Bake graphics – N layers
   from "…"`). Every clip of the run points at it (`LayerOverride.run`) and the builder draws it once, one input over
-  the run's span; the memory preflight counts a run as one master. The shake keeps the shader's own blur, so these
-  frames are the composition's.
+  the run's span; the memory preflight counts a run as one master. A side of a GPU transition keeps its own master,
+  which the builder cuts where the transition's span draws the clip (in a run it was drawn there twice, still and
+  moving). The shake keeps the shader's own blur, so these frames are the composition's.
 
 ### S.2 Kernel streams: memory follows what is on screen (AS-072)
 
