@@ -85,3 +85,47 @@ export function probeCudaDecode(ff: Ffmpeg): Promise<{ ok: boolean; reason?: str
 	}
 	return p;
 }
+
+/**
+ * The line of a failed process's error output that names the CUDA device or its decoder (no video memory left for the
+ * device, a driver that went away…), null when the failure is elsewhere.
+ */
+export function cudaErrorOf(stderr: string): string | null {
+	return errorLine(stderr, /CUDA_ERROR_|\bcuda\b|cuvid|nvdec|hwaccel/i);
+}
+
+/**
+ * The line of ffmpeg's error output that says a picture was not decoded, null without one. ffmpeg goes on after it and
+ * exits 0 with a broken or repeated picture. Left out: a GPU decoder that could not be set up (ffmpeg then decodes that
+ * stream in software from its start) and the missing references of a seek into an open GOP.
+ */
+export function decodeErrorOf(stderr: string): string | null {
+	return errorLine(
+		stderr,
+		/cuvid(DecodePicture|MapVideoFrame)|cuMemcpy|failed to decode picture|error while decoding|error submitting packet to decoder|failed to transfer data/i,
+	);
+}
+
+function errorLine(stderr: string, pattern: RegExp): string | null {
+	return (
+		stderr
+			.split('\n')
+			.find((l) => pattern.test(l))
+			?.trim()
+			.slice(0, 240) ?? null
+	);
+}
+
+/**
+ * How long a composite may go without writing a frame or taking one from its streams before it is stopped: with the
+ * GPU in use it is then rendered again on the CPU (a full or hung GPU blocks ffmpeg inside the driver, without an
+ * error), without it the export fails. `JASPER_EXPORT_STALL_SEC` sets the first; the second is three times as long,
+ * as nothing renders after it.
+ */
+export function stallLimitMs(
+	usesGpu: boolean,
+	env: Record<string, string | undefined> = process.env,
+): number {
+	const n = Number(env.JASPER_EXPORT_STALL_SEC);
+	return (n > 0 && Number.isFinite(n) ? n : 300) * 1000 * (usesGpu ? 1 : 3);
+}

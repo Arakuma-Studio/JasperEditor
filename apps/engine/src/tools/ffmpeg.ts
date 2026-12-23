@@ -9,7 +9,7 @@ import { ENV } from '@jasper/config';
 import { assertLgplFilters } from '../processing/proc/filters.ts';
 import { parseBuildLicense, parseHwaccels } from './encoders.ts';
 import { RESOURCES_LGPL_DIR } from './lgpl.ts';
-import { runTool, type SpawnOptions, spawnTool, ToolError } from './process.ts';
+import { runTool, type SpawnOptions, spawnTool, ToolError, terminateTree } from './process.ts';
 import {
 	blockedReference,
 	blockedReferenceMessage,
@@ -85,7 +85,18 @@ type FfmpegRunOptions = SpawnOptions & {
 	onProgress?(p: FfmpegProgress): void;
 	/** FFmpeg logging level (default: error). */
 	loglevel?: 'error' | 'warning' | 'info';
+	/**
+	 * Fails the run with `TOOL_STALLED` (its process tree ended) after `ms` in which ffmpeg wrote no output and
+	 * `activity` — what else shows that it advances, e.g. the bytes fed into its pipes — stayed the same.
+	 */
+	stall?: { ms: number; activity?(): string };
 };
+
+/**
+ * How long a cancelled run waits for its process to end before it settles anyway: one stuck inside a driver call does
+ * not end on SIGKILL, and whoever waits for the run (a probe's timeout, an export) would wait with it.
+ */
+const CANCELLED_EXIT_MS = 6000;
 
 /** Parses `-progress` key=value blocks; calls back on every `progress=` line. */
 function createProgressParser(onProgress: (p: FfmpegProgress) => void): (chunk: string) => void {
@@ -246,13 +257,63 @@ export class Ffmpeg {
 				return;
 			}
 			let stderr = '';
-			const parse = opts.onProgress ? createProgressParser(opts.onProgress) : null;
+			let written = '';
+			const parse =
+				opts.onProgress || opts.stall
+					? createProgressParser((p) => {
+							written = `${p.frame} ${p.outTimeUs}`;
+							opts.onProgress?.(p);
+						})
+					: null;
+			const stall = opts.stall;
+			let seen = '';
+			let idleMs = 0;
+			let stalled = false;
+			const tick = stall ? Math.max(100, Math.min(5000, stall.ms / 10)) : 0;
+			// (counted in ticks: a suspended machine or a blocked event loop is not a stalled ffmpeg)
+			const stallTimer = stall
+				? setInterval(() => {
+						const now = `${written}|${stall.activity?.() ?? ''}`;
+						idleMs = now === seen ? idleMs + tick : 0;
+						seen = now;
+						if (idleMs < stall.ms) return;
+						stalled = true;
+						clearInterval(stallTimer);
+						void terminateTree(child).then(() =>
+							reject(
+								new ToolError(
+									'TOOL_STALLED',
+									`ffmpeg made no progress for ${Math.round(stall.ms / 1000)} s and was stopped${stderr.trim() ? `: ${stderr.trim().slice(-1500)}` : ''}`,
+									{ stderr },
+								),
+							),
+						);
+					}, tick)
+				: undefined;
+			const settled = () => {
+				clearInterval(stallTimer);
+				opts.signal?.removeEventListener('abort', onAbort);
+			};
+			const onAbort = () => {
+				clearInterval(stallTimer);
+				setTimeout(
+					() => reject(new ToolError('JOB_CANCELLED', 'ffmpeg cancelled', { stderr })),
+					CANCELLED_EXIT_MS,
+				).unref();
+			};
+			if (opts.signal?.aborted) onAbort();
+			else opts.signal?.addEventListener('abort', onAbort, { once: true });
 			child.stdout!.setEncoding('utf8').on('data', (c: string) => parse?.(c));
 			child.stderr!.setEncoding('utf8').on('data', (c: string) => {
 				stderr = (stderr + c).slice(-64_000);
 			});
-			child.on('error', (e) => reject(new ToolError('BINARY_MISSING', `Cannot run ffmpeg: ${e.message}`)));
+			child.on('error', (e) => {
+				settled();
+				reject(new ToolError('BINARY_MISSING', `Cannot run ffmpeg: ${e.message}`));
+			});
 			child.on('close', (code, sig) => {
+				settled();
+				if (stalled) return;
 				// A refused reference fails the run even when FFmpeg went on without it (an HLS playlist skips the
 				// segment it may not open): the output would silently miss media.
 				const blocked = opts.signal?.aborted ? null : blockedError(stderr, code);

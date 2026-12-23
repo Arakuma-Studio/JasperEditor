@@ -1228,7 +1228,9 @@ graphics)** and lists one graphics group per baked layer.
   `JASPER_EXPORT_SEGMENT_MIN_SEC` (20), `JASPER_EXPORT_HW_SESSIONS` (hardware encoder sessions, 4),
   `JASPER_EXPORT_SEGMENT_SLOTS` (CPU slots per segment, 3). With a working CUDA device, source video decodes through
   NVDEC (`JASPER_EXPORT_NVDEC=0` turns it off; `JASPER_EXPORT_NVDEC_MAX_INPUTS`, 16 per export, bounds video memory;
-  the longest inputs of each segment get them).
+  the longest inputs of each segment get them). A composite whose GPU fails, reports a picture it could not decode or
+  stops advancing for `JASPER_EXPORT_STALL_SEC` (300) is rendered again on the CPU (warning `GPU_FALLBACK`); without the
+  GPU, three times as long without progress fails the export (`EXPORT_STALLED`) and frees the queue.
   With an OpenCL GPU the per-track text and still pictures are drawn by an OpenCL program inside the composite
   instead of the engine's kernel threads (`pipeline.kernel` says where and why not; `JASPER_EXPORT_OPENCL=0` turns it
   off, `JASPER_EXPORT_OPENCL_DEVICE` = `any` or `<platform>.<device>` picks another device than the first GPU).

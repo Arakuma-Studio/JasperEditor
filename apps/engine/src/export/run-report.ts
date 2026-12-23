@@ -8,6 +8,8 @@ export class ExportRunReport {
 	private readonly phases = new Map<string, { startMs: number; ms: number }>();
 	/** The composite pipeline that ran (native / hybrid); null on other paths. */
 	pipeline: ExportPipeline | null = null;
+	/** Why the rest of this export stays off the GPU (its decoder failed, a composite using it hung); null while it may. */
+	gpuFailure: { decode: string | null; openCl: string | null } = { decode: null, openCl: null };
 
 	/** Starts `phase`; the returned function ends it (idempotent). */
 	begin(phase: string): () => void {

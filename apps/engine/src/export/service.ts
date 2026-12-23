@@ -18,6 +18,7 @@ import {
 	stat,
 	writeFile,
 } from 'node:fs/promises';
+import type { Socket } from 'node:net';
 import { availableParallelism } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, sep } from 'node:path';
 import type { Writable } from 'node:stream';
@@ -102,7 +103,15 @@ import { type DeliveryDeps, type DeliveryFrames, runAlphaDelivery } from './deli
 import { runGamutCheck } from './delivery/gamut.ts';
 import { runPsdExport } from './delivery/psd-job.ts';
 import { planPsd } from './delivery/psd-plan.ts';
-import { gpuDecodePolicyFromEnv, nvdecEligible, nvdecForGraph, probeCudaDecode } from './gpu.ts';
+import {
+	cudaErrorOf,
+	decodeErrorOf,
+	gpuDecodePolicyFromEnv,
+	nvdecEligible,
+	nvdecForGraph,
+	probeCudaDecode,
+	stallLimitMs,
+} from './gpu.ts';
 import { motionStage } from './keyframed.ts';
 import { createLayerRouteExtension, passDocument } from './layer-routes.ts';
 import { guardMediaDuring, offlineUsesOf } from './media-guard.ts';
@@ -1165,6 +1174,7 @@ export class ExportService {
 		ctx.log(`ffmpeg ${commandLine(args)}`);
 		const durationSec = o.durationSec;
 		await this.deps.ff.run(args, {
+			stall: { ms: stallLimitMs(false) },
 			signal: ctx.signal,
 			onSpawn: ctx.trackChild,
 			onProgress: (p) => {
@@ -1754,20 +1764,26 @@ export class ExportService {
 		const soxr = await hasSoxr(this.deps.ff);
 		// GPU decode (gpu.ts): NVDEC for the graphs' own video inputs when a CUDA device works
 		const gpuPolicy = gpuDecodePolicyFromEnv();
+		// §5: once the GPU failed in this export, the composites built after that stay off it
+		const gpuFailure = report.gpuFailure;
 		const nvdec =
-			!still && gpuPolicy.mode === 'auto' && gpuPolicy.maxInputs > 0
+			!still && !gpuFailure.decode && gpuPolicy.mode === 'auto' && gpuPolicy.maxInputs > 0
 				? await probeCudaDecode(this.deps.ff)
 				: {
 						ok: false,
-						reason: still ? 'stills decode on the CPU' : 'GPU decode is off (JASPER_EXPORT_NVDEC=0)',
+						reason: still
+							? 'stills decode on the CPU'
+							: (gpuFailure.decode ?? 'GPU decode is off (JASPER_EXPORT_NVDEC=0)'),
 					};
 		if (!still) ctx.log(`native: decode ${nvdec.ok ? 'NVDEC (cuda)' : `CPU (${nvdec.reason})`}`);
 		// docs/wp-notes/export-performance.md §10: kernel streams drawn by the OpenCL program when a device passes the probe
-		const openCl = still
+		const openClProbe = still
 			? ({ ok: false, reason: 'stills draw on the CPU' } as const)
 			: openClFailure
 				? ({ ok: false, reason: openClFailure } as const)
 				: await probeOpenClTaps(this.deps.ff, openClPolicyFromEnv());
+		const openClNow = () =>
+			gpuFailure.openCl ? ({ ok: false, reason: gpuFailure.openCl } as const) : openClProbe;
 		type Part = { graph: ReturnType<typeof buildNativeGraph>; file: string; args: string[]; label: string };
 		/** The segments' composites, built once the bakes they draw are ready (§13). */
 		const parts: (Part | undefined)[] = segPlan.segments.map(() => undefined);
@@ -1817,6 +1833,7 @@ export class ExportService {
 			}
 			const s = segPlan.segments[i]!;
 			const n = s.end - s.start;
+			const openCl = openClNow();
 			const file = split ? join(await ctx.scratchDir(), `segment-${i}.${ext}`) : output;
 			const graph = buildNativeGraph({
 				colorLut,
@@ -1833,7 +1850,9 @@ export class ExportService {
 				threads,
 				...(split ? { filterThreads: threads } : {}),
 				// (the export's GPU decoders are shared by its concurrent segments)
-				...(nvdec.ok ? { hwDecode: nvdecForGraph(Math.floor(gpuPolicy.maxInputs / atOnce)) } : {}),
+				...(nvdec.ok && !gpuFailure.decode
+					? { hwDecode: nvdecForGraph(Math.floor(gpuPolicy.maxInputs / atOnce)) }
+					: {}),
 				...(openCl.ok ? { openCl: openCl.taps } : {}),
 				still,
 				trackStreams: process.env.JASPER_EXPORT_TRACK_STREAMS !== '0',
@@ -1881,6 +1900,7 @@ export class ExportService {
 		};
 		/** The result's `pipeline`, once every composite is built. */
 		const reportPipeline = (built: readonly Part[]): void => {
+			const openCl = openClNow();
 			const kernel = {
 				opencl: built.reduce((n, p) => n + p.graph.kernel.opencl, 0),
 				cpu: built.reduce((n, p) => n + p.graph.kernel.cpu, 0),
@@ -1982,8 +2002,8 @@ export class ExportService {
 		};
 		ctx.signal.addEventListener('abort', onJobAbort, { once: true });
 		if (ctx.signal.aborted) onJobAbort();
-		const producers: Promise<void>[] = [];
-		let streamError: Error | null = null;
+		/** What feeds one composite (its streams and blend processes): their first failure and their error output. */
+		type Feed = { signal: AbortSignal; producers: Promise<void>[]; error: Error | null; stderr: string };
 		// (streams the OpenCL kernel draws use no kernel threads)
 		const cpuStreams = (streams: ReturnType<typeof buildNativeGraph>['streams']) =>
 			streams.filter((s) => !('kind' in s.plan && s.plan.kind === 'taps' && s.plan.gpu)).length;
@@ -2007,17 +2027,18 @@ export class ExportService {
 			streams: ReturnType<typeof buildNativeGraph>['streams'],
 			workers: number,
 			onSpawn: (c: ChildProcess) => void,
+			feed: Feed,
 		) => {
 			for (const s of streams) {
 				const sink = child.stdio[s.fd] as Writable;
-				const run = { workers, signal: streamAbort.signal, onSpawn };
-				producers.push(
+				const run = { workers, signal: feed.signal, onSpawn };
+				feed.producers.push(
 					('kind' in s.plan && s.plan.kind === 'taps'
 						? streamTaps(this.deps.ff, s.plan, sink, run)
 						: streamLayer(this.deps.ff, s.plan as StreamLayerPlan, sink, run)
 					).catch((e: Error) => {
-						if (streamAbort.signal.aborted) return;
-						streamError ??= e;
+						if (feed.signal.aborted) return;
+						feed.error ??= e;
 						void terminateTree(child, 500);
 					}),
 				);
@@ -2029,9 +2050,10 @@ export class ExportService {
 			blend: ReturnType<typeof buildNativeGraph>['blend'],
 			workers: number,
 			onSpawn: (c: ChildProcess) => void,
+			feed: Feed,
 		) => {
 			if (!blend) return;
-			producers.push(
+			feed.producers.push(
 				runBlendPipeline(
 					this.deps.ff,
 					blend.segments,
@@ -2039,13 +2061,13 @@ export class ExportService {
 					child.stdio[blend.backdropFd] as Writable,
 					{
 						workers,
-						signal: streamAbort.signal,
+						signal: feed.signal,
 						onSpawn,
-						runStreams: (c, streams) => runStreams(c, streams, workers, onSpawn),
+						runStreams: (c, streams) => runStreams(c, streams, workers, onSpawn, feed),
 					},
 				).catch((e: Error) => {
-					if (streamAbort.signal.aborted) return;
-					streamError ??= e;
+					if (feed.signal.aborted) return;
+					feed.error ??= e;
 					void terminateTree(child, 500);
 				}),
 			);
@@ -2058,7 +2080,12 @@ export class ExportService {
 		 * What ended the composites early: a failure (`part` = the composite it came from, if any), or the export to run
 		 * again another way (`again`: a pipelined still changed, a picture off the output grid).
 		 */
-		let failed: { error: unknown; part?: Part; again?: () => Promise<number> } | null = null;
+		let failed: {
+			error: unknown;
+			part?: Part;
+			stream?: Error | null;
+			again?: () => Promise<number>;
+		} | null = null;
 		runAbort.signal.addEventListener('abort', wake, { once: true });
 		const fail = (f: NonNullable<typeof failed>) => {
 			failed ??= f;
@@ -2102,6 +2129,24 @@ export class ExportService {
 		const limitNow = () => (baked.size < deferred.length ? Math.min(limit, overlap) : limit);
 		/** Lanes between taking a segment and the end of its composite. */
 		let active = 0;
+		/** §5: this export goes on without the GPU: composites already built for it and not running are built again. */
+		const leaveGpu = (why: string, openClToo: boolean) => {
+			const message = `The graphics card failed during this export (${why}); the affected part was rendered again on the CPU and the rest of the export stayed off the graphics card`;
+			if (!gpuFailure.decode) {
+				ctx.log(`warning GPU_FALLBACK: ${message}`);
+				this.prepareWarn(ctx)({ code: 'GPU_FALLBACK', message });
+			}
+			gpuFailure.decode ??= why;
+			if (openClToo) gpuFailure.openCl ??= why;
+			for (const i of pending) parts[i] = undefined;
+		};
+		/** Bakes still rendering: a composite may be waiting for one of their pictures. */
+		let baking = background.length;
+		for (const b of background)
+			b.then(
+				() => baking--,
+				() => baking--,
+			);
 		/** One composite (a segment, or the whole range). */
 		const runPart = (part: Part, i: number): Promise<void> => {
 			const { graph } = part;
@@ -2112,20 +2157,52 @@ export class ExportService {
 			runAbort.signal.addEventListener('abort', stop, { once: true });
 			const slot = { ac, pid: null as number | null, helpers: new Set<number>(), since: Date.now(), part };
 			running.set(i, slot);
+			const feedAbort = new AbortController();
+			const feed: Feed = {
+				signal: AbortSignal.any([streamAbort.signal, feedAbort.signal]),
+				producers: [],
+				error: null,
+				stderr: '',
+			};
+			const endFeed = async () => {
+				feedAbort.abort();
+				await Promise.all(feed.producers);
+			};
 			/** A process feeding this composite (decoder, blend stage): tracked by the job, counted with the composite. */
 			const helper = (c: ChildProcess) => {
 				ctx.trackChild(c);
 				if (c.pid) slot.helpers.add(c.pid);
+				c.stderr?.on('data', (text: Buffer | string) => {
+					feed.stderr = (feed.stderr + text).slice(-64_000);
+				});
+			};
+			/** The composite's own input pipes (streams, the blend backdrop). */
+			let sinks: Writable[] = [];
+			let waits = 0;
+			const usesGpu = graph.hwDecoded > 0 || graph.kernel.opencl > 0;
+			/** Rendered again (after `leaveGpu`, which builds it without the GPU). */
+			const again = () => {
+				done[i] = 0;
+				parts[i] = undefined;
+				pending.unshift(i);
 			};
 			return this.deps.ff
 				.run(part.args, {
 					signal: ac.signal,
 					...(pipes > 0 ? { pipes } : {}),
+					stall: {
+						ms: stallLimitMs(usesGpu),
+						activity: () =>
+							baking > 0 || baked.size < deferred.length
+								? `baking ${++waits}`
+								: sinks.map((p) => (p as Socket).bytesWritten).join(' '),
+					},
 					onSpawn: (child) => {
 						ctx.trackChild(child);
 						slot.pid = child.pid ?? null;
-						if (graph.streams.length > 0) runStreams(child, graph.streams, workers, helper);
-						runBlend(child, graph.blend, workers, helper);
+						sinks = child.stdio.slice(3) as Writable[];
+						if (graph.streams.length > 0) runStreams(child, graph.streams, workers, helper, feed);
+						runBlend(child, graph.blend, workers, helper, feed);
 					},
 					onProgress: (p) => {
 						if (still || total <= 0) return;
@@ -2143,22 +2220,59 @@ export class ExportService {
 						});
 					},
 				})
-				.then(() => {
+				.then(async ({ stderr }) => {
+					// (a stream the composite stopped reading ends here)
+					await endFeed();
+					// ffmpeg exits 0 after a picture it could not decode: never delivered from the GPU without a second try
+					const broken = decodeErrorOf(`${stderr}\n${feed.stderr}`);
+					if (broken && graph.hwDecoded > 0 && !runAbort.signal.aborted) {
+						leaveGpu(broken, false);
+						again();
+						return;
+					}
+					if (broken && !still) {
+						const message = `A source could not be decoded completely${part.label ? ` in ${part.label}` : ''}; check the picture there: ${broken}`;
+						ctx.log(`warning SOURCE_DECODE_ERRORS: ${message}`);
+						this.prepareWarn(ctx)({ code: 'SOURCE_DECODE_ERRORS', message });
+					}
 					// (§13: when each segment ran, beside the bakes)
 					if (split)
 						ctx.log(
 							`native: ${part.label} encoded in ${((Date.now() - slot.since) / 1000).toFixed(1)} s, from ${((slot.since - started) / 1000).toFixed(1)} s`,
 						);
 				})
-				.catch((error: unknown) => {
+				.catch(async (error: unknown) => {
+					await endFeed();
 					if (requeued.delete(i)) {
 						// stopped by the watchdog: rendered again when memory allows
 						done[i] = 0;
 						pending.unshift(i);
 						return;
 					}
+					const stalled = error instanceof ToolError && error.code === 'TOOL_STALLED';
+					const stderr = error instanceof ToolError ? (error.detail?.stderr ?? '') : '';
+					const gpuError = stalled
+						? usesGpu && error.message
+						: graph.hwDecoded > 0 &&
+							!(feed.error instanceof BakeChangedError) &&
+							cudaErrorOf(`${feed.stderr}\n${stderr}`);
+					if (gpuError && bgError === null && !runAbort.signal.aborted) {
+						leaveGpu(gpuError, stalled);
+						again();
+						return;
+					}
 					// the first failure is the export's; the other segments are stopped (their cancellation is not)
-					fail({ error, part });
+					fail({
+						error: stalled
+							? new JobError(
+									'EXPORT_STALLED',
+									`The export stopped advancing${part.label ? ` in ${part.label}` : ''} and was ended: ${error.message}`,
+									true,
+								)
+							: error,
+						part,
+						stream: stalled ? null : feed.error,
+					});
 				})
 				.finally(() => {
 					running.delete(i);
@@ -2276,13 +2390,12 @@ export class ExportService {
 			runAbort.signal.removeEventListener('abort', wake);
 		}
 		if (failed !== null) {
-			const { error: e, part, again } = failed as NonNullable<typeof failed>;
+			const { error: e, part, stream, again } = failed as NonNullable<typeof failed>;
 			await sound?.catch(() => {});
 			streamAbort.abort();
-			await Promise.all(producers);
 			if (again && !ctx.signal.aborted) return again();
 			// A stream that lost its pipe only reports the composite's death: the composite's own error then wins.
-			const se = streamError as Error | null;
+			const se = stream ?? null;
 			if (se instanceof BakeChangedError && !ctx.signal.aborted) return restart(se.message);
 			const consequence = !se || /^layer stream:/.test(se.message);
 			// §10: a composite that failed in the OpenCL kernel (device lost, out of video memory…) is rendered again with
@@ -2312,9 +2425,7 @@ export class ExportService {
 			if (e === null) throw new JobError('JOB_CANCELLED', 'Cancelled');
 			throw consequence ? killedComposite(e, part?.graph.inputs.length ?? 0, ctx.signal.aborted) : se;
 		}
-		// The composite succeeded (and the frame count is checked below): a stream it stopped reading ends here.
 		streamAbort.abort();
-		await Promise.all(producers);
 		// Pipelined work ends with the composite (its errors fail the export).
 		await Promise.all(background).catch((e) => {
 			throw failure(e);
@@ -2772,6 +2883,7 @@ export class ExportService {
 		ctx.log(`ffmpeg ${commandLine(args)}`);
 		const total = o.durationSec;
 		await this.deps.ff.run(args, {
+			stall: { ms: stallLimitMs(false) },
 			signal: ctx.signal,
 			onSpawn: ctx.trackChild,
 			onProgress: (p) => {

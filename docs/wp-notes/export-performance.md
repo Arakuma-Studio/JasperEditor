@@ -168,6 +168,24 @@ memory and ≈ 40 inputs per graph +7.3 GB, so at most `JASPER_EXPORT_NVDEC_MAX_
 by its segments, decode on the GPU (peak +1.5 GB measured on the 200 s bench) and the rest on the CPU. Plan and result
 `pipeline.decode` say `nvdec` when any input uses it.
 
+**When the GPU fails** (`export-gpu-failure.test.ts`, with an ffmpeg stand-in whose CUDA device fails as asked).
+Reported with the video memory full on the user's PC: five exports ended with `cuCtxCreate … CUDA_ERROR_OUT_OF_MEMORY`
+(the composite or a blend layer process, exit 187), one stayed at 0 % for 12 min until it was cancelled, and one
+delivered a frame of broken blocks as a success. The probe runs once per engine, so it does not see the memory go.
+A composite (one segment, or the whole graph) that decodes on the GPU is now rendered again on the CPU, alone, when
+- it or a process feeding it fails with an error naming CUDA / NVDEC (`cudaErrorOf`);
+- they end well but ffmpeg reported a picture it could not decode (`decodeErrorOf`): ffmpeg exits 0 after one;
+- it stops advancing for `JASPER_EXPORT_STALL_SEC` (300 s): no frame written and no byte taken from its streams, not
+  counted while bakes it may wait for still render. The OpenCL kernel is left as well.
+
+The rest of the export stays off the GPU decoder, and the result warns `GPU_FALLBACK` with the cause. On the CPU, a
+composite, the join of several ranges or the encode of a Remotion intermediate that stops for three times as long fails
+the export (`EXPORT_STALLED` / `TOOL_STALLED`, retryable), and decode errors are delivered with the warning
+`SOURCE_DECODE_ERRORS` (the source itself is damaged). A process that not even SIGKILL ends (stuck in a driver call) is
+no longer waited for, and a cancelled export keeps its log. Limits: the hang and the broken frame were not reproduced on
+a real GPU, so their cause there is inferred; a decoder that returns a broken picture without an error is not detected
+(ffmpeg does not ask NVDEC for the status of a decoded picture); bakes and Remotion renders rely on their own timeouts.
+
 Verified on the user's PC (load 2–5): one 1080p H.264 source decoded by NVDEC and converted with the composite's
 swscale flags gives identical RGBA frames to the CPU decoder (`framemd5`, all frames); an export with H.264 cuts, a
 scaled picture-in-picture and a still, ProRes, CPU decode vs NVDEC (one graph, and 3 segments) decodes to identical
