@@ -27,8 +27,8 @@ import {
 	sequenceWords,
 	wordAt,
 } from '@jasper/project';
-import type { EditorSession } from '@jasper/session';
-import { useStoreSelector, useTransportFrame } from '@jasper/session/react';
+import type { EditorSession, TransportStore } from '@jasper/session';
+import { useStoreSelector } from '@jasper/session/react';
 import {
 	Button,
 	Checkbox,
@@ -41,7 +41,7 @@ import {
 	TextField,
 	toast,
 } from '@jasper/ui';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { type ComponentProps, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { t } from '../../i18n/runtime.ts';
 import { focusItem } from '../../proposals/actions.ts';
 import { useProposals } from '../../proposals/state.ts';
@@ -69,9 +69,60 @@ type Tool = null | Exclude<TranscriptTool, 'cleanup' | 'script'>;
 
 const S = 705_600_000;
 
+type CurrentWord = { get(): number | null; subscribe(cb: () => void): () => void };
+
+/** The index of the word under the playhead; listeners are told only when it changes. */
+function currentWordOf(transport: TransportStore, words: readonly SeqWord[], F: number): CurrentWord {
+	const get = () => wordAt(words, transport.getState().frame * F + Math.floor(F / 2));
+	const listeners = new Set<() => void>();
+	let last: number | null = null;
+	let off: (() => void) | null = null;
+	return {
+		get,
+		subscribe(cb) {
+			listeners.add(cb);
+			if (!off) {
+				last = get();
+				off = transport.subscribe(() => {
+					const now = get();
+					if (now === last) return;
+					last = now;
+					for (const l of [...listeners]) l();
+				});
+			}
+			return () => {
+				listeners.delete(cb);
+				if (listeners.size > 0) return;
+				off?.();
+				off = null;
+			};
+		},
+	};
+}
+
+/**
+ * A word that follows the playhead by itself: playing re-renders the word left and the word reached, not the tab (a
+ * long transcript took longer than a picture frame on every update, and the preview's sound broke up).
+ */
+function Word({
+	index,
+	current,
+	currentClass,
+	className,
+	...rest
+}: ComponentProps<'span'> & { index: number; current: CurrentWord; currentClass: string }) {
+	const on = useSyncExternalStore(current.subscribe, () => current.get() === index);
+	return (
+		<span
+			{...rest}
+			className={on ? `${className} ${currentClass}` : className}
+			data-current={on ? 'true' : undefined}
+		/>
+	);
+}
+
 export function TranscriptTab({ session, seq, request }: Props) {
 	const doc = useStoreSelector(session.store, (s) => s.transient ?? s.document) as ProjectDocument;
-	const playhead = useTransportFrame(66).frame;
 	const words = useMemo(() => sequenceWords(doc, seq), [doc, seq]);
 	const F = flicksPerFrame(seq.settings.frameRate);
 	const [query, setQuery] = useState('');
@@ -118,7 +169,7 @@ export function TranscriptTab({ session, seq, request }: Props) {
 		for (const [a, b] of matches) for (let i = a; i < b; i++) m.add(i);
 		return m;
 	}, [matches]);
-	const current = wordAt(words, playhead * F + Math.floor(F / 2));
+	const current = useMemo(() => currentWordOf(session.transport, words, F), [session.transport, words, F]);
 	const range = sel ? ([Math.min(sel[0], sel[1]), Math.max(sel[0], sel[1])] as const) : null;
 	const speakers = [...new Set(words.map((w) => w.speaker).filter((s): s is string => !!s))];
 	const paras = useMemo(() => paragraphs(words, Math.round(1.5 * S)), [words]);
@@ -541,7 +592,6 @@ export function TranscriptTab({ session, seq, request }: Props) {
 									const cls = [
 										'cursor-text rounded-[2px] px-[1px]',
 										inSel ? 'bg-pr-accent-fill text-pr-on-accent' : matched.has(i) ? 'bg-pr-selected' : '',
-										current === i && !inSel ? 'text-pr-strong underline decoration-2' : '',
 										mark
 											? 'underline decoration-pr-accent decoration-dotted decoration-2 underline-offset-2'
 											: w.confidence !== null && w.confidence < 0.6
@@ -569,9 +619,10 @@ export function TranscriptTab({ session, seq, request }: Props) {
 										);
 									return (
 										<span key={i}>
-											{/* biome-ignore lint/a11y/noStaticElementInteractions: words are click targets; keyboard search and actions cover the same edits */}
-											{/* biome-ignore lint/a11y/useKeyWithClickEvents: a marked word's click is a shortcut to its Review row, which the Review panel's keys reach too */}
-											<span
+											<Word
+												index={i}
+												current={current}
+												currentClass={inSel ? '' : 'text-pr-strong underline decoration-2'}
 												className={cls}
 												title={
 													mark
@@ -601,10 +652,9 @@ export function TranscriptTab({ session, seq, request }: Props) {
 													setMenu({ x: e.clientX, y: e.clientY, index: i });
 												}}
 												data-testid={`text.transcript.word.${i}`}
-												data-current={current === i ? 'true' : undefined}
 											>
 												{w.text}
-											</span>{' '}
+											</Word>{' '}
 										</span>
 									);
 								})}

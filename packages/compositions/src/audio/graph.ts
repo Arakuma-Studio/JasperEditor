@@ -338,6 +338,18 @@ export function mixWorkletReady(ctx: BaseAudioContext): Promise<boolean> {
 	return p;
 }
 
+/**
+ * Lets go of a meter or limiter node. Disconnecting is not enough: a processor whose `process` returns true is kept,
+ * and run on every quantum, until its context closes. Each flush replaces the limiter, so they piled up on the audio
+ * thread until the preview broke up.
+ */
+function retireWorklet(node: AudioWorkletNode | null): void {
+	if (!node) return;
+	node.port.onmessage = null;
+	node.port.postMessage({ type: 'dispose' });
+	node.disconnect();
+}
+
 /** Look-ahead of the preview loudness limiter (`jasper-limiter`), as the export's normalisation limiter. */
 const LIMITER_LOOKAHEAD_MS = 5;
 
@@ -630,8 +642,7 @@ class StripNodes {
 		this.pre.dispose();
 		this.post.dispose();
 		this.pan?.dispose();
-		this.meter?.disconnect();
-		this.meter?.port.close();
+		retireWorklet(this.meter);
 		this.out?.dispose();
 		for (const x of this.sends) disposeSend(x);
 	}
@@ -1557,8 +1568,7 @@ export class MixGraph {
 			this.loudGain.disconnect();
 			this.loudGain.connect(fresh);
 			fresh.connect(this.limiterNext);
-			this.limiter.disconnect();
-			this.limiter.port.close();
+			retireWorklet(this.limiter);
 			this.limiter = fresh;
 		}
 	}
@@ -1946,9 +1956,8 @@ export class MixGraph {
 			this.reconnectClips();
 			return;
 		}
-		this.masterMeter?.disconnect();
-		this.limiter?.disconnect();
-		this.limiter?.port.close();
+		retireWorklet(this.masterMeter);
+		retireWorklet(this.limiter);
 		this.device?.dispose();
 		this.pad?.dispose();
 		this.loudGain.disconnect();
@@ -2236,8 +2245,8 @@ export class MixGraph {
 		this.clips.clear();
 		this.device?.dispose();
 		this.pad?.dispose();
-		this.limiter?.disconnect();
-		this.masterMeter?.disconnect();
+		retireWorklet(this.limiter);
+		retireWorklet(this.masterMeter);
 		this.outGain.disconnect();
 	}
 }

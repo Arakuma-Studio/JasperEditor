@@ -38,6 +38,7 @@ class MeterProcessor extends AudioWorkletProcessor {
 	private loud: LoudnessMeter | null;
 	private blocks = 0;
 	private active = true;
+	private alive = true;
 	private readonly view: Float32Array[];
 
 	constructor(options: Options) {
@@ -53,10 +54,12 @@ class MeterProcessor extends AudioWorkletProcessor {
 				this.loud?.reset();
 				this.level.reset();
 			} else if (m.type === 'active') this.active = !!m.on;
+			else if (m.type === 'dispose') this.alive = false;
 		};
 	}
 
 	process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
+		if (!this.alive) return false;
 		const input = inputs[0] ?? [];
 		const output = outputs[0] ?? [];
 		const n = input[0]?.length ?? 128;
@@ -104,6 +107,7 @@ class LimiterProcessor extends AudioWorkletProcessor {
 	private readonly lookaheadMs: number;
 	private limiter: TruePeakLimiter;
 	private enabled: boolean;
+	private alive = true;
 	private readonly buf: Float32Array[];
 
 	constructor(options: Options) {
@@ -115,7 +119,11 @@ class LimiterProcessor extends AudioWorkletProcessor {
 		this.limiter = this.make(o.ceilingDb ?? -1);
 		this.buf = Array.from({ length: this.channels }, () => new Float32Array(128));
 		this.port.onmessage = (e: MessageEvent) => {
-			const m = e.data as { ceilingDb?: number; enabled?: boolean };
+			const m = e.data as { type?: string; ceilingDb?: number; enabled?: boolean };
+			if (m.type === 'dispose') {
+				this.alive = false;
+				return;
+			}
 			const ceiling = m.ceilingDb ?? 20 * Math.log10(this.limiter.ceiling);
 			const enabling = m.enabled === true && !this.enabled;
 			if (
@@ -133,6 +141,7 @@ class LimiterProcessor extends AudioWorkletProcessor {
 	}
 
 	process(inputs: Float32Array[][], outputs: Float32Array[][]): boolean {
+		if (!this.alive) return false;
 		const input = inputs[0] ?? [];
 		const output = outputs[0] ?? [];
 		const n = output[0]?.length ?? 128;

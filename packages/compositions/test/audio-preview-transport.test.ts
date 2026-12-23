@@ -238,6 +238,38 @@ describe.runIf(!!CHROME)(
 			expect(peak(flushed.channels, AT - 4800, AT)).toBeGreaterThan(0.05);
 		});
 
+		it('flushes leave no processor running behind them (every seek or stall added a limiter to the audio thread)', async () => {
+			const c = scene([]);
+			const mix = c.snapshot.audioMix!;
+			mix.loudness = { gainDb: 0, truePeakDb: -1 };
+			const r = await page.evaluate(
+				async ({ code, spec }) => {
+					const counting = `let frame = -1, now = 0, last = 0;
+						const register = globalThis.registerProcessor.bind(globalThis);
+						globalThis.registerProcessor = (name, P) => register(name, class extends P {
+							process(...io) {
+								if (currentFrame !== frame) { frame = currentFrame; last = now; now = 0; }
+								now++;
+								return super.process(...io);
+							}
+						});
+						register('processor-count', class extends AudioWorkletProcessor {
+							process(_, outputs) { outputs[0][0].fill(last); return true; }
+						});`;
+					const worklet = await (await fetch(code)).text();
+					const url = URL.createObjectURL(new Blob([counting, worklet], { type: 'text/javascript' }));
+					return (
+						window as unknown as {
+							__mix: { flushes: (s: unknown) => Promise<{ before: number; after: number }> };
+						}
+					).__mix.flushes({ ...spec, workletUrl: url });
+				},
+				{ code: workletUrl, spec: { mix, fps: c.snapshot.settings.fps, length: LEN, at: AT, times: 20 } },
+			);
+			expect(r.before).toBeGreaterThan(0);
+			expect(r.after).toBe(r.before);
+		});
+
 		it('an insert added during playback: one gap of its latency, the read-ahead held, then the new mix late by it', async () => {
 			const c = scene([limiter('fx_a')]);
 			const next = edited(c.snapshot.audioMix!, [limiter('fx_a'), limiter('fx_b')]);

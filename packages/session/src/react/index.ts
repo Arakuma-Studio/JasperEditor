@@ -106,11 +106,17 @@ export function useTransport(): TransportStore {
 	return useSession().transport;
 }
 
-/** Transport state with at most one re-render per `throttleMs` (the playhead line itself writes to the DOM). */
+/**
+ * Transport state with at most one re-render per `throttleMs` (the playhead line itself writes to the DOM). Inside a
+ * frozen subtree (`FreezeStoreUpdates`) it stops following the transport until unfrozen.
+ */
 export function useTransportFrame(throttleMs = 100): TransportState {
 	const transport = useTransport();
+	const frozen = useContext(FreezeContext);
 	const [state, setState] = useState(transport.getState());
 	useEffect(() => {
+		if (frozen) return;
+		setState(transport.getState());
 		let last = 0;
 		let timer: ReturnType<typeof setTimeout> | null = null;
 		const off = transport.subscribe((s) => {
@@ -131,7 +137,7 @@ export function useTransportFrame(throttleMs = 100): TransportState {
 			off();
 			if (timer) clearTimeout(timer);
 		};
-	}, [transport, throttleMs]);
+	}, [transport, throttleMs, frozen]);
 	return state;
 }
 

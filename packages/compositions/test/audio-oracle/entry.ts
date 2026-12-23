@@ -131,6 +131,36 @@ async function transport(spec: TransportSpec): Promise<{
 
 (window as unknown as { __mix: Record<string, unknown> }).__mix.transport = transport;
 
+/**
+ * Worklet processors run per quantum before and after `times` flushes of the graph (a seek or a stall each).
+ * `workletUrl` is the mix worklet with a `processor-count` node, whose output is that number.
+ */
+async function flushes(
+	spec: Pick<Spec, 'workletUrl' | 'mix' | 'fps' | 'length'> & { at: number; times: number },
+): Promise<{ before: number; after: number }> {
+	setMixWorkletUrl(spec.workletUrl);
+	const sr = spec.mix.sampleRate;
+	const ctx = new OfflineAudioContext({ numberOfChannels: 1, length: spec.length, sampleRate: sr });
+	const mute = ctx.createGain();
+	mute.gain.value = 0;
+	mute.connect(ctx.destination);
+	const graph = new MixGraph(ctx as unknown as AudioContext, mute);
+	if (!(await mixWorkletReady(ctx))) throw new Error('the mix worklet did not load');
+	new AudioWorkletNode(ctx, 'processor-count').connect(ctx.destination);
+	graph.update(spec.mix, [], 0, spec.fps);
+	void ctx.suspend(spec.at / sr).then(async () => {
+		for (let i = 0; i < spec.times; i++) graph.flush();
+		await ctx.resume();
+	});
+	// an offline context takes in the nodes' messages while it is suspended
+	void ctx.suspend((spec.at + 1280) / sr).then(() => ctx.resume());
+	const out = (await ctx.startRendering()).getChannelData(0);
+	graph.dispose();
+	return { before: out[spec.at - 1]!, after: out[spec.length - 1]! };
+}
+
+(window as unknown as { __mix: Record<string, unknown> }).__mix.flushes = flushes;
+
 type PlayedSpec = Spec & {
 	/** Sequence frames per second as a number (frame boundaries of the simulated picture clock). */
 	fpsValue: number;
