@@ -3,7 +3,12 @@ import { act, render } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createStore } from 'zustand/vanilla';
 import { EditorSession, gestureFrames, MemoryProjectStore } from '../src/index.ts';
-import { FreezeStoreUpdates, useStoreSelector } from '../src/react/index.ts';
+import {
+	FreezeStoreUpdates,
+	SessionProvider,
+	useStoreSelector,
+	useTransportFrame,
+} from '../src/react/index.ts';
 
 const NOW = '2026-10-09T10:00:00.000Z';
 
@@ -78,5 +83,29 @@ describe('FreezeStoreUpdates (panels in background tabs)', () => {
 		expect(r.getByTestId('v').textContent).toBe('3');
 		act(() => store.setState({ n: 4 }));
 		expect(r.getByTestId('v').textContent).toBe('4');
+	});
+
+	it('the playhead does not re-render a frozen panel, which shows the current frame when unfrozen', async () => {
+		const session = await openSession();
+		session.transport.setMaxFrame(100);
+		let renders = 0;
+		function View() {
+			renders++;
+			return <span data-testid="f">{useTransportFrame(0).frame}</span>;
+		}
+		const ui = (frozen: boolean) => (
+			<SessionProvider session={session}>
+				<FreezeStoreUpdates frozen={frozen}>
+					<View />
+				</FreezeStoreUpdates>
+			</SessionProvider>
+		);
+		const r = render(ui(true));
+		const before = renders;
+		act(() => session.transport.reportFrame(10));
+		act(() => session.transport.reportFrame(11));
+		expect(renders).toBe(before);
+		r.rerender(ui(false));
+		expect(r.getByTestId('f').textContent).toBe('11');
 	});
 });

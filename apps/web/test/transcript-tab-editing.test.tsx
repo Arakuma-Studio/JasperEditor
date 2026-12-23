@@ -100,6 +100,22 @@ function editWordTo(i: number, text: string) {
 	});
 }
 
+it('the word under the playhead is marked as it plays, without rendering the other words again', () => {
+	const f = setup();
+	const seconds = (s: number) => act(() => f.session.transport.seek(s * 30));
+	const marked = () =>
+		[...f.ui.container.querySelectorAll('[data-current]')].map((e) => e.getAttribute('data-testid'));
+	const rendered = vi.spyOn(Number.prototype, 'toFixed');
+	seconds(0.6);
+	expect(marked()).toEqual(['text.transcript.word.1']);
+	seconds(2.1);
+	expect(marked()).toEqual(['text.transcript.word.5']);
+	seconds(0);
+	expect(marked()).toEqual([]);
+	// every word's tooltip formats its time when the list renders
+	expect(rendered).not.toHaveBeenCalled();
+});
+
 describe('manual fixes and their offers (SC-071 / SC-085)', () => {
 	it('a double-click fix offers Replace all N: one transaction, one undo step', () => {
 		const { session, texts } = setup();

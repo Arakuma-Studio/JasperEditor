@@ -116,3 +116,34 @@ buffers, computes the same trigonometric table and runs the same transform.
 Long-running processors normally reuse plans, so they receive no per-block
 optimization. No document, UI or export-routing behavior changed; no rendering
 goldens were updated. Parent integration runs cover the complete repository gate.
+
+# Preview audio that broke up after minutes of playing
+
+A 12-minute 60 fps sequence (474 audio clips, at most eight mounted, loudness on, a long transcript) played in pieces,
+worse with time; reloading the tab helped for some minutes. Two causes, each feeding the other:
+
+- **Limiters left running.** `MixGraph.flush` replaces the loudness limiter at every seek and every stall. An
+  AudioWorklet processor whose `process` returns true is run on every quantum until its context closes, disconnected or
+  not, and the limiter and the meters always returned true. The graph now tells a node it drops (`retireWorklet`) and
+  the processor ends, as effect slots already did.
+- **A hidden panel that took longer than a frame.** The Transcript tab followed the playhead 15 times a second and
+  rendered every word each time. `useTransportFrame` ignored `FreezeStoreUpdates`, so this happened in a background tab
+  too. Remotion restarts its video iterator when the picture skips a frame, which holds playback and suspends the
+  audio: one break per second here, and one more limiter each. Frozen panels no longer follow the playhead, and a
+  visible transcript re-renders only the word left and the word reached.
+
+Measured in the dev editor (headless Chrome, software video decoding, 8 logical CPUs, load 1–3), the same 25 s from
+05:30, stand-in footage at 320×180. Audio thread load is Chrome's `renderCapacity`.
+
+| | Before | After |
+|---|---:|---:|
+| Audio suspensions while playing | 25 | 0 |
+| Animation frames over 100 ms late | 17 | 0 |
+| Worklet processors, start → end | 10 → 16 | 10 → 10 |
+| Main thread busy | 47–78 % | 30–48 % |
+
+With 1080p stand-in footage (more stalls on this machine) the version before reached 50 processors and 23 % audio
+thread load in 40 s, from 10 and 5 %. Regression tests: `audio-preview-transport.test.ts` (flushes), `ui-perf.test.tsx`
+(frozen playhead), `transcript-tab-editing.test.tsx` (word marking).
+
+Limits: Remotion still suspends the audio when the picture skips a frame for another reason.
