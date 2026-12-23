@@ -206,7 +206,11 @@ describe('several ranges in one file', () => {
 	it('single-frame ranges give one frame each, in order (a review sheet of cuts)', async () => {
 		const at = [70, 10, 40, 100, 25];
 		const { file } = await exportFile(
-			settings({ range: { type: 'ranges', ranges: at.map((f) => ({ startFrame: f, endFrame: f + 1 })) } }),
+			settings({
+				range: { type: 'ranges', ranges: at.map((f) => ({ startFrame: f, endFrame: f + 1 })) },
+				// (a normalised delivery's sound is copied into the file, not encoded with the picture)
+				audio: { codec: 'aac', sampleRate: 48000, channels: 2, normalize: { targetLufs: -14, truePeakDb: -1 } },
+			}),
 		);
 		expect(videoFrames(file)).toBe(at.length);
 		const program = await Promise.all(at.map(programStill));
