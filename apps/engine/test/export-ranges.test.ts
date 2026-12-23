@@ -203,6 +203,19 @@ describe('several ranges in one file', () => {
 		expect((again.json() as EngineJob).id).toBe(done.id);
 	});
 
+	it('single-frame ranges give one frame each, in order (a review sheet of cuts)', async () => {
+		const at = [70, 10, 40, 100, 25];
+		const { file } = await exportFile(
+			settings({ range: { type: 'ranges', ranges: at.map((f) => ({ startFrame: f, endFrame: f + 1 })) } }),
+		);
+		expect(videoFrames(file)).toBe(at.length);
+		const program = await Promise.all(at.map(programStill));
+		for (const i of at.keys()) {
+			const like = program.map((still) => ssim(framePng(file, i), still));
+			expect(like.indexOf(Math.max(...like)), `file frame ${i}: ${like}`).toBe(i);
+		}
+	});
+
 	it('an audio-only file joins the mixes with the equal-power join fade', async () => {
 		const { job, file } = await exportFile(
 			settings({ container: 'wav', video: undefined, audio: undefined }),
