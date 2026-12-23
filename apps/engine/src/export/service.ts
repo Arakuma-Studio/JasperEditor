@@ -165,8 +165,13 @@ import {
 	segmentPolicyFromEnv,
 } from './segments.ts';
 import {
+	constantRate,
+	joinTiming,
+	misplacedFrame,
+	pieceList,
 	probeSourceFrames,
 	proresProfileMatches,
+	readSourceFrames,
 	SOURCE_CODECS,
 	type SourceFrames,
 	smartCodecOf,
@@ -690,6 +695,10 @@ export class ExportService {
 				reasons.push(`${name} is not at the sequence frame size`);
 				continue;
 			}
+			if (!constantRate(src.times, seq.fps)) {
+				reasons.push(`${name} has a variable frame rate`);
+				continue;
+			}
 			if (codec === 'h264' && src.pixFmt !== 'yuv420p') {
 				reasons.push(`${name} is ${src.pixFmt ?? 'an unknown pixel format'}; H.264 exports are 8-bit 4:2:0`);
 				continue;
@@ -765,6 +774,7 @@ export class ExportService {
 		const files: string[] = [];
 		const warnings: { code: string; message: string }[] = [];
 		let done = 0;
+		const sources = new Map<string, SourceFrames>();
 		for (const [i, p] of smart.pieces.entries()) {
 			const n = p.end - p.start;
 			const file = join(scratch, `piece-${i}.${ext}`);
@@ -775,6 +785,7 @@ export class ExportService {
 					local.path,
 					`${local.record.sizeBytes}:${local.record.mtimeMs}`,
 				);
+				sources.set(p.mediaId, src);
 				// Input seeking with stream copy starts at the keyframe at or before the time: a quarter frame into the
 				// GOP's first frame lands on its own keyframe; timestamps restart at 0 for the join.
 				const t = (src.times[p.sourceFrame] ?? 0) + (0.25 * o.fps.den) / o.fps.num;
@@ -870,105 +881,51 @@ export class ExportService {
 						]),
 					]
 				: ['-an'];
-		const rate = `${o.fps.num}/${o.fps.den}`;
-		let args: string[];
-		if (smart.codec === 'prores') {
-			const list = join(scratch, 'pieces.txt');
-			await writeFile(list, files.map((f) => `file '${f.replace(/'/g, "'\\''")}'`).join('\n'));
-			args = [
-				'-y',
-				'-f',
-				'concat',
-				'-safe',
-				'0',
-				'-i',
-				list,
-				...audioInput,
-				'-map',
-				'0:v:0',
-				'-c:v',
-				'copy',
-				...audioArgs(1),
-				'-frames:v',
-				String(o.frames),
-				'-f',
-				'mov',
-				output,
-			];
-		} else {
-			// One Annex B stream: every IDR carries its own SPS/PPS (copied GOPs the source's, encoded ones the encoder's).
-			const joined = join(scratch, 'joined.h264');
-			const handle = await open(joined, 'w');
-			try {
-				for (const [i, f] of files.entries()) {
-					const raw = join(scratch, `piece-${i}.h264`);
-					await this.deps.ff.run(
-						['-y', '-i', f, '-map', '0:v:0', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', raw],
-						{
-							signal: ctx.signal,
-							onSpawn: ctx.trackChild,
-						},
-					);
-					await handle.writeFile(await readFile(raw));
-					await rm(raw, { force: true });
-				}
-			} finally {
-				await handle.close();
-			}
-			// The raw stream has no timestamps: mux the picture first (CFR at the export rate), then the sound with it.
-			const video = join(scratch, `joined.${o.encoder?.container === 'mov' ? 'mov' : 'mp4'}`);
-			const vargs = [
-				'-y',
-				'-fflags',
-				'+genpts',
-				'-r',
-				rate,
-				'-f',
-				'h264',
-				'-i',
-				joined,
-				'-map',
-				'0:v:0',
-				'-c:v',
-				'copy',
-				'-tag:v',
-				'avc3',
-				'-frames:v',
-				String(o.frames),
-				video,
-			];
-			ctx.log(`ffmpeg ${commandLine(vargs)}`);
-			await this.deps.ff.run(vargs, { signal: ctx.signal, onSpawn: ctx.trackChild });
-			args = [
-				'-y',
-				'-i',
-				video,
-				...audioInput,
-				'-map',
-				'0:v:0',
-				'-c:v',
-				'copy',
-				'-tag:v',
-				'avc3',
-				...audioArgs(1),
-				...(o.color
-					? colorTagArgs(o.color)
-					: [
-							'-colorspace',
-							'bt709',
-							'-color_primaries',
-							'bt709',
-							'-color_trc',
-							'bt709',
-							'-color_range',
-							'tv',
-						]),
-				...(o.encoder?.container !== 'webm' ? ['-movflags', '+faststart'] : []),
-				'-f',
-				o.encoder?.container === 'mov' ? 'mov' : 'mp4',
-				output,
-			];
-		}
+		const reorder = Math.max(0, ...[...sources.values()].map((s) => s.reorder));
+		const list = join(scratch, 'pieces.txt');
+		await writeFile(list, pieceList(files, smart.pieces, o.fps));
+		const args = [
+			'-y',
+			'-f',
+			'concat',
+			'-safe',
+			'0',
+			'-i',
+			list,
+			...audioInput,
+			'-map',
+			'0:v:0',
+			'-c:v',
+			'copy',
+			'-bsf:v',
+			joinTiming(reorder, o.fps),
+			...audioArgs(1),
+			'-frames:v',
+			String(o.frames),
+			...(smart.codec === 'h264'
+				? [
+						'-tag:v',
+						'avc3',
+						...(o.color
+							? colorTagArgs(o.color)
+							: [
+									'-colorspace',
+									'bt709',
+									'-color_primaries',
+									'bt709',
+									'-color_trc',
+									'bt709',
+									'-color_range',
+									'tv',
+								]),
+						'-movflags',
+						'+faststart',
+					]
+				: []),
+			'-f',
+			smart.codec === 'prores' || o.encoder?.container === 'mov' ? 'mov' : 'mp4',
+			output,
+		];
 		ctx.log(`ffmpeg ${commandLine(args)}`);
 		await this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild });
 		const count = await this.deps.ff.countVideoFrames(output, { signal: ctx.signal });
@@ -981,6 +938,15 @@ export class ExportService {
 					expected: o.frames,
 					actual: count,
 				},
+			);
+		const joined = await readSourceFrames(this.deps.ff, output, ctx.signal);
+		const wrong = misplacedFrame(joined, smart.pieces, (id) => sources.get(id), o.fps);
+		if (wrong !== null)
+			throw new JobError(
+				'SMART_JOIN_TIMING',
+				`Frame ${wrong} of the joined file is not shown at its own time: export without Smart Render`,
+				false,
+				{ frame: wrong },
 			);
 		return { planned, frames: count, path: 'copy', remotionOutput: undefined, warnings, audio };
 	}

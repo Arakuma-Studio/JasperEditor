@@ -209,11 +209,16 @@ padded adjustment layouts, 3D runs on a texture backdrop and nested sequences as
   GOP when nothing decoded after it before the next keyframe shows earlier (no leading pictures); only whole closed
   GOPs inside a stretch are copied (all frames for intra-only sources such as ProRes); the frames around them,
   effects, transitions and other layers are rendered by the export's own path with its encoder.
-- **Seamless joining.** H.264: every piece to Annex B (`h264_mp4toannexb` puts the SPS/PPS before each IDR), joined
-  byte for byte, muxed as **`avc3`** (ISO/IEC 14496-15: parameter sets in the stream may change), so copied GOPs keep the
-  source's High-profile SPS/PPS and encoded ones carry OpenH264's; then the export mix is muxed. ProRes: pieces in MOV
-  joined with the concat demuxer (copy pieces start exactly on their frame: `-ss` a quarter frame into it,
-  `-avoid_negative_ts make_zero`).
+- **Seamless joining.** Copy pieces start exactly on their frame (`-ss` a quarter frame into it, `-avoid_negative_ts
+  make_zero`) and the concat demuxer joins the pieces, each at the frame it starts on in the export (`pieceList`).
+  H.264: `h264_mp4toannexb` (inserted by the demuxer) puts the SPS/PPS before each IDR and the file is muxed as
+  **`avc3`** (ISO/IEC 14496-15: parameter sets in the stream may change), so copied GOPs keep the source's High-profile
+  SPS/PPS and encoded ones carry the encoder's.
+- **Times** (`joinTiming`, a `setts` filter): each packet keeps its presentation frame, and the stream is decoded in
+  packet order, ahead of presentation by the most any copied source needs (`SourceFrames.reorder`). Joined as a raw
+  stream the pieces had no times and FFmpeg numbered the packets in decode order, so copied B-frames were shown out of
+  order. Copied sources must have a constant rate (`constantRate`; the plan says when one has not). After the join the export reads every packet's time back and
+  fails with `SMART_JOIN_TIMING` if a frame is not at its own (`misplacedFrame`).
 - **Default and explanation.** ProRes copies automatically (lossless); H.264 is opt-in (`smartRender: true`, Export ▸
   Smart Render, MCP `start_export smartRender`) because the copies keep the sources' bitrate and profile next to
   encoded frames. `plan.smart = {used, copiedFrames, reasons}` always says what is copied or why not ("The export frame

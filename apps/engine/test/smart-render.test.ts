@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { RenderPlan } from '@jasper/api';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { analysePackets } from '../src/export/smart.ts';
+import { analysePackets, misplacedFrame, type SmartPiece } from '../src/export/smart.ts';
 import { coreServices } from '../src/tools/services.ts';
 import { frameCodes } from './frame-codes.ts';
 import {
@@ -47,6 +47,22 @@ describe('GOP analysis and the copy/render split (pure)', () => {
 		expect(a.gopStarts).toEqual([0, 4]);
 		expect(a.allIntra).toBe(false);
 		expect(analysePackets([pk(0, true), pk(1, true)], 1).allIntra).toBe(true);
+	});
+
+	it('finds copied B-frames timed in decode order in a joined file', () => {
+		const fps = { num: 30, den: 1 };
+		const file = (pts: number[]) =>
+			analysePackets(
+				pts.map((p, i) => ({ pts: p, dts: i, key: i === 0 })),
+				1 / 30,
+			);
+		const source = file([0, 3, 1, 2]);
+		const pieces: SmartPiece[] = [
+			{ kind: 'render', start: 10, end: 12 },
+			{ kind: 'copy', start: 12, end: 16, mediaId: 'm', sourceFrame: 0 },
+		];
+		expect(misplacedFrame(file([0, 1, 2, 5, 3, 4]), pieces, () => source, fps)).toBeNull();
+		expect(misplacedFrame(file([0, 1, 2, 3, 4, 5]), pieces, () => source, fps)).toBe(3);
 	});
 });
 
@@ -161,6 +177,44 @@ describe('smart rendering exports (real ffmpeg)', () => {
 		);
 		expect(frameCodes(file, [0, 1, 19, 20, 21, 40, 53])).toEqual([10, 11, 29, 30, 31, 50, 63]);
 		expect(frameHashes(file, 20, 54)).toEqual(frameHashes(fixture('frame-code.mp4'), 30, 64));
+	}, 300_000);
+
+	it('H.264 with B-frames: every frame of copied and encoded stretches is shown at its own time', async () => {
+		const src = join(mkdtempSync(join(tmpdir(), 'smart-bframes-')), 'code-b.mp4');
+		execFileSync('ffmpeg', [
+			...['-v', 'error', '-y', '-i', fixture('frame-code.mp4'), '-an'],
+			...['-c:v', 'libx264', '-g', '16', '-bf', '3', '-x264-params', 'b-adapt=0:b-pyramid=normal:scenecut=0'],
+			src,
+		]);
+		const reg = await register(app, src);
+		const d = new DocBuilder();
+		const m = d.addMedia(reg);
+		// two clips cut off the keyframes (0, 16, 32, 48): encoded, copied, encoded, copied, encoded
+		const place = (at: number, from: number, to: number) => ({
+			type: 'clip.place',
+			source: { mediaId: m },
+			at,
+			audio: false,
+			sourceRange: { in: { sourceFrames: from }, out: { sourceFrames: to } },
+		});
+		d.tx([place(0, 5, 40), place(35, 11, 55)]);
+		const s = settings(d.seqId, { smartRender: true });
+		expect((await plan(d, s)).segments.map((x) => [x.startFrame, x.endFrame, x.mode])).toEqual([
+			[0, 11, 'native'],
+			[11, 27, 'copy'],
+			[27, 40, 'native'],
+			[40, 72, 'copy'],
+			[72, 79, 'native'],
+		]);
+		const { file } = await exportFile(d, s);
+		const shown = JSON.parse(
+			execFileSync('ffprobe', [
+				...['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'frame=pts_time', '-of', 'json', file],
+			]).toString(),
+		) as { frames: { pts_time: string }[] };
+		const all = Array.from({ length: 79 }, (_, i) => i);
+		expect(shown.frames.map((f) => Math.round(Number(f.pts_time) * 30 * 100) / 100)).toEqual(all);
+		expect(frameCodes(file, all)).toEqual(all.map((i) => (i < 35 ? i + 5 : i - 35 + 11)));
 	}, 300_000);
 
 	it('ProRes: copies every untouched frame and encodes only the edited stretch', async () => {

@@ -6,9 +6,10 @@
 // - GOP-aware: only whole *closed* GOPs are copied (a keyframe whose GOP shows nothing earlier than it — no leading
 //   pictures referencing the previous GOP); the frames before the first such GOP and after the last one are rendered.
 //   ProRes (and any all-intra source) copies frame-exact ranges.
-// - Seamless: H.264 / HEVC pieces are joined as one Annex B stream with in-band parameter sets at every IDR and muxed
-//   as `avc3` / `hev1` (ISO/IEC 14496-15: parameter sets may change in the stream), so copied GOPs keep the source's
-//   SPS/PPS and re-encoded GOPs carry the export encoder's; ProRes pieces join in one MOV track.
+// - Seamless: the pieces are joined by the concat demuxer. H.264 pieces carry in-band parameter sets at every IDR and
+//   are muxed as `avc3` (ISO/IEC 14496-15: parameter sets may change in the stream), so copied GOPs keep the source's
+//   SPS/PPS and re-encoded GOPs carry the export encoder's. Every packet keeps its presentation time (`joinTiming`):
+//   a raw stream has none, and FFmpeg would show copied B-frames in decode order.
 // The planner says why a sequence is not smart-rendered (`plan.smart.reasons`).
 import type { ExportSettings } from '@jasper/api';
 import type { CopyableRun } from '@jasper/project';
@@ -30,6 +31,10 @@ export type SourceFrames = {
 	gopStarts: number[];
 	/** Every frame is a keyframe (ProRes, intra-only streams). */
 	allIntra: boolean;
+	/** Frames decoding has to run ahead of presentation (0 = decoded in the order shown, no B-frames). */
+	reorder: number;
+	/** Presentation index of each packet, in decode order. */
+	shown: number[];
 };
 
 type Packet = { pts: number; dts: number; key: boolean };
@@ -62,12 +67,84 @@ export function analysePackets(
 		times: order.map((p) => p.pts * timeBase),
 		gopStarts,
 		allIntra: packets.length > 0 && packets.every((p) => p.key),
+		reorder: order.reduce((most, p, k) => Math.max(most, p.i - k), 0),
+		shown: packets.map((_, i) => presIndex.get(i)!),
+	};
+}
+
+/** Whether every frame `k` is shown `k` frame periods after the first (a quarter frame of rounding allowed). */
+export function constantRate(times: readonly number[], fps: { num: number; den: number }): boolean {
+	const t0 = times[0] ?? 0;
+	return times.every((t, k) => Math.abs(((t - t0) * fps.num) / fps.den - k) <= 0.25);
+}
+
+/** The concat demuxer's list of the pieces: each starts exactly where the lengths before it end. */
+export function pieceList(
+	files: readonly string[],
+	pieces: readonly SmartPiece[],
+	fps: { num: number; den: number },
+): string {
+	return files
+		.map((f, i) => {
+			const seconds = ((pieces[i]!.end - pieces[i]!.start) * fps.den) / fps.num;
+			return `file '${f.replace(/'/g, "'\\''")}'\nduration ${seconds.toFixed(6)}`;
+		})
+		.join('\n');
+}
+
+/**
+ * The bitstream filter that times the joined packets on the export's frame grid: each keeps its presentation frame,
+ * and the whole stream is decoded in packet order `reorder` frames ahead, the most any copied source needs, so
+ * pictures reordered in the copies (B-frames) and encoded pieces without any share one decode timeline.
+ */
+export function joinTiming(reorder: number, fps: { num: number; den: number }): string {
+	return `setts=time_base=${fps.den}/${fps.num}:pts='round(PTS*TB*${fps.num}/${fps.den})':dts='N-${reorder}':duration=1`;
+}
+
+/** Reads the frames and GOP structure of a file's first video stream. */
+export async function readSourceFrames(
+	ff: Ffmpeg,
+	path: string,
+	signal?: AbortSignal,
+): Promise<SourceFrames> {
+	const s = await ff.probeJson(
+		[
+			'-select_streams',
+			'v:0',
+			'-show_entries',
+			'stream=codec_name,profile,pix_fmt,width,height,time_base',
+			'-show_packets',
+			'-show_entries',
+			'packet=pts,dts,flags',
+			path,
+		],
+		signal ? { signal } : {},
+	);
+	const st = (s.streams as Record<string, unknown>[] | undefined)?.[0] ?? {};
+	const [num, den] = String(st.time_base ?? '1/1')
+		.split('/')
+		.map(Number);
+	const tb = (num ?? 1) / (den || 1);
+	const packets: Packet[] = ((s.packets as Record<string, unknown>[] | undefined) ?? [])
+		.map((p) => ({
+			pts: Number(p.pts),
+			dts: Number(p.dts ?? p.pts),
+			key: String(p.flags ?? '').includes('K'),
+		}))
+		.filter((p) => Number.isFinite(p.pts));
+	return {
+		codec: String(st.codec_name ?? ''),
+		profile: typeof st.profile === 'string' ? st.profile : null,
+		pixFmt: typeof st.pix_fmt === 'string' ? st.pix_fmt : null,
+		width: Number(st.width ?? 0),
+		height: Number(st.height ?? 0),
+		...analysePackets(packets, tb),
 	};
 }
 
 const cache = new Map<string, Promise<SourceFrames>>();
 
-/** Probes (cached per file and size/mtime key) the frames and GOP structure of a source. */
+/** `readSourceFrames`, cached per file and size/mtime key. */
 export function probeSourceFrames(
 	ff: Ffmpeg,
 	path: string,
@@ -77,46 +154,39 @@ export function probeSourceFrames(
 	const id = `${path}|${key}`;
 	let hit = cache.get(id);
 	if (!hit) {
-		hit = (async () => {
-			const s = await ff.probeJson(
-				[
-					'-select_streams',
-					'v:0',
-					'-show_entries',
-					'stream=codec_name,profile,pix_fmt,width,height,time_base',
-					'-show_packets',
-					'-show_entries',
-					'packet=pts,dts,flags',
-					path,
-				],
-				signal ? { signal } : {},
-			);
-			const st = (s.streams as Record<string, unknown>[] | undefined)?.[0] ?? {};
-			const [num, den] = String(st.time_base ?? '1/1')
-				.split('/')
-				.map(Number);
-			const tb = (num ?? 1) / (den || 1);
-			const packets: Packet[] = ((s.packets as Record<string, unknown>[] | undefined) ?? [])
-				.map((p) => ({
-					pts: Number(p.pts),
-					dts: Number(p.dts ?? p.pts),
-					key: String(p.flags ?? '').includes('K'),
-				}))
-				.filter((p) => Number.isFinite(p.pts));
-			return {
-				codec: String(st.codec_name ?? ''),
-				profile: typeof st.profile === 'string' ? st.profile : null,
-				pixFmt: typeof st.pix_fmt === 'string' ? st.pix_fmt : null,
-				width: Number(st.width ?? 0),
-				height: Number(st.height ?? 0),
-				...analysePackets(packets, tb),
-			};
-		})();
+		hit = readSourceFrames(ff, path, signal);
 		hit.catch(() => cache.delete(id));
 		cache.set(id, hit);
 		if (cache.size > 64) cache.delete(cache.keys().next().value!);
 	}
 	return hit;
+}
+
+/**
+ * The first frame of the joined file that is not shown at its own time, or null: encoded pieces play in packet order
+ * from their start, copied ones in the order their source shows them. Pure.
+ */
+export function misplacedFrame(
+	joined: Pick<SourceFrames, 'times' | 'shown'>,
+	pieces: readonly SmartPiece[],
+	frames: (mediaId: string) => Pick<SourceFrames, 'shown'> | undefined,
+	fps: { num: number; den: number },
+): number | null {
+	const origin = pieces[0]?.start ?? 0;
+	for (const p of pieces) {
+		const shown = p.kind === 'copy' ? frames(p.mediaId)?.shown : undefined;
+		for (let k = 0; k < p.end - p.start; k++) {
+			const packet = p.start - origin + k;
+			// whole closed GOPs are copied: as many packets as frames come before them in the source
+			const at =
+				p.kind === 'copy'
+					? p.start - origin + (shown?.[p.sourceFrame + k] ?? Number.NaN) - p.sourceFrame
+					: packet;
+			const time = joined.times[joined.shown[packet] ?? -1] ?? Number.NaN;
+			if (!(Math.abs((time * fps.num) / fps.den - at) <= 0.25)) return packet;
+		}
+	}
+	return null;
 }
 
 export type SmartPiece =

@@ -199,9 +199,14 @@ const errorLines = (s: string) =>
 		.filter(Boolean)
 		.slice(0, MAX_ERROR_LINES);
 
+/** Marks the frame-time lines ffmpeg writes to stderr between its errors. */
+const FRAME_TIME = 'frame-time';
+const FRAME_TIME_RE = /^frame-time (-?\d+) (\d+)\/(\d+)$/;
+
 /**
  * Decodes the first video stream once: normalised luma (0 = black level, 1 = white level; limited-range video maps
- * Y 16…235) of the frames in `keep` — the frame's mean and its brightest cell of the `blackGrid` grid —, the decoded frame count and the decoder's error lines.
+ * Y 16…235) of the frames in `keep` — the frame's mean and its brightest cell of the `blackGrid` grid —, the decoded
+ * frame count and the errors: the decoder's lines, frames shown out of order and a picture that does not start at 0.
  */
 export async function measureVideo(
 	ff: Ffmpeg,
@@ -215,12 +220,19 @@ export async function measureVideo(
 	const child = ff.spawnRaw(
 		[
 			...LOCAL_PROTOCOLS,
+			// the file's own times, not shifted to start at 0
+			'-copyts',
 			'-i',
 			file,
 			'-map',
 			'0:v:0',
 			'-fps_mode',
 			'passthrough',
+			// the time of every decoded frame, in the order the decoder shows them (lines on stderr)
+			'-stats_enc_pre:v',
+			'pipe:2',
+			'-stats_enc_pre_fmt:v',
+			`${FRAME_TIME} {ptsi} {tbi}`,
 			'-vf',
 			rgb
 				? `scale=${LUMA_W}:${LUMA_H}:flags=area,format=gray`
@@ -232,8 +244,28 @@ export async function measureVideo(
 		spawnOpts(o),
 	);
 	let stderr = '';
+	let line = '';
+	let timed = 0;
+	let first: number | null = null;
+	let last = Number.NEGATIVE_INFINITY;
+	let backwards = 0;
+	let backwardsAt = 0;
+	const onLine = (l: string) => {
+		const m = FRAME_TIME_RE.exec(l);
+		if (!m) {
+			stderr = `${stderr}${l}\n`.slice(-16_000);
+			return;
+		}
+		const t = (Number(m[1]) * Number(m[2])) / Number(m[3]);
+		if (first === null) first = t;
+		if (t <= last && backwards++ === 0) backwardsAt = timed;
+		last = t;
+		timed++;
+	};
 	child.stderr?.setEncoding('utf8').on('data', (c: string) => {
-		stderr = (stderr + c).slice(-16_000);
+		const lines = (line + c).split('\n');
+		line = lines.pop()!.slice(-16_000);
+		for (const l of lines) onLine(l);
 	});
 	const exited = new Promise<number | null>((resolve) => {
 		child.once('close', (code) => resolve(code));
@@ -273,7 +305,13 @@ export async function measureVideo(
 	}
 	const code = await exited;
 	if (o.signal?.aborted) throw new Error('cancelled');
-	const errors = errorLines(stderr);
+	onLine(line);
+	const errors: string[] = [];
+	if (backwards)
+		errors.push(`${backwards} of ${timed} frames are shown out of order (the first is frame ${backwardsAt})`);
+	if (first !== null && Math.abs(first) > VERIFY_THRESHOLDS.startToleranceSec)
+		errors.push(`The picture starts at ${(first as number).toFixed(3)} s instead of 0`);
+	errors.push(...errorLines(stderr));
 	if (code !== 0 && !errors.length) errors.push(`The video decoder exited ${code}`);
 	return { luma, frames, errors };
 }

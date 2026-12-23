@@ -21,6 +21,8 @@ export const VERIFY_THRESHOLDS = {
 	durationToleranceSec: 0.05,
 	/** `av-skew`: video and audio stream ends differ at most this much. */
 	avSkewMaxSec: 0.25,
+	/** `decode`: the first frame is shown at most this far from 0. */
+	startToleranceSec: 0.01,
 	/** `streams`: frame rate difference still taken as the same rate (fps). */
 	frameRateToleranceFps: 0.01,
 	/** `cut-black` / `cut-flash`: frames on each side of a cut whose picture is judged. */
@@ -224,7 +226,7 @@ export type VerifyChecks = 'fast' | 'full';
 
 /** Measurements of a full verification (decoded). */
 export type FullMeasurements = {
-	/** Decoder error lines (empty = the streams decoded cleanly). */
+	/** Decoder error lines, frames out of order, a picture not starting at 0 (empty = the streams decoded cleanly). */
 	decodeErrors: string[];
 	/** Normalised luma per file frame (only frames around cuts). */
 	luma: ReadonlyMap<number, FrameLuma>;

@@ -37,7 +37,9 @@ tolerances and pinning documented thresholds to code by a test — [`licenses/po
   per status. A check with findings lists one row per finding (at most 50, then one row counting the rest, whose
   `frames` are their `at.frame`s); a clean check is one `pass` row. `at.frame` is the sequence frame the file time shows (range start + ⌊sec × fps⌋), its
   timecode with the sequence's start timecode and drop-frame setting.
-  - `decode` (format): both streams decode with no decoder error lines.
+  - `decode` (format): both streams decode with no decoder error lines, every picture is shown later than the one before
+    it and the first is shown at 0 (±10 ms). Reported: a smart-rendered file whose copied B-frames had lost their times
+    verified (`previews.md` §6).
   - `streams` (format): video codec, frame size, frame rate (±0.01 fps), pixel format (same chroma subsampling, at
     least the bit depth, alpha when asked: the encoder's input `nv12` is the file's `yuv420p`, a ProRes 4444 decodes as
     12-bit), audio codec, sample rate and channels; a stream the export did not ask for (audio of a picture-only export)
@@ -246,6 +248,7 @@ A/V end skew are adapted from kajisho5/ffmpeg-skill (MIT, `licenses/ported/ffmpe
 |---|---|---|---|
 | `durationToleranceSec` | 0.05 | s | `duration`: \|file − range\| ≤ max(1 frame, this) |
 | `avSkewMaxSec` | 0.25 | s | `av-skew`: \|audio end − video end\| |
+| `startToleranceSec` | 0.01 | s | `decode`: the first frame is shown this close to 0 |
 | `frameRateToleranceFps` | 0.01 | fps | `streams` / `target-frame-rate`: rates this close are the same |
 | `cutWindowFrames` | 2 | frames | `cut-black` / `cut-flash`: frames each side of a cut judged |
 | `blackLuma` | 0.062745 | normalised luma | `cut-black`: 16/255; a frame is black when the mean luma of every grid cell is under it |
