@@ -676,7 +676,12 @@ describe('kernel streams and the memory preflight (AS-072, AS-074)', () => {
 		const snap = snapOf(d);
 		const shaken = snap.videoTracks.flatMap((t) => t.clips).filter((c) => 'text' in c.source);
 		expect(shaken.every((c) => loweredRefusal(c) === 'S_Shake motion blur')).toBe(true);
-		expect(shakeRuns(shaken.filter(runEligible), (c) => c).map((r) => r.length)).toEqual([120, 80]);
+		expect(
+			shakeRuns(
+				shaken.filter((c) => runEligible(c, undefined)),
+				(c) => c,
+			).map((r) => r.length),
+		).toEqual([120, 80]);
 		const est = estimateComposite(snap, { start: 0, end: 200 * 30 + 600 });
 		expect(est.inputs.masters).toBe(3);
 	});
