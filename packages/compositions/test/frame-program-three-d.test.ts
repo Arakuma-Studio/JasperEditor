@@ -395,37 +395,44 @@ describe.runIf(CHROME)('Advanced 3D as a frame program', { timeout: 300_000 }, (
 		return { ...s, members: members.map((m) => m.clipId) };
 	}
 
-	async function draw(range: FrameRange, mediaPicture: (id: string) => Rgba8): Promise<Rgba8> {
+	async function draw(
+		range: FrameRange,
+		mediaPicture: (id: string) => Rgba8,
+		alpha: boolean,
+	): Promise<Rgba8> {
 		const pictures: Pictures = {};
 		range.tables.sources.forEach((s, i) => {
 			if (s.kind === 'baked') pictures[i] = base64(premultiplied(text));
 			else if (s.kind === 'image') pictures[i] = base64(mediaPicture(s.mediaId));
 		});
 		const bytes = Buffer.from(encodeRange(range)).toString('base64');
-		const [px] = await page.evaluate(([b, p]) => runFrames(b, p), [bytes, pictures] as const);
+		const [px] = await page.evaluate(([b, p, a]) => runFrames(b, p, a), [bytes, pictures, alpha] as const);
 		const { width, height } = range.header;
 		return { width, height, data: new Uint8Array(Buffer.from(px!, 'base64')) };
 	}
 	const plan = (doc: Doc, more: Partial<PlanOptions> = {}) =>
 		planRange(doc, { start: FRAME_NO, end: FRAME_NO + 1, bakes, assets, ...more });
 
-	it.each(Object.entries(CASES))('%s', async (_, c) => {
+	const compare = async (c: Case, transparent: boolean) => {
 		const { doc, tile, text: title, members } = setup(c);
-		const range = plan(doc);
+		const card = doc.videoTracks[0]!.clips[0]!.source as { mediaId: string };
+		if (transparent) doc.videoTracks[0]!.clips = [];
+		const range = plan(doc, { transparent });
 		expect(range.frames[0]!.unsupported).toEqual([]);
 		expect(range.header.version).toBe(DRAW_LIST_VERSION);
 		// Without it Mesa hashes and importance-samples with 16-bit ints.
 		for (const p of range.tables.programs) expect(p.fragment).toContain('precision highp int;');
-		const card = doc.videoTracks[0]!.clips[0]!.source as { mediaId: string };
-		const got = await draw(range, (id) =>
-			id === card.mediaId || id === 'env' ? goldenCard() : goldenTile(),
+		const got = await draw(
+			range,
+			(id) => (id === card.mediaId || id === 'env' ? goldenCard() : goldenTile()),
+			transparent,
 		);
 		const reference: Reference = {
 			doc,
 			frame: FRAME_NO,
 			members,
 			pictures: { [tile.clipId]: base64(goldenTile()), [title.clipId]: base64(text) },
-			backdrop: base64(goldenCard()),
+			backdrop: base64(transparent ? rgba8(GW, GH) : goldenCard()),
 			...(c.model
 				? { model: { bytes: Buffer.from(CUBE).toString('base64'), texture: base64(goldenTile()) } }
 				: {}),
@@ -433,10 +440,18 @@ describe.runIf(CHROME)('Advanced 3D as a frame program', { timeout: 300_000 }, (
 			...(c.image ? { image: base64(goldenCard()) } : {}),
 		};
 		const px = await page.evaluate((r) => referenceAdvanced(r), reference);
-		const want = { ...got, data: new Uint8Array(Buffer.from(px, 'base64')) };
+		const want = premultiplied({ ...got, data: new Uint8Array(Buffer.from(px, 'base64')) });
 		const d = diffImages(got, want);
 		expect(d.psnr, formatDiff(d)).toBeGreaterThan(c.psnr);
-	});
+	};
+
+	it.each(Object.entries(CASES))('%s', (_, c) => compare(c, false));
+
+	it.each([
+		'layers, a spot light with shadows and an ambient light',
+		'rough glass over the sequence and an opaque layer',
+		'glints, exposure and an inflated solid',
+	])('%s, in a frame with alpha', (name) => compare(CASES[name]!, true));
 
 	it.each([
 		['a rim', face('flat', 'rim')],

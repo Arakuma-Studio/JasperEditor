@@ -54,6 +54,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		}
 		return f;
 	};
+	const clear = !!opts.transparent;
 	const planner = new SequencePlanner(
 		{
 			emit,
@@ -64,7 +65,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 			facts: (id, rate, height) => facts(id, opts.facts, rate, height),
 			fileFacts: (url, rate, height) => facts(url, opts.fileFacts, rate, height),
 		},
-		doc,
+		clear ? { ...doc, settings: { ...doc.settings, backgroundColor: [0, 0, 0, 0] } } : doc,
 	);
 	const { out } = planner;
 	const { width, height, fps, backgroundColor: bg } = doc.settings;
@@ -85,12 +86,15 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		tables: emit.tables,
 		frame(n) {
 			emit.begin(n);
-			const s = planner.compose(n, behind);
+			const s = planner.compose(n, clear ? null : behind);
 			let ref = s.ref;
 			if (ref === null)
-				ref = black && s.fill!.every((v, i) => v === behind[i]) ? EMPTY : planner.fill(s.fill!);
+				ref =
+					!s.fill || (black && !clear && s.fill.every((v, i) => v === behind[i]))
+						? EMPTY
+						: planner.fill(s.fill);
 			// Effects cut holes in the stack: the background shows through them. Black needs no pass (premultiplied).
-			else if (!s.opaque && !black)
+			else if (!s.opaque && !black && !clear)
 				ref = emit.pass({
 					label: 'background',
 					fragment: PLACE_FS,
