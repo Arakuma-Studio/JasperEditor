@@ -129,6 +129,17 @@ export const EngineCapabilitiesSchema = z.object({
 		remotionBinaries: RemotionBinariesSchema.optional(),
 		/** WebGL of the render browser (absent: engines before the probe reported it). */
 		remotionGraphics: RemotionGraphicsSchema.optional(),
+		/**
+		 * The browser that captures web content. `slow`: the installed Chrome does it, and no faster one exists for this
+		 * computer; `needs-browser-download`: so it does until the first capture has fetched the capture's own.
+		 */
+		webCapture: z
+			.object({
+				state: z.enum(['ready', 'needs-browser-download', 'downloading', 'slow', 'unavailable']),
+				/** Why the last download failed. */
+				message: z.string().optional(),
+			})
+			.optional(),
 		fframes: z.enum(['ready', 'unavailable']),
 		fframesReason: z.string().optional(),
 	}),

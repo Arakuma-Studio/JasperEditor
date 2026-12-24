@@ -9,6 +9,11 @@ export const NetworkSettingsSchema = z.object({
 	 * are still used, missing ones block exports by name.
 	 */
 	platformAssets: z.boolean(),
+	/**
+	 * Download the browser that captures web content (Chrome for Testing's headless shell) when a capture first misses
+	 * it; absent = on. Off: captures use the installed Chrome.
+	 */
+	captureBrowser: z.boolean().optional(),
 });
 export type NetworkSettings = z.infer<typeof NetworkSettingsSchema>;
 export const DEFAULT_NETWORK_SETTINGS: NetworkSettings = { platformAssets: true };

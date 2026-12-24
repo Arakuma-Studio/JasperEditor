@@ -108,9 +108,10 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
   session's environment (`DISPLAY`, `XAUTHORITY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`; they can be read
   from `/proc/<pid of plasmashell or gnome-shell>/environ`). `JASPER_REMOTION_GL=angle-egl` (or `angle`, `vulkan`,
   `swangle`, `default`, `off`) forces one back end and skips the search.
-- Optional: `chrome-headless-shell` in `<appdir>/browsers/` (or its path in `JASPER_CAPTURE_BROWSER`) makes graphics
-  bundles, HTML compositions and baked text layers render several times faster: only frames that change are captured
-  ([details](docs/wp-notes/web-capture.md)). Without it every frame is captured in the browser above.
+- Graphics bundles, HTML compositions and baked layers are captured with `chrome-headless-shell`, which only draws the
+  frames that change ([details](docs/wp-notes/web-capture.md)). On Linux and Windows (x64) the engine downloads it to
+  `<appdir>/browsers/` the first time it misses it (about 120 MB; off in Preferences ▸ Privacy & Network);
+  `JASPER_CAPTURE_BROWSER` names another one. Until then, and elsewhere, the browser above captures every frame.
 
 ## Quick start
 

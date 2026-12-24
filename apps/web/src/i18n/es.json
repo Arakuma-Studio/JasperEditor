@@ -13899,5 +13899,12 @@
   "Transcripts are made on this computer with NVIDIA Parakeet or OpenAI Whisper (ONNX Runtime); no audio leaves the machine. Models are downloaded once, on request.": "Las transcripciones se crean en este equipo con NVIDIA Parakeet u OpenAI Whisper (ONNX Runtime); ningún audio sale de la máquina. Los modelos se descargan una vez, bajo petición.",
   "Automatic Rendering and Cleaning": "Renderizado y limpieza automáticos",
   "Render in advance": "Renderizar por adelantado",
-  "While the editor is open and idle, so that exports start with renders ready": "Mientras el editor está abierto e inactivo, para que las exportaciones empiecen con los renders listos"
+  "While the editor is open and idle, so that exports start with renders ready": "Mientras el editor está abierto e inactivo, para que las exportaciones empiecen con los renders listos",
+  "Browser for web content": "Navegador para contenido web",
+  "Compositions and effects made with web technology are drawn by a browser. The first time one is rendered, JasperEditor downloads a small build of Chrome from Google (about 120 MB), checks it and keeps it on this computer. When this is off, or until the download is done, the installed Chrome is used, which is slower.": "Las composiciones y los efectos hechos con tecnología web los dibuja un navegador. La primera vez que se renderiza uno, JasperEditor descarga una versión pequeña de Chrome de Google (unos 120 MB), la comprueba y la guarda en este equipo. Si esto está desactivado, o hasta que termine la descarga, se usa el Chrome instalado, que es más lento.",
+  "Download the browser that renders web content faster": "Descargar el navegador que renderiza más rápido el contenido web",
+  "Web content capture": "Captura de contenido web",
+  "Installed Chrome (a faster browser is downloaded on first use)": "Chrome instalado (se descarga un navegador más rápido con el primer uso)",
+  "Installed Chrome (downloading a faster browser)": "Chrome instalado (descargando un navegador más rápido)",
+  "Installed Chrome": "Chrome instalado"
 }

@@ -39,6 +39,7 @@ import { RemotionService } from '../remotion/service.ts';
 import { UploadService } from '../uploads/service.ts';
 import { WebCaptureService } from '../web-capture/service.ts';
 import { captureBrowser } from '../web-capture/shell.ts';
+import { ShellDownload } from '../web-capture/shell-download.ts';
 import { type CapabilityProvider, CapabilityService } from './capabilities.ts';
 import { EncoderService } from './encoders.ts';
 import { Ffmpeg, resolveBinaries, selfCheck } from './ffmpeg.ts';
@@ -239,15 +240,40 @@ export async function createCoreServices(
 		cacheDir: join(paths.cacheDir, 'raster'),
 		log: (m) => opts.log?.(m),
 	});
-	// (its browser is only asked for when a page has to be drawn)
+	const captureShell = (gl: string) =>
+		captureBrowser({ appdir: config.appdir, fallback: remotion.browserExecutable(), gl }, env);
+	const shellDownload = new ShellDownload({
+		dir: join(config.appdir, 'browsers'),
+		tmpDir: paths.tmpDir,
+		queue,
+		allowed: async () => (await remoteAssets.settings.get()).captureBrowser !== false,
+		onChange: () => capabilities.changed(),
+	});
+	capabilities.register(() => ({ render: { webCapture: shellDownload.state(captureShell('default')) } }));
 	const webCapture: WebCaptureService = new WebCaptureService({
 		dir: paths.mgDir,
-		browser: async () =>
-			captureBrowser(
-				{ appdir: config.appdir, fallback: remotion.browserExecutable(), gl: await remotion.renderGl() },
-				env,
-			),
+		browser: async () => {
+			const browser = captureShell(await remotion.renderGl());
+			if (!browser?.controlled && !env[ENV.CAPTURE_BROWSER])
+				void shellDownload.want().catch((e: Error) => opts.log?.(`[browser] ${e.message}`));
+			return browser;
+		},
 		onUse: (dir) => cache.touch(dir),
+		frames: {
+			start: () => remotion.startFrameServer(),
+			ffmpeg,
+			// Only what the page could fetch from the engine itself: the signature is checked as there.
+			resolve: async (src) => {
+				const own = `${origin()}/`;
+				if (!src.startsWith(own) || !signer.verify(src.slice(own.length - 1))) return null;
+				const [, folder, key, file, ...rest] = new URL(src).pathname.split('/').map(decodeURIComponent);
+				if (folder === 'media' && key && file === undefined) return registry.resolvePath(key);
+				if (folder !== 'mg' || !/^[0-9a-f]{40}$/.test(key ?? '') || file !== 'master.mov' || rest.length)
+					return null;
+				return join(paths.mgDir, key!, file);
+			},
+			...(opts.log ? { log: opts.log } : {}),
+		},
 		...(opts.log ? { log: opts.log } : {}),
 	});
 	const gpu = new GpuRenderService({
