@@ -49,7 +49,7 @@ the export.
 
 - `JASPER_GPU_RENDER`: `0` = never; `software` or `any` = any OpenGL device, without NVENC (tests).
 - `JASPER_RENDER`, `JASPER_RASTER`: the programs. Build: `pnpm raster:build && pnpm render:build`.
-- `JASPER_GPU_MEMORY_MB`: limit of textures per range worker (default 2048).
+- `JASPER_GPU_MEMORY_MB`: limit of textures per range worker (default 1536). With less than 7.5 GB free on the card at the start, one range is drawn at a time.
 - `JASPER_GPU_PLAN_WORKER=off`: plan on the engine's thread.
 
 ## Differences from the other paths

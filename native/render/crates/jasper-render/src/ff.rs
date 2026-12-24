@@ -216,9 +216,10 @@ impl FileWriter {
         if pixels == "nv12" {
             c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-i", "-"]);
         } else {
-            c.args(["-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"]);
+            c.args(["-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"]);
             c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
         }
+        // The host's arguments come last and win.
         c.args(encoder);
         if !encoder.iter().any(|a| a == "-f") {
             let format = match name.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {

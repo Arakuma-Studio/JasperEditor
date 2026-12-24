@@ -42,7 +42,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_host: 256, stock_rgba: 24, stock_least: 18, memory: 0, host_memory: 4 << 30 }, batch: 8, window: 768, device: None, lenient: false, discard: false, memory: 4 << 30 }
+        Self { pool: Config { gpu_lanes: 6, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_host: 256, stock_rgba: 24, stock_least: 18, memory: 0, host_memory: 4 << 30 }, batch: 8, window: 768, device: None, lenient: false, discard: false, memory: 2 << 30 }
     }
 }
 
@@ -150,7 +150,7 @@ struct Feeder<'a> {
     videos: &'a mut Videos,
     planner: Planner,
     /// Table entries sent already.
-    sent: [usize; 4],
+    sent: [usize; 5],
     time: u64,
 }
 
@@ -212,8 +212,8 @@ impl Feeder<'_> {
     /// The table entries the renderer has not seen, and where their pictures come from.
     fn grown<R: Read>(&mut self, r: &Reader<R>) -> Result<Grown> {
         let t = &r.tables;
-        let g = Grown { programs: t.programs[self.sent[0]..].to_vec(), shapes: t.shapes[self.sent[1]..].to_vec(), sources: t.sources[self.sent[2]..].to_vec(), data: t.data[self.sent[3]..].to_vec() };
-        self.sent = [t.programs.len(), t.shapes.len(), t.sources.len(), t.data.len()];
+        let g = Grown { programs: t.programs[self.sent[0]..].to_vec(), shapes: t.shapes[self.sent[1]..].to_vec(), sources: t.sources[self.sent[2]..].to_vec(), data: t.data[self.sent[3]..].to_vec(), meshes: t.meshes[self.sent[4]..].to_vec() };
+        self.sent = [t.programs.len(), t.shapes.len(), t.sources.len(), t.data.len(), t.meshes.len()];
         for s in &g.sources {
             let o = self.origin(s)?;
             self.origins.push(o);
@@ -402,7 +402,7 @@ impl Machine {
             let gpu = cuda.is_some();
             let (setup, reader, pool, shelf) = (&setup, &mut reader, &mut *pool, &mut *shelf);
             let feeder = sc.spawn(move || {
-                let mut feeder = Feeder { setup, lenient: opt.lenient, gpu, pool, origins: vec![], files: vec![], shelf, videos, planner: Planner::default(), sent: [0; 4], time: 0 };
+                let mut feeder = Feeder { setup, lenient: opt.lenient, gpu, pool, origins: vec![], files: vec![], shelf, videos, planner: Planner::default(), sent: [0; 5], time: 0 };
                 if let Err(e) = feeder.run(reader, &tx) {
                     feeder.pool.kick();
                     let _ = tx.send(Err(e));

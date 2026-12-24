@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type BakePlanner, encodeRange, type FrameRange, planRange } from '@jasper/frame-program';
-import type { Command } from '@jasper/project';
+import type { Command, MediaHandle } from '@jasper/project';
 import { diffImages, formatDiff, Tolerance } from '@jasper/testkit/golden';
 import { type Rgba8, rgba8 } from '@jasper/testkit/image';
 import { ffmpeg, oraclesAvailable } from '@jasper/testkit/oracle';
@@ -85,7 +85,12 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 	}
 
 	/** A frame of a scene's commands; `without` = what it needs and has no producer for in this test. */
-	async function frameOf(commands: Scene['commands'], frame: number, scale = 1) {
+	async function frameOf(
+		commands: Scene['commands'],
+		frame: number,
+		scale = 1,
+		more: { depth?: 8 | 16; handle?: Partial<MediaHandle>; movie?: Buffer } = {},
+	) {
 		const files = new Map<string, string>();
 		const asset = (kind: 'image' | 'video', file: string, w: number, h: number) =>
 			fxAsset({ base: 'http://x', dir } as never, kind, file, w, h);
@@ -103,12 +108,13 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 						durationFlicks: a.probe.durationFlicks,
 						hasAudio: false,
 						rotation: 0,
+						...more.handle,
 					};
 				},
 				resolveFont: () => 'x',
 			},
 		);
-		const range = planRange(doc, { start: frame, end: frame + 1, scale, bakes: noBakes });
+		const range = planRange(doc, { start: frame, end: frame + 1, scale, bakes: noBakes, depth: more.depth });
 		const record = range.frames[0]!;
 		const without = record.unsupported.map((u) => u.feature);
 		if (without.length) return { without };
@@ -119,7 +125,7 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 				pictures[source] = picture(files.get(s.mediaId) === 'card.png' ? goldenCard() : goldenTile());
 			else if (s.kind === 'video')
 				pictures[`${source}:${index}`] = picture(
-					rgba8(GW, GH, movie.subarray(index * GW * GH * 4, (index + 1) * GW * GH * 4)),
+					rgba8(GW, GH, (more.movie ?? movie).subarray(index * GW * GH * 4, (index + 1) * GW * GH * 4)),
 				);
 		}
 		const [image] = await draw(range, pictures);
@@ -198,6 +204,48 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 			expect(d.psnr, formatDiff(d)).toBeGreaterThan(45);
 		},
 	);
+
+	it.each(['lumetri', 'blend-css-1', 'fx-blur-sharpen', 'transition-cross-dissolve', 'three-d'])(
+		'%s with 16 bits between passes is the same picture',
+		async (name) => {
+			const scene = SCENES.find((s) => s.name === name)!;
+			const shallow = (await frameOf(scene.commands, scene.frame)).image!;
+			const deep = (await frameOf(scene.commands, scene.frame, 1, { depth: 16 })).image!;
+			const d = diffImages(deep, shallow);
+			expect(d.maxAbs, formatDiff(d)).toBeLessThanOrEqual(4);
+			expect(d.psnr, formatDiff(d)).toBeGreaterThan(50);
+		},
+	);
+
+	it('takes the colour a file was premultiplied over out of it', async () => {
+		// A ramp of alpha over white: red where it is opaque.
+		const px = Buffer.alloc(GW * GH * 4);
+		for (let i = 0; i < GW * GH; i++) {
+			const a = i % GW;
+			px.set([255, 255 - a, 255 - a, a], i * 4);
+		}
+		const video: Scene['commands'] = (m) => [
+			cmd({ type: 'media.register', ref: '$m', asset: m.asset('video', m.video, GW, GH) }),
+			cmd({ type: 'clip.place', source: { mediaId: '$m' }, at: 0, tracks: { video: 'V1' } }),
+		];
+		const at = async (invert: boolean) => {
+			const alpha = { mode: 'premultiplied' as const, matte: [1, 1, 1] as [number, number, number], invert };
+			const { image } = await frameOf(video, 0, 1, { movie: px, handle: { alpha: true, pixel: { alpha } } });
+			return [0, 1, 128, 255].map((x) => [...image!.data.subarray(x * 4, x * 4 + 3)]);
+		};
+		expect(await at(false)).toEqual([
+			[0, 0, 0],
+			[1, 0, 0],
+			[128, 0, 0],
+			[255, 0, 0],
+		]);
+		expect(await at(true)).toEqual([
+			[0, 0, 0],
+			[254, 0, 0],
+			[127, 0, 0],
+			[0, 0, 0],
+		]);
+	});
 });
 
 /** Each pixel the mean of four. */

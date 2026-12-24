@@ -12,13 +12,22 @@ import {
 } from '../../../../../packages/frame-program/src/index.ts';
 
 const S = 64;
-const head = '#version 300 es\nprecision highp float;\nprecision highp sampler3D;\nprecision highp sampler2DArray;\nin vec2 v_uv;\nout vec4 o;\n';
+const head =
+	'#version 300 es\nprecision highp float;\nprecision highp sampler3D;\nprecision highp sampler2DArray;\nin vec2 v_uv;\nout vec4 o;\n';
 const programs = [
-	{ fragment: `${head}uniform vec4 u_color; uniform float u_more; void main() { o = u_color + vec4(vec3(u_more), 0.0); }` },
+	{
+		fragment: `${head}uniform vec4 u_color; uniform float u_more; void main() { o = u_color + vec4(vec3(u_more), 0.0); }`,
+	},
 	{ fragment: `${head}uniform sampler2D u_in; void main() { o = texture(u_in, v_uv); }` },
-	{ fragment: `${head}uniform sampler2DArray u_l; void main() { o = vec4(texture(u_l, vec3(v_uv, v_uv.x < 0.5 ? 0.0 : 1.0)).rgb, 1.0); }` },
-	{ fragment: `${head}uniform sampler3D u_lut; uniform int u_i[2]; void main() { o = vec4(texelFetch(u_lut, ivec3(u_i[0], 0, u_i[1]), 0).rgb, 1.0); }` },
-	{ fragment: `${head}uniform sampler2D u_in; void main() { o = vec4(textureLod(u_in, v_uv, 1.0).rgb, 1.0); }` },
+	{
+		fragment: `${head}uniform sampler2DArray u_l; void main() { o = vec4(texture(u_l, vec3(v_uv, v_uv.x < 0.5 ? 0.0 : 1.0)).rgb, 1.0); }`,
+	},
+	{
+		fragment: `${head}uniform sampler3D u_lut; uniform int u_i[2]; void main() { o = vec4(texelFetch(u_lut, ivec3(u_i[0], 0, u_i[1]), 0).rgb, 1.0); }`,
+	},
+	{
+		fragment: `${head}uniform sampler2D u_in; void main() { o = vec4(textureLod(u_in, v_uv, 1.0).rgb, 1.0); }`,
+	},
 	{
 		// Two instances: the upper and the lower left quarter.
 		vertex: `#version 300 es
@@ -26,7 +35,15 @@ void main() { vec2 q = vec2(gl_VertexID & 1, gl_VertexID >> 1); gl_Position = ve
 		fragment: '#version 300 es\nprecision highp float; out vec4 o; void main() { o = vec4(0.25); }',
 	},
 ];
-const shape = (program: number, x: Partial<PassShape>): PassShape => ({ program, format: 'rgba8', blend: 'replace', samplers: [], uniforms: [], label: `p${program}`, ...x });
+const shape = (program: number, x: Partial<PassShape>): PassShape => ({
+	program,
+	format: 'rgba8',
+	blend: 'replace',
+	samplers: [],
+	uniforms: [],
+	label: `p${program}`,
+	...x,
+});
 const color = { name: 'u_color', type: 'vec4', count: 1 } as const;
 const input = { name: 'u_in', filter: 'linear' } as const;
 const shapes = [
@@ -34,7 +51,10 @@ const shapes = [
 	shape(0, { uniforms: [color], blend: 'over' }), // 1 fill over: must not see the u_more of shape 0
 	shape(1, { samplers: [input], blend: 'add' }), // 2 copy, added
 	shape(2, { samplers: [{ name: 'u_l', dim: 'array', filter: 'nearest', layers: 2 }] }), // 3
-	shape(3, { samplers: [{ name: 'u_lut', dim: '3d', filter: 'nearest' }], uniforms: [{ name: 'u_i', type: 'int', count: 2 }] }), // 4
+	shape(3, {
+		samplers: [{ name: 'u_lut', dim: '3d', filter: 'nearest' }],
+		uniforms: [{ name: 'u_i', type: 'int', count: 2 }],
+	}), // 4
 	shape(4, { samplers: [{ ...input, mips: true }] }), // 5
 	shape(5, { blend: 'add' }), // 6
 	shape(0, { uniforms: [color], blend: 'max', format: 'rgba16f' }), // 7
@@ -81,12 +101,28 @@ frame([pass(5, [], { inputs: [sourceRef(0)] })], 0, { sources: [use(0)] }); // 5
 frame([pass(6, [], { draw: [3, 2], region: [0, 0, S, 48], base: EMPTY })], 0); // 6
 frame([], sourceRef(0), { sources: [use(2)] }); // 7
 frame([], EMPTY); // 8
-frame([pass(7, gray(0.3)), pass(7, gray(0.8), { base: 0, region: [0, 0, 32, S] }), pass(7, gray(0.1), { base: 1 })], 2); // 9
+frame(
+	[
+		pass(7, gray(0.3)),
+		pass(7, gray(0.8), { base: 0, region: [0, 0, 32, S] }),
+		pass(7, gray(0.1), { base: 1 }),
+	],
+	2,
+); // 9
 
-const tables: RangeTables = { programs, shapes, sources, data, bakes: [] };
+const tables: RangeTables = { programs, shapes, sources, data, meshes: [], bakes: [] };
 const writer = new RangeWriter(tables);
 process.stdout.write(
-	writer.head({ version: 1, width: S, height: S, scale: 1, sequence: { id: 's', width: S, height: S }, fps: { num: 25, den: 1 }, start: 0, end: frames.length }),
+	writer.head({
+		version: 1,
+		width: S,
+		height: S,
+		scale: 1,
+		sequence: { id: 's', width: S, height: S },
+		fps: { num: 25, den: 1 },
+		start: 0,
+		end: frames.length,
+	}),
 );
 for (const f of frames) {
 	if (f.frame === 3) {

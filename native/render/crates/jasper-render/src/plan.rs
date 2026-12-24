@@ -98,7 +98,7 @@ mod tests {
     use crate::transport::{Pass, Use};
 
     fn pass(key: u64, inputs: &[Ref]) -> Pass {
-        Pass { shape: 0, width: 1, height: 1, region: [0, 0, 1, 1], base: Ref::Empty, draw: (3, 1), key, inputs: inputs.to_vec(), values: vec![] }
+        Pass { shape: 0, width: 1, height: 1, region: [0, 0, 1, 1], base: Ref::Empty, draw: (3, 1), key, inputs: inputs.to_vec(), values: vec![], draws: vec![] }
     }
     fn frame(passes: Vec<Pass>, output: usize) -> Frame {
         Frame { frame: 0, same: false, sources: vec![Use { source: 0, at: false, index: 0, time: 0 }; 2], passes, output: Ref::Pass(output) }

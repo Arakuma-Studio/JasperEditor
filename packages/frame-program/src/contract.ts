@@ -1,7 +1,8 @@
 // The frame program: a pure description of finished video frames as an ordered list of GPU passes over named sources.
 // Two executors run it with the same GLSL: WebGL2 in the preview and a native OpenGL ES 3 process in exports. This
 // file is the frozen contract between the planner (this package) and every executor and producer; a change that an
-// older executor would misread bumps `FRAME_PROGRAM_VERSION`.
+// older executor would misread bumps the version. A range says the lowest version that can draw it: 2 only when it has
+// draw lists (Advanced 3D), 1 otherwise.
 //
 // PIXEL RULES (every executor)
 // 1. Row 0 of every texture is the TOP row of the picture; `v_uv` (0,0) is the top-left corner. No pass flips. An
@@ -10,15 +11,18 @@
 // 3. `rgba8` targets store round-to-nearest; the rounding between passes is part of the picture. Dithering is off.
 // 4. Samplers clamp to edge. `linear` filters premultiplied texels, `nearest` picks one; with `mips` minification is
 //    trilinear over a chain made by `generateMipmap` after the texture was last written (sources and targets alike).
-// 5. Vertex attributes are never used. A pass without `vertex` is one triangle that covers the target:
+// 5. Vertex attributes are only used by the meshes of a draw list. A pass without `vertex` is one triangle that covers the target:
 //    `p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); v_uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);`
 // 6. GLSL is ES 3.00. Needed extensions: EXT_color_buffer_float, EXT_float_blend. The planner never uses a name a
 //    native driver reserves (`scripts/catalogue-programs.ts` lists every program for a driver to compile).
 // 7. All sizes, regions and paddings are whole pixels.
 
 export const FRAME_PROGRAM_VERSION = 1;
+/** Adds `RangeTables.meshes`, draw lists, `depth24`, `SamplerDef.wrap` and `mat4`. */
+export const DRAW_LIST_VERSION = 2;
 
-export type TextureFormat = 'rgba8' | 'rgba16f' | 'rgba32f';
+/** `depth24` (version 2): the depth of a draw list without colour, sampled `nearest` (its red channel, 0…1). */
+export type TextureFormat = 'rgba8' | 'rgba16f' | 'rgba32f' | 'depth24';
 export type Filter = 'linear' | 'nearest';
 
 // --- tables: written once per range, append-only, referred to by index -------------------------------------------------
@@ -32,6 +36,7 @@ export type UniformType =
 	| 'vec3'
 	| 'vec4'
 	| 'mat3'
+	| 'mat4'
 	| 'int'
 	| 'bool'
 	| 'ivec2'
@@ -39,8 +44,8 @@ export type UniformType =
 	| 'ivec4';
 
 /**
- * A uniform of a pass shape. Its words lie one after another in `PassRecord.values`, in table order: `float`, `vecN` and
- * `mat3` (column-major) as float32; `int`, `ivecN` and `bool` (0 / 1) as int32 BITS. `count` > 1 = an array (`float x[8]`).
+ * A uniform of a pass shape. Its words lie one after another in `PassRecord.values`, in table order: `float`, `vecN`,
+ * `mat3` and `mat4` (column-major) as float32; `int`, `ivecN` and `bool` (0 / 1) as int32 BITS. `count` > 1 = an array (`float x[8]`).
  */
 export type UniformDef = { name: string; type: UniformType; count: number };
 
@@ -53,9 +58,11 @@ export type SamplerDef = {
 	mips?: boolean;
 	/**
 	 * `array` only: how many inputs it takes (0…8). An `EMPTY` layer is transparent. All other layers of one
-	 * array have the same size (none: 1 × 1) and are `rgba8`; executors copy them into one array texture.
+	 * array have the same size and format (none: 1 × 1); executors copy them into one array texture.
 	 */
 	layers?: number;
+	/** `2d` only (version 2): instead of the edge, the picture goes on from its other side in x, or in x and y. */
+	wrap?: 'repeat-x' | 'repeat';
 };
 
 /**
@@ -63,11 +70,30 @@ export type SamplerDef = {
  * writes, `over` = premultiplied source-over (ONE, ONE_MINUS_SRC_ALPHA), `add`, `max`, `min`.
  */
 export type PassShape = {
+	/** -1 for a draw list: its draws have programs. */
 	program: number;
 	format: TextureFormat;
 	blend: 'replace' | 'over' | 'add' | 'max' | 'min';
 	samplers: SamplerDef[];
 	uniforms: UniformDef[];
+	/**
+	 * The pass only copies its first input, texel for texel, to have a target later passes can draw onto. If that input
+	 * really has the size and the format of the pass, an executor that is done with it may take it over instead.
+	 */
+	copy?: true;
+	/**
+	 * Version 2: this pass is a draw list. It has no program, samplers or uniforms of its own: its record carries `draws`,
+	 * drawn in order into one target of `samples` samples per pixel (1, 2 or 4; an executor may take the nearest its
+	 * driver has) with, if `depth`, a private depth buffer cleared to 1. `base` is `EMPTY` and `region` the whole target;
+	 * samples are averaged at the end. Format `depth24` = there is no colour, one sample, and the depth is the output.
+	 */
+	list?: { samples: 1 | 2 | 4; depth: boolean };
+	/**
+	 * Version 2: the shape of a draw of a list. Its `format` is that of the list. `depth` `test` keeps fragments that are
+	 * not behind what is stored (LEQUAL), `write` also stores theirs; `none` ignores the depth buffer. `offset` is
+	 * glPolygonOffset(factor, units).
+	 */
+	draw?: { depth: 'none' | 'test' | 'write'; offset?: [factor: number, units: number] };
 	/** What asked for the pass, for errors and profiles: `<effect id>#<pass>`, `composite`, … */
 	label: string;
 };
@@ -111,7 +137,10 @@ export type SourceDef = { width: number; height: number; opaque: boolean } & (
 			deinterlace?: 'top' | 'bottom';
 			store: 'rgba8' | 'rgba16f';
 	  }
-	/** A still: upright (EXIF), converted to sRGB if it carries a profile, premultiplied with rounding to nearest. */
+	/**
+	 * A still: upright (EXIF), converted to sRGB if it carries a profile, premultiplied with rounding to nearest. The
+	 * host hands over the picture as the media's alpha interpretation reads it (the `display` variant).
+	 */
 	| { kind: 'image'; mediaId: string }
 	/**
 	 * A picture (or `frames` pictures) a producer rasterises: text, captions, shapes, vector, Lottie, HTML. Already
@@ -121,7 +150,10 @@ export type SourceDef = { width: number; height: number; opaque: boolean } & (
 	| { kind: 'baked'; bake: number; key: string; frames: number }
 	/** One premultiplied RGBA colour, 0…1. */
 	| { kind: 'solid'; color: [number, number, number, number] }
-	/** Numbers a program reads with `texelFetch`; `data` = index of a `DataBlock`, rows from the top. */
+	/**
+	 * Numbers a program reads with `texelFetch`, or (`rgba8`) a premultiplied picture made while planning; `data` = index
+	 * of a `DataBlock`, rows from the top.
+	 */
 	| { kind: 'texels'; format: 'rgba32f' | 'rgba8'; data: number }
 	/** `size`³ RGB float32 table (red fastest); read with `texelFetch` or `linear` as the sampler says. */
 	| { kind: 'lut3d'; size: number; data: number }
@@ -151,8 +183,21 @@ export type BakeRequest = {
 	payload: unknown;
 };
 
+/**
+ * Triangles of a draw list (version 2). `vertices` is a data block of float32, `stride` of them per vertex; attribute
+ * `location` reads `size` of them from `offset`. `indices` is a data block of `count` uint32. The data policy of texels
+ * holds: a mesh of transient blocks is for the next frame only.
+ */
+export type MeshDef = {
+	vertices: number;
+	stride: number;
+	attributes: { location: number; size: 1 | 2 | 3 | 4; offset: number }[];
+	indices: number;
+	count: number;
+};
+
 export type RangeHeader = {
-	version: typeof FRAME_PROGRAM_VERSION;
+	version: typeof FRAME_PROGRAM_VERSION | typeof DRAW_LIST_VERSION;
 	/** The output picture in pixels. */
 	width: number;
 	height: number;
@@ -160,6 +205,8 @@ export type RangeHeader = {
 	scale: number;
 	sequence: { id: string; width: number; height: number };
 	fps: { num: number; den: number };
+	/** 16 = `output` is `rgba16f`, for an encoder with more than 8 bits. Absent = 8. */
+	depth?: 16;
 	/** Sequence frames [start, end) this range describes, in order, none missing. */
 	start: number;
 	end: number;
@@ -172,6 +219,8 @@ export type RangeTables = {
 	sources: SourceDef[];
 	data: DataBlock[];
 	bakes: BakeRequest[];
+	/** Version 2; empty in version 1. */
+	meshes: MeshDef[];
 };
 
 // --- records: one per frame --------------------------------------------------------------------------------------------
@@ -204,6 +253,19 @@ export const sourceUseOf = (r: ResourceRef): number => -2 - r;
 export type SourceUse = { source: number; pick: 'nearest' | 'at'; index: number; time: number };
 
 /**
+ * One draw of a list. `mesh` -1 = the covering triangle of rule 5 (its depth is 0.5: use it with `depth: 'none'`).
+ * `viewport` is glViewport in target pixels, clipped to it too. Culling is off.
+ */
+export type DrawRecord = {
+	shape: number;
+	mesh: number;
+	viewport: [x: number, y: number, width: number, height: number];
+	/** As in `PassRecord`, for the shape of the draw. */
+	inputs: ResourceRef[];
+	values: Float32Array;
+};
+
+/**
  * One pass. It makes a new texture of `width` × `height` and runs its program inside `region` only (a scissor in target
  * pixels; `v_uv` still spans the whole target).
  *
@@ -226,6 +288,8 @@ export type PassRecord = {
 	values: Float32Array;
 	/** Vertices and instances of a program with its own vertex shader; [3, 1] otherwise. */
 	draw: [vertices: number, instances: number];
+	/** Of a draw list, and only there. */
+	draws?: DrawRecord[];
 	/** An integer below 2^53. */
 	key: number;
 };

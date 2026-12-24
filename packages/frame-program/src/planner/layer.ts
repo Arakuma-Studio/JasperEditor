@@ -12,7 +12,7 @@ import {
 	sideCompToCanvas,
 	textContentPad,
 } from '@jasper/project';
-import { EMPTY, type ResourceRef } from '../contract.ts';
+import { type BakeRequest, EMPTY, type ResourceRef } from '../contract.ts';
 import { fxRemapFrame } from '../fx/time.ts';
 import { pictureLocalFrame } from '../layers/timing.ts';
 import { type ChainFrame, type ChainPlan, EffectChain, type SideTransition } from './chain.ts';
@@ -96,6 +96,23 @@ export class LayerPlanner {
 		const m = sideCompToCanvas(layerMapOf(props), { padding: { left: 0, top: 0 }, pxScale: 1 });
 		const { width, height } = this.scene.doc.settings;
 		return !!m && mapsInside(m, [0, 0, width, height], [0, 0, props.box.width, props.box.height]);
+	}
+
+	/** What a 3D model shows of its layer: its opacity. */
+	opacityAt(frame: number): number {
+		return this.opacity(this.props(frame), frame);
+	}
+
+	/**
+	 * The baked picture whose alpha is the outline of the layer at a frame, and the rectangle of the layer it fills; null
+	 * = there is none, or effects or masks give the layer another outline.
+	 */
+	outline(frame: number): { bake: BakeRequest; index: number; rect: Rect; size: Size } | null {
+		const { clip, scene } = this;
+		if (!this.plain || clip.effects.some((e) => e.enabled && FLIPS.has(e.effectId))) return null;
+		const src = this.source.at(pictureLocalFrame(clip, frame - clip.start, scene.doc.settings.fps));
+		const baked = src && scene.env.emit.bakedOf(src.ref);
+		return baked && { ...baked, rect: src.rect, size: src.size };
 	}
 
 	/** The picture at a sequence frame; null = it draws nothing there. */

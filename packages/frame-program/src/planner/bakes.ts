@@ -16,7 +16,7 @@ export type BakePicture = {
 	/** The letters of the text at a clip-local frame, for looks that read them. */
 	spans?: (local: number) => FxTextSpans | undefined;
 	animated: boolean;
-	/** Picture pixels per layer pixel of a producer that makes one size only; default the scale of the output. */
+	/** Picture pixels per layer pixel of a producer that makes one size only; default what the output shows of it. */
 	scale?: number;
 };
 
@@ -73,8 +73,7 @@ export class Bakes {
 	}
 
 	private request(from: number, to: number): { source: number; index: number[] } {
-		const { picture, planner, emit } = this;
-		const scale = picture.scale ?? this.scale;
+		const { picture, scale, planner, emit } = this;
 		const { rect, producer, payload } = picture;
 		const all: { local: number; content: number }[] = [];
 		for (let f = from; f <= to; f++) all.push({ local: f, content: this.contentAt(f) });

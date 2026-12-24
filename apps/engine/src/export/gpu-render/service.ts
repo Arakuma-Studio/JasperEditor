@@ -29,6 +29,10 @@ import { type FileEvent, KIND, message, withJob } from './protocol.ts';
 /** What is drawn at once: ranges in the process, and those planned while they run. */
 const WORKERS = 2;
 const AHEAD = 1;
+/** Textures of one range worker (MB). With two workers and stills the process then takes up to ≈ 7 GB of the card. */
+const MEMORY_MB = 1536;
+/** Free memory of the card (bytes) under which one worker has to do. */
+const TWO_WORKERS_FREE = 7.5e9;
 /** Longest run of pieces in one job: the encoder and the decoders go on over it. */
 const RUN_SEC = 30;
 
@@ -54,6 +58,7 @@ export const refusalText = (list: readonly { refusals: readonly Refusal[] }[]): 
 
 export class GpuRenderService {
 	private process: RenderProcess | null = null;
+	private workers = WORKERS;
 	private readonly plans: PlanPool;
 	private probe: Promise<GpuState> | null = null;
 	private last: GpuState = { ready: false, reason: 'the GPU renderer has not started yet' };
@@ -97,18 +102,24 @@ export class GpuRenderService {
 			// Any OpenGL device: for tests, and for machines without NVIDIA once they are measured.
 			const device = this.o.env.JASPER_GPU_RENDER;
 			const forced = device === 'any' || device === 'software' ? device : null;
-			this.process = new RenderProcess({
-				binary: render.path,
-				args: [
-					...(forced ? ['--device', forced] : ['--device', 'nvidia']),
-					'--workers',
-					String(WORKERS),
-					...this.memory(),
-				],
-				env: { JASPER_FFMPEG: this.o.ffmpeg },
-				...(this.o.log ? { log: this.o.log } : {}),
-			});
-			const h = await this.process.hello();
+			const start = async (workers: number) => {
+				this.process = new RenderProcess({
+					binary: render.path!,
+					args: [
+						...['--device', forced ?? 'nvidia', '--workers', String(workers), '--memory', this.memory()],
+						...['--gpu-lanes', '6'],
+					],
+					env: { JASPER_FFMPEG: this.o.ffmpeg! },
+					...(this.o.log ? { log: this.o.log } : {}),
+				});
+				this.workers = workers;
+				return this.process.hello();
+			};
+			let h = await start(WORKERS);
+			if (h.gpuMemory && h.gpuMemory.free < TWO_WORKERS_FREE) {
+				this.process!.close();
+				h = await start(1);
+			}
 			if (forced) return { ready: true, h264: null, hevc: null };
 			for (const part of ['cuda', 'glNvidia', 'nvdec', 'nvenc'] as const)
 				if (!h[part].ok) return no(`${part} is not available on this machine`);
@@ -118,9 +129,9 @@ export class GpuRenderService {
 		}
 	}
 
-	private memory(): string[] {
+	private memory(): string {
 		const mb = Number(this.o.env.JASPER_GPU_MEMORY_MB);
-		return ['--memory', String(Number.isFinite(mb) && mb >= 256 ? Math.floor(mb) : 2048)];
+		return String(Number.isFinite(mb) && mb >= 256 ? Math.floor(mb) : MEMORY_MB);
 	}
 
 	/** What decides the pixels and the encoded bytes besides the plan and this engine's code. */
@@ -230,7 +241,7 @@ export class GpuRenderService {
 				}
 			}
 		};
-		await Promise.all(Array.from({ length: Math.min(WORKERS + AHEAD, queue.length) }, lane));
+		await Promise.all(Array.from({ length: Math.min(this.workers + AHEAD, queue.length) }, lane));
 		if (stopped) throw stopped;
 		return refused.sort((a, b) => a.start - b.start);
 	}

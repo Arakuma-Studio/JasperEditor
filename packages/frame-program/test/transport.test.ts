@@ -1,6 +1,13 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
-import { decodeRange, EMPTY, encodeRange, type FrameRange, sourceRef } from '../src/index.ts';
+import {
+	DRAW_LIST_VERSION,
+	decodeRange,
+	EMPTY,
+	encodeRange,
+	type FrameRange,
+	sourceRef,
+} from '../src/index.ts';
 
 const range = (): FrameRange => {
 	const values = new Float32Array(6);
@@ -38,6 +45,7 @@ const range = (): FrameRange => {
 			sources: [{ kind: 'image', mediaId: 'm', width: 4, height: 4, opaque: false }],
 			data: [{ bytes: Uint8Array.of(1, 2, 3), transient: true }],
 			bakes: [],
+			meshes: [],
 		},
 		frames: [
 			{
@@ -65,7 +73,50 @@ const range = (): FrameRange => {
 	};
 };
 
+/** The same with a draw list. */
+const listed = (): FrameRange => {
+	const r = range();
+	r.header.version = DRAW_LIST_VERSION;
+	const shape = r.tables.shapes[0]!;
+	r.tables.shapes.push(
+		{
+			program: -1,
+			format: 'rgba16f',
+			blend: 'replace',
+			samplers: [],
+			uniforms: [],
+			list: { samples: 4, depth: true },
+			label: 'l',
+		},
+		{ ...shape, format: 'rgba16f', draw: { depth: 'test', offset: [1.5, 4] } },
+	);
+	r.tables.meshes.push({
+		vertices: 0,
+		stride: 9,
+		attributes: [{ location: 0, size: 3, offset: 0 }],
+		indices: 0,
+		count: 3,
+	});
+	const [pass] = r.frames[0]!.passes;
+	const draw = { shape: 2, mesh: 0, inputs: pass!.inputs, values: pass!.values };
+	r.frames[0]!.passes.push({
+		...pass!,
+		shape: 1,
+		inputs: [],
+		values: new Float32Array(0),
+		draws: [
+			{ ...draw, viewport: [-1, 0, 5, 6] },
+			{ ...draw, mesh: -1, viewport: [0, 0, 9, 9] },
+		],
+	});
+	return r;
+};
+
 describe('range transport', () => {
+	it('carries draw lists and their meshes', () => {
+		expect(decodeRange(encodeRange(listed()))).toEqual(listed());
+	});
+
 	it('reads back exactly what it wrote, integer bits included', () => {
 		const r = range();
 		const back = decodeRange(encodeRange(r));
@@ -76,7 +127,7 @@ describe('range transport', () => {
 	});
 
 	it('refuses damaged streams with an error, never a hang or a wrong frame count', () => {
-		const good = encodeRange(range());
+		const good = encodeRange(listed());
 		expect(() => decodeRange(good.slice(0, good.length - 12))).toThrow('incomplete');
 		fc.assert(
 			fc.property(fc.nat(good.length - 1), fc.nat(255), fc.nat(good.length), (i, b, cut) => {
