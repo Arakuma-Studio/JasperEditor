@@ -1515,7 +1515,9 @@ export class LayerBakeService {
 		try {
 			await remotion.recordUsage('media', 'layer-bake');
 			const url = await remotion.renderServeUrl();
-			const { dir } = await webCapture.capture(
+			const ff = this.ffmpeg();
+			await webCapture.master(
+				ff,
 				{
 					source: {
 						kind: 'remotion',
@@ -1528,28 +1530,25 @@ export class LayerBakeService {
 						keyProps: null,
 					},
 					...{ width, height, frameCount, fps: { num: fps.num, den: fps.den } },
-					spans: [{ start: 0, end: frameCount }],
 				},
+				{ start: 0, end: frameCount },
+				out,
 				{
 					signal: ctx.signal,
-					...(o.concurrency ? { lanes: o.concurrency } : {}),
+					...(o.concurrency ? { lanes: o.concurrency, encoders: o.concurrency } : {}),
+					trackChild: ctx.trackChild,
 					log: (line) => {
 						ctx.log(line);
 						this.logHooks.get(ctx.job.id)?.(`layer-bake "${plan.clipName}": ${line}`);
 					},
-					onProgress: (n, total) =>
-						ctx.progress((n / total) * o.weight * 0.7, { stage: `Capturing frames ${n}/${total}` }),
+					onProgress: (n, encoded, total) => {
+						ctx.progress(((n * 0.7 + encoded * 0.2) / total) * o.weight, {
+							stage: n < total ? `Capturing frames ${n}/${total}` : `Encoding ${encoded}/${total}`,
+						});
+						if (n >= total) this.framesCaptured(ctx.job.id);
+					},
 				},
 			);
-			this.framesCaptured(ctx.job.id);
-			const ff = this.ffmpeg();
-			await webCapture.encode(ff, dir, { start: 0, end: frameCount }, fps, out, {
-				encoders: o.concurrency ?? 1,
-				signal: ctx.signal,
-				trackChild: ctx.trackChild,
-				onFrames: (n) =>
-					ctx.progress((0.7 + (n / frameCount) * 0.2) * o.weight, { stage: `Encoding ${n}/${frameCount}` }),
-			});
 			const frames = await ff.countVideoFrames(out, { signal: ctx.signal });
 			if (frames !== frameCount) throw new Error(`the master has ${frames} frames, expected ${frameCount}`);
 			return true;

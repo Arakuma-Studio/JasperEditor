@@ -3,7 +3,7 @@
 `apps/engine/src/web-capture/` turns the frames of a page into pictures on disk. A page is a composition of a Remotion
 bundle, an HTML composition (GSAP, anime.js, a Lottie player: anything behind `window.__seek`), or a layer of our own
 compositions bundle. Masters of composition clips (`mg-bundles`) and of baked layers (`layer-bake`) are encoded from
-these pictures; the native renderer reads them directly.
+these pictures, each as soon as it is there (`WebCaptureService.master`); the native renderer reads them directly.
 
 | File | What it does |
 | --- | --- |
@@ -67,7 +67,8 @@ CSSOM, canvas, WebGL, video, SVG and animations. The rules that make it sufficie
    running animation, a playing video, SVG animation elements, an `OffscreenCanvas`, a frame inside the page) has its next
    frame captured in any case.
 3. After 120 frames without a change, and at the end of each lane, a picture is taken anyway and compared. If it differs,
-   the frames since the last picture are captured again and the rest of the capture takes every frame.
+   the frames since the last picture are captured again and the rest of the capture takes every frame. Until then those
+   frames are neither stored nor announced: whoever encodes them meanwhile never gets one that is taken back.
 
 `test/web-capture-pages.test.ts` compares frames byte for byte with a Playwright screenshot of the page opened on its own
 and put at that frame: DOM + SVG, canvas 2D, WebGL, a CSS animation the page runs by itself, a seeked video.

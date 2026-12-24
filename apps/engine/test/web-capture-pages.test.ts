@@ -6,9 +6,10 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { type Browser, chromium } from '@playwright/test';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { serveHtmlPage } from '../src/mg-bundles/html.ts';
 import { bakeFrames } from '../src/web-capture/baked.ts';
+import { PageDriver } from '../src/web-capture/driver.ts';
 import { PicturePacker } from '../src/web-capture/pack.ts';
 import { type CaptureRequest, WebCaptureService } from '../src/web-capture/service.ts';
 import { findHeadlessShell } from '../src/web-capture/shell.ts';
@@ -245,6 +246,29 @@ describe.skipIf(process.env.MG_E2E !== '1')('captured frames of real pages', () 
 			}
 		} finally {
 			await plain.stop();
+		}
+	}, 120_000);
+
+	it('announces no frame before it is certain when a page changes without telling', async () => {
+		const other = make('silent', 1);
+		const { seek } = PageDriver.prototype;
+		const silent = vi.spyOn(PageDriver.prototype, 'seek').mockImplementation(async function (
+			this: PageDriver,
+			frame,
+		) {
+			await seek.call(this, frame);
+			return false;
+		});
+		const told: [frame: number, picture: string][] = [];
+		try {
+			const r = await other.capture(request('css'), { onFrame: (f, p) => told.push([f, p.digest]) });
+			expect(r.mode).toBe('every-frame');
+			const { frames: numbers, pictures } = (await FrameStore.load(r.dir))!.index;
+			expect(told.sort((a, b) => a[0] - b[0])).toEqual([...numbers].map((n, f) => [f, pictures[n]!.digest]));
+			expect(pictures.length).toBe(PAGES.css!.distinct);
+		} finally {
+			silent.mockRestore();
+			await other.stop();
 		}
 	}, 120_000);
 

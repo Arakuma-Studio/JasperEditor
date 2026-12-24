@@ -139,6 +139,20 @@ type Decompress = (
 /** Node.js 22.15 and newer (the type definitions are older). */
 const zstdDecompress = (zlib as unknown as { zstdDecompress?: Decompress }).zstdDecompress;
 
+/** Picture `p` of the store file `path`, as it is stored. */
+export async function readPicture(path: string, p: StoredPicture): Promise<PackedPicture> {
+	const data = Buffer.alloc(p.size);
+	const f = await open(path, 'r');
+	try {
+		const { bytesRead } = await f.read(data, 0, p.size, p.offset);
+		if (bytesRead !== p.size) throw new Error('Damaged frame store: a picture is cut short');
+	} finally {
+		await f.close();
+	}
+	const { x, y, w, h, codec } = p;
+	return { x, y, w, h, codec, data };
+}
+
 /** One store of a directory. One writer at a time (`WebCaptureService` serialises them by key). */
 export class FrameStore {
 	private readonly byDigest = new Map<string, number>();
@@ -269,16 +283,7 @@ export class FrameStore {
 	async packed(n: number): Promise<PackedPicture> {
 		const p = this.index.pictures[n];
 		if (!p) throw new RangeError(`The store has no picture ${n}`);
-		const data = Buffer.alloc(p.size);
-		const f = this.writing ?? (await open(this.file, 'r'));
-		try {
-			const { bytesRead } = await f.read(data, 0, p.size, p.offset);
-			if (bytesRead !== p.size) throw new Error('Damaged frame store: a picture is cut short');
-		} finally {
-			if (f !== this.writing) await f.close();
-		}
-		const { x, y, w, h, codec } = p;
-		return { x, y, w, h, codec, data };
+		return readPicture(this.file, p);
 	}
 
 	/** The pixels of a picture: `w * h` RGBA, premultiplied. */

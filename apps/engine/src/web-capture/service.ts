@@ -11,7 +11,7 @@ import { availableParallelism, freemem } from 'node:os';
 import { join } from 'node:path';
 import { canonicalJson } from '@jasper/project';
 import { JobError } from '../jobs/types.ts';
-import { joinProRes, proResSink, serveHtmlPage, splitFrames } from '../mg-bundles/html.ts';
+import { joinProRes, proResSink, type SinkOptions, serveHtmlPage, splitFrames } from '../mg-bundles/html.ts';
 import { serveBundleForMeasuring } from '../mg-bundles/text-measure.ts';
 import { BrowserPool, type PooledBrowser } from '../remotion/browser-pool.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
@@ -22,7 +22,7 @@ import { FrameExtractor, type FrameExtractorOptions } from './offthread.ts';
 import { PicturePacker } from './pack.ts';
 import { type CaptureBrowser, launchShell, type ShellOptions } from './shell.ts';
 import { htmlProgram, remotionProgram } from './sources.ts';
-import { FrameStore, type StoredPicture } from './store.ts';
+import { FrameStore, readPicture, type StoredPicture } from './store.ts';
 
 /** Bumped when the same page would give other pixels (driver, reset, colour): part of every key. */
 export const WEB_CAPTURE_VERSION = 1;
@@ -104,14 +104,14 @@ const PICTURES_PER_LANE = 3;
 const AUDIT_FRAMES = 120;
 /** Browsers lost during one capture before it fails. */
 const MAX_LOSSES = 3;
-/** Frames `read` prepares ahead of the one being written. */
+/** Frames `read` prepares ahead of the one being written, and pictures it keeps. */
 const READ_AHEAD = 4;
 /** ProRes encoders of one master, and the frames that keep one more of them busy. */
 const MAX_ENCODERS = 4;
 const FRAMES_PER_ENCODER = 60;
 const LANE_BYTES = 400 * 1024 * 1024;
 const PAGE_TIMEOUT_MS = 60_000;
-export const IDLE_NICE = 19;
+const IDLE_NICE = 19;
 
 const cancelled = () => new JobError('JOB_CANCELLED', 'Cancelled');
 
@@ -198,76 +198,91 @@ export class WebCaptureService {
 	}
 
 	/**
-	 * Hands frames `[start, start + count)` of a store to `write` in order, as RGBA with straight alpha. The buffer of a
-	 * picture that lasts several frames is the same one each time.
+	 * Frames `span` of a page as ProRes 4444, encoded as the pages' masters are, while they are captured: up to
+	 * `encoders` at a time write a part each beside `out` (every ProRes frame stands alone), joined losslessly.
 	 */
-	private async read(
-		store: FrameStore,
-		start: number,
-		count: number,
-		write: (frame: Uint8Array) => Promise<void>,
-		signal?: AbortSignal,
+	async master(
+		ff: Ffmpeg,
+		req: Omit<CaptureRequest, 'spans'>,
+		span: FrameSpan,
+		out: string,
+		o: Omit<CaptureOptions, 'onProgress' | 'onFrame'> & {
+			encoders?: number;
+			trackChild?(c: ChildProcess): void;
+			/** Frames that are captured, and those that are encoded as well. */
+			onProgress?(captured: number, encoded: number, total: number): void;
+		} = {},
 	): Promise<void> {
-		const { width, height, frames } = store.index;
-		const ahead = new Map<number, Promise<Uint8Array>>();
-		for (let f = start; f < start + count; f++) {
-			if (signal?.aborted) throw cancelled();
-			const wanted = new Set<number>();
-			for (let g = f; g < Math.min(start + count, f + READ_AHEAD); g++) wanted.add(frames[g]!);
-			for (const n of ahead.keys()) if (!wanted.has(n)) ahead.delete(n);
-			for (const n of wanted) {
-				if (ahead.has(n)) continue;
-				const p = store.packed(n).then((picture) => this.workers().straight(picture, width, height));
-				p.catch(() => undefined);
-				ahead.set(n, p);
-			}
-			await write(await ahead.get(frames[f]!)!);
+		const total = span.end - span.start;
+		const stop = new AbortController();
+		const signal = o.signal ? AbortSignal.any([o.signal, stop.signal]) : stop.signal;
+		const frames = new ArrivingFrames();
+		let captured = 0;
+		let encoded = 0;
+		const report = () => o.onProgress?.(captured, encoded, total);
+		const capture = this.capture(
+			{ ...req, spans: [span] },
+			{
+				signal,
+				...(o.lanes ? { lanes: o.lanes } : {}),
+				...(o.idle ? { idle: true } : {}),
+				...(o.log ? { log: o.log } : {}),
+				onFrame(frame, picture, path) {
+					frames.arrived(frame, { picture, path });
+					captured++;
+					report();
+				},
+			},
+		).then(
+			() => frames.end(new JobError('MG_RENDER_FAILED', 'A frame was not captured', true)),
+			(e: Error) => {
+				frames.end(e);
+				throw e;
+			},
+		);
+		const encode = this.encode(ff, frames, req, span, out, {
+			encoders: o.encoders ?? 1,
+			signal,
+			...(o.idle ? { nice: IDLE_NICE } : {}),
+			...(o.trackChild ? { trackChild: o.trackChild } : {}),
+			onFrame() {
+				encoded++;
+				report();
+			},
+		});
+		try {
+			await Promise.all([capture, encode]);
+		} catch (e) {
+			stop.abort();
+			await Promise.allSettled([capture, encode]);
+			throw o.signal?.aborted ? cancelled() : e;
 		}
 	}
 
-	/**
-	 * Frames `[start, start + count)` of a store as ProRes 4444, encoded as the pages' masters are: up to `encoders` at a
-	 * time write a part each beside `out` (every ProRes frame stands alone), joined losslessly.
-	 */
-	async encode(
+	private async encode(
 		ff: Ffmpeg,
-		dir: string,
+		frames: ArrivingFrames,
+		{ width, height, fps }: Omit<CaptureRequest, 'spans'>,
 		range: FrameSpan,
-		rate: { num: number; den: number },
 		out: string,
-		o: {
-			encoders?: number;
-			signal?: AbortSignal;
-			nice?: number;
-			trackChild?(c: ChildProcess): void;
-			onFrames?(done: number): void;
-		} = {},
+		o: SinkOptions & { encoders: number; signal: AbortSignal; onFrame(): void },
 	): Promise<void> {
-		const store = await FrameStore.load(dir);
-		if (!store) throw new JobError('MG_RENDER_FAILED', 'The captured frames cannot be read', true);
 		const count = range.end - range.start;
 		const parts = splitFrames(
 			range.start,
 			count,
-			Math.min(o.encoders ?? 1, MAX_ENCODERS, Math.ceil(count / FRAMES_PER_ENCODER)),
+			Math.min(o.encoders, MAX_ENCODERS, Math.ceil(count / FRAMES_PER_ENCODER)),
 		).map((part, i) => {
 			const file = `${out}.${i}.mov`;
-			return { ...part, file, sink: proResSink(ff, { rate, raw: store.index }, file, o) };
+			return { ...part, file, sink: proResSink(ff, { rate: fps, raw: { width, height } }, file, o) };
 		});
-		let n = 0;
 		try {
 			await Promise.all(
 				parts.map(async ({ start, count, sink }) => {
-					await this.read(
-						store,
-						start,
-						count,
-						async (frame) => {
-							await sink.write(frame);
-							o.onFrames?.(++n);
-						},
-						o.signal,
-					);
+					for await (const frame of this.read(frames, start, count, { width, height }, o.signal)) {
+						await sink.write(frame);
+						o.onFrame();
+					}
 					await sink.end();
 				}),
 			);
@@ -282,7 +297,44 @@ export class WebCaptureService {
 				p.sink.kill();
 				await rm(p.file, { force: true }).catch(() => undefined);
 			}
-			throw o.signal?.aborted ? cancelled() : e;
+			throw e;
+		}
+	}
+
+	/**
+	 * Frames `[start, start + count)` in order as they arrive, as RGBA with straight alpha. The buffer of a picture that
+	 * lasts several frames is the same one each time.
+	 */
+	private async *read(
+		frames: ArrivingFrames,
+		start: number,
+		count: number,
+		{ width, height }: { width: number; height: number },
+		signal: AbortSignal,
+	): AsyncGenerator<Uint8Array> {
+		/** The last pictures, by digest. */
+		const pictures = new Map<string, Promise<Uint8Array>>();
+		const pixels = async (frame: number): Promise<Uint8Array> => {
+			const { picture, path } = await frames.get(frame);
+			let p = pictures.get(picture.digest);
+			if (!p) {
+				p = readPicture(path, picture).then((packed) => this.workers().straight(packed, width, height));
+				p.catch(() => undefined);
+				pictures.set(picture.digest, p);
+				if (pictures.size > READ_AHEAD) pictures.delete(pictures.keys().next().value!);
+			}
+			return p;
+		};
+		const ahead: Promise<Uint8Array>[] = [];
+		for (let f = start; f < start + count; f++) {
+			while (ahead.length < Math.min(READ_AHEAD, start + count - f)) {
+				const p = pixels(f + ahead.length);
+				p.catch(() => undefined);
+				ahead.push(p);
+			}
+			const frame = await Promise.race([ahead.shift()!, aborted(signal)]);
+			if (!frame) throw cancelled();
+			yield frame;
 		}
 	}
 
@@ -458,6 +510,48 @@ export class WebCaptureService {
 	}
 }
 
+type ArrivedFrame = { picture: StoredPicture; path: string };
+
+/** The frames of a capture for a reader that may ask for them before they are there. */
+class ArrivingFrames {
+	private readonly frames = new Map<
+		number,
+		{ promise: Promise<ArrivedFrame>; resolve(f: ArrivedFrame): void; reject(e: Error): void }
+	>();
+	private missing: Error | null = null;
+
+	get(frame: number): Promise<ArrivedFrame> {
+		return this.slot(frame).promise;
+	}
+
+	arrived(frame: number, f: ArrivedFrame): void {
+		this.slot(frame).resolve(f);
+	}
+
+	/** No more frames come: who waits for one gets `why`. */
+	end(why: Error): void {
+		this.missing = why;
+		for (const s of this.frames.values()) s.reject(why);
+	}
+
+	private slot(frame: number) {
+		let s = this.frames.get(frame);
+		if (!s) {
+			let resolve!: (f: ArrivedFrame) => void;
+			let reject!: (e: Error) => void;
+			const promise = new Promise<ArrivedFrame>((yes, no) => {
+				resolve = yes;
+				reject = no;
+			});
+			promise.catch(() => undefined);
+			s = { promise, resolve, reject };
+			if (this.missing) reject(this.missing);
+			this.frames.set(frame, s);
+		}
+		return s;
+	}
+}
+
 /** Lanes the free memory holds (half of it is left to the rest of the computer). */
 function byMemory(): number {
 	const free = process.availableMemory?.() ?? freemem();
@@ -600,7 +694,7 @@ class CaptureTask {
 
 	private async drive(browser: CaptureBrowser, grow: () => void): Promise<void> {
 		let page: PageDriver | null = null;
-		/** The page's last picture, and the frames given it since then because nothing was reported. */
+		/** The page's last picture, and the frames since then that nothing was reported for: theirs, once that is certain. */
 		let last: { digest: string; number: Promise<number> } | null = null;
 		let unseen: number[] = [];
 		let chunk: number[] = [];
@@ -626,6 +720,12 @@ class CaptureTask {
 			this.done -= list.length;
 			this.chunks.unshift(list);
 		};
+		const give = (frame: number, number: Promise<number>) =>
+			frames.push(this.track(number.then((n) => this.give(frame, n))));
+		const confirm = () => {
+			for (const f of unseen) give(f, last!.number);
+			unseen = [];
+		};
 		/** Compares the page with its last picture although nothing was reported; a difference ends the trust in reports. */
 		const audit = async (p: PageDriver) => {
 			if (!last || unseen.length === 0) return;
@@ -634,9 +734,10 @@ class CaptureTask {
 				this.o.log?.('web-capture: the page changed without telling; every frame is captured');
 				this.every = true;
 				again(unseen);
+				unseen = [];
 			}
+			confirm();
 			last = now;
-			unseen = [];
 		};
 		try {
 			for (;;) {
@@ -662,13 +763,14 @@ class CaptureTask {
 				const changed = await page.seek(frame);
 				this.spent.seek += performance.now() - t;
 				if (changed || this.every || !last) {
-					last = await shoot(page);
-					unseen = [];
+					const now = await shoot(page);
+					confirm();
+					last = now;
+					give(frame, last.number);
 				} else {
 					unseen.push(frame);
 					if (unseen.length >= AUDIT_FRAMES) await audit(page);
 				}
-				frames.push(this.track(last.number.then((n) => this.give(frame, n))));
 				this.busyMs += performance.now() - t;
 				this.o.onProgress?.(++this.done, this.total);
 				chunk.shift();
@@ -691,10 +793,11 @@ class CaptureTask {
 
 	/** The number of a picture in the store, packing it when it is new. */
 	private keep(digest: string, png: Buffer): Promise<number> {
-		const known = this.store.pictureOf(digest);
-		if (known !== undefined) return Promise.resolve(known);
+		// (the store knows a picture before all of it is written)
 		let p = this.packing.get(digest);
 		if (!p) {
+			const known = this.store.pictureOf(digest);
+			if (known !== undefined) return Promise.resolve(known);
 			p = this.track(this.ports.pack(png).then((packed) => this.store.add(digest, packed)));
 			this.packing.set(digest, p);
 			void p.finally(() => this.packing.delete(digest)).catch(() => undefined);
