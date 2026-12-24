@@ -37,6 +37,8 @@ import type { MediaRecord } from './registry.ts';
 const FRAME_TIMEOUT_MS = 30_000;
 /** All frames of a request, under the MCP's 180 s per engine request; frames past it are listed as timed out. */
 const FRAMES_BUDGET_MS = 160_000;
+/** Frames of one request decoded at a time (each one is an ffmpeg that seeks on its own). */
+const FRAMES_AT_ONCE = 6;
 /**
  * A range's audio (decode and analysis; for a sequence also its mix): one budget, under the MCP's 180 s per engine
  * request, so a slow range is a coded timeout here rather than a dropped connection there.
@@ -159,7 +161,7 @@ export function frameStart(t: number, fps: number | null): number {
 }
 
 /**
- * Frames of a media at file times, in order: the frame shown at each time (`at` = its start). A time is clamped to the
+ * Frames of a media at file times, in the order of `times`: the frame shown at each time (`at` = its start). A time is clamped to the
  * media; when nothing decodes there (the last frames of some files), the frame END_RETRY_SEC earlier is taken and `at`
  * says so. A frame that still fails (or is not reached within FRAMES_BUDGET_MS) is listed with its error;
  * cancellation and a missing ffmpeg end the whole request.
@@ -181,17 +183,14 @@ export async function extractFrames(o: {
 	const still = o.record.kind === 'image' || dur === null;
 	const fps = videoFps(o.record);
 	const budget = AbortSignal.timeout(FRAMES_BUDGET_MS);
-	const out: MediaFrame[] = [];
-	for (const time of o.times) {
+	const decode = async (time: number): Promise<MediaFrame> => {
 		if (cancelled(o.signal)) throw new HttpError(499, 'CANCELLED', 'The client went away');
 		const t = still ? 0 : frameStart(Math.min(Math.max(0, time), dur!), fps);
-		if (budget.aborted) {
-			out.push({
+		if (budget.aborted)
+			return {
 				time,
 				error: { code: 'FRAME_TIMEOUT', message: `Not decoded: ${FRAMES_BUDGET_MS / 1000} s spent` },
-			});
-			continue;
-		}
+			};
 		try {
 			let at = t;
 			let png = await decodeFrame(o.ff, o.path, still ? null : t, o.box, o.signal, budget);
@@ -199,24 +198,30 @@ export async function extractFrames(o: {
 				at = frameStart(Math.max(0, t - END_RETRY_SEC), fps);
 				png = await decodeFrame(o.ff, o.path, at, o.box, o.signal, budget);
 			}
-			if (!png) {
-				out.push({ time, error: { code: 'NO_FRAME', message: `No frame decodes at ${r4(t)} s` } });
-				continue;
-			}
+			if (!png) return { time, error: { code: 'NO_FRAME', message: `No frame decodes at ${r4(t)} s` } };
 			const size = pngSize(png)!;
-			out.push({ time, at: r4(at), ...size, png: png.toString('base64') });
+			return { time, at: r4(at), ...size, png: png.toString('base64') };
 		} catch (e) {
 			const err = e as HttpError;
 			if (err.code === 'CANCELLED' || err.code === 'BINARY_MISSING' || cancelled(o.signal)) throw e;
-			out.push({
+			return {
 				time,
 				error: {
 					code: typeof err.code === 'string' ? err.code : 'DECODE_FAILED',
 					message: String(err.message ?? e).slice(0, 300),
 				},
-			});
+			};
 		}
-	}
+	};
+	const out: MediaFrame[] = [];
+	let next = 0;
+	const lane = async () => {
+		while (next < o.times.length) {
+			const i = next++;
+			out[i] = await decode(o.times[i]!);
+		}
+	};
+	await Promise.all(Array.from({ length: FRAMES_AT_ONCE }, lane));
 	return out;
 }
 

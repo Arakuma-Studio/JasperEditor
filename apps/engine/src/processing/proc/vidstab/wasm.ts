@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 /** Doubles per LocalMotion exported by glue.c: v.x, v.y, f.x, f.y, f.size, contrast, match. */
-const LM_STRIDE = 7;
+export const LM_STRIDE = 7;
 
 /**
  * Where vidstab.wasm is: `JASPER_VIDSTAB_WASM` → next to the running module (`dist/vidstab.wasm` beside the
@@ -152,6 +152,8 @@ export function vidstabWasmAvailable(): Promise<boolean> {
 	return availability;
 }
 
+export type VsDetectParams = { shakiness: number; accuracy: number; stepSize: number; minContrast: number };
+
 type VidstabPathOptions = {
 	smoothing: number;
 	/** vid.stab `optalgo`: 'opt' (L1 optimal, 1.4+), 'gauss', 'avg'. */
@@ -226,11 +228,7 @@ export class VidstabWasm {
 		return new Uint8Array(this.mem, ptr, length);
 	}
 
-	detectInit(
-		width: number,
-		height: number,
-		p: { shakiness: number; accuracy: number; stepSize: number; minContrast: number },
-	): void {
+	detectInit(width: number, height: number, p: VsDetectParams): void {
 		if (this.ex.vsx_detect_init(width, height, p.shakiness, p.accuracy, p.stepSize, p.minContrast) !== 0) {
 			throw new Error(`vid.stab detect init failed: ${this.takeLog().join('; ')}`);
 		}

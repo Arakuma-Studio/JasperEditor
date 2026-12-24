@@ -9,7 +9,7 @@ import type { ProcessStep } from '@jasper/project';
 import { decodeFrames } from '../ffio.ts';
 import type { DecodeSpec, FrameStep, RgbFrame, StepContext } from '../types.ts';
 import { correctionStats, detectionSize, scaleTransform } from './math.ts';
-import { WarpPool } from './pool.ts';
+import { DetectPool, WarpPool } from './pool.ts';
 import { loadVidstabModule, resolveVidstabWasm, VidstabWasm, type VsTransform } from './wasm.ts';
 
 type StabilizeStep = Extract<ProcessStep, { op: 'stabilize' }>;
@@ -34,11 +34,14 @@ export type VidstabStepOptions = {
 	maxShift?: number | null;
 	/** Largest correcting rotation in rad (default 0.03; forced to 0 when `rotation` is false). */
 	maxAngle?: number;
-	/** Warp worker threads (default ctx.threads, at most 8; 1 = on the calling thread). */
+	/** Worker threads (default ctx.threads, at most 8 to warp and 16 to detect; 1 = on the calling thread). */
 	threads?: number;
 	/** Explicit vidstab.wasm (default resolveVidstabWasm()). */
 	wasmPath?: string;
 };
+
+/** More detect faster than the frames are decoded. */
+const MAX_DETECT_THREADS = 16;
 
 const IDENTITY: VsTransform = { x: 0, y: 0, alpha: 0, zoom: 0 };
 
@@ -66,26 +69,30 @@ export function createVidstabStep(step: VidstabStepParams, opts: VidstabStepOpti
 			const det = detectionSize(input.width, input.height, opts.detectMaxWidth ?? 960);
 			const sx = input.width / det.width;
 			const sy = input.height / det.height;
-			vs.detectInit(det.width, det.height, {
+			const threads = opts.threads ?? Math.min(MAX_DETECT_THREADS, Math.max(1, ctx.threads));
+			const detector = await DetectPool.create(module, threads, det, {
 				shakiness,
 				accuracy: opts.accuracy ?? 15,
 				stepSize: opts.stepSize ?? 4,
 				minContrast: opts.minContrast ?? 0.2,
 			});
-			const motions: Float64Array[] = [];
-			let empty = 0;
-			for await (const buf of decodeFrames(input, {
-				pixFmt: 'gray',
-				width: det.width,
-				height: det.height,
-				signal: ctx.signal,
-			})) {
-				const m = vs.detectFrame(buf);
-				if (motions.length > 0 && m.length === 0) empty++;
-				motions.push(m);
-				if (motions.length % 8 === 0) ctx.analysisProgress(Math.min(1, motions.length / input.frames));
+			let motions: Float64Array[] = [];
+			try {
+				let frames = 0;
+				for await (const buf of decodeFrames(input, {
+					pixFmt: 'gray',
+					width: det.width,
+					height: det.height,
+					signal: ctx.signal,
+				})) {
+					await detector.add(buf);
+					if (++frames % 8 === 0) ctx.analysisProgress(Math.min(1, frames / input.frames));
+				}
+				motions = await detector.finish();
+			} finally {
+				await detector.close();
 			}
-			vs.detectFree();
+			const empty = motions.filter((m, i) => i > 0 && m.length === 0).length;
 			ctx.analysisProgress(1);
 			const tDetect = performance.now();
 			// Frames the decoder did not deliver get no correction (the runner verifies the count anyway).

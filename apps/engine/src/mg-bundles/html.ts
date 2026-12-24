@@ -344,7 +344,8 @@ function proResArgs({ rate, raw }: SinkInput, out: string): string[] {
 		...['-framerate', `${rate.num}/${rate.den}`, '-i', 'pipe:0'],
 		...[
 			'-vf',
-			'scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuva444p10le',
+			// (FFmpeg 7 describes the file by its frames: the `-color_*` options alone leave these two unset)
+			'scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuva444p10le,setparams=color_primaries=bt709:color_trc=bt709',
 		],
 		...['-c:v', 'prores_ks', '-profile:v', '4444', '-pix_fmt', 'yuva444p10le', '-alpha_bits', '16'],
 		...['-vendor', 'apl0', '-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'],
