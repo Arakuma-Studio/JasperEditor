@@ -92,6 +92,8 @@ export type FromWorker =
 	/** A frame is on screen. `exact`: with every picture in full quality; else a stand-in while they come. */
 	| { type: 'shown'; frame: number; exact: boolean }
 	| { type: 'refused'; spans: Refused[] }
+	/** The frame of the gesture under way cannot be drawn: the page needs its document. */
+	| { type: 'gesture-refused' }
 	| { type: 'waiting'; waiting: boolean }
 	| { type: 'stats'; stats: PreviewStats }
 	| { type: 'read'; id: number; reply: ReadReply }

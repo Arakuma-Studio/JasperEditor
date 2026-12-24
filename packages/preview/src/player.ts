@@ -251,6 +251,7 @@ export class Player {
 		) {
 			this.x.close(state);
 			this.gesture = null;
+			this.host.post({ type: 'gesture-refused' });
 			this.wake();
 			return;
 		}

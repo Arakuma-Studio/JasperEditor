@@ -56,7 +56,11 @@ import {
 	scrubCopiesSetting,
 } from '../../preview-engine/settings.ts';
 import { EngineCanvas, usePreviewEngine } from '../../preview-engine/use-engine.tsx';
-import { useGesturePictures } from '../../preview-engine/use-gesture-pictures.ts';
+import {
+	createGesturePicture,
+	useGesturePictures,
+	WithGestureDoc,
+} from '../../preview-engine/use-gesture-pictures.ts';
 import { useScrubCopies } from '../../preview-engine/use-scrub-copies.ts';
 import { usePlaybackPreviews } from '../../previews/hooks.ts';
 import { registerProgramPerf } from '../../previews/perf.ts';
@@ -152,8 +156,10 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 	const overlays = useRegistry(programOverlays);
 	const gamutEnabled = useStoreSelector(gamutOverlay, (s) => s.enabled);
 	const seqId = useSessionState((s) => s.activeSequenceId);
-	// gesture frames reach the Player as often as it can afford (useGestureFrameDocument); commits at once.
-	const gestureDrawn = useGestureFrameDocument();
+	// gesture frames reach the Player as often as it can afford (useGestureFrameDocument), and not at all while the
+	// preview engine draws them; commits at once.
+	const [gesturePicture] = useState(createGesturePicture);
+	const gestureDrawn = useGestureFrameDocument(useStoreSelector(gesturePicture, (s) => s.held));
 	// spec 12 §2.5: while "Hear proposal" is on, picture AND sound come from the proposal's preview document (never
 	// committed; the session's document and History are untouched). Toggling swaps the Player's document in place:
 	// unchanged clips keep their players, so playback goes on.
@@ -305,6 +311,7 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 	useGesturePictures(
 		session,
 		picture.engine,
+		gesturePicture,
 		seqId && !mcView && !heard && !derived
 			? (d, frame) =>
 					buildProgramDoc(
@@ -667,16 +674,20 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 						}
 					/>
 				) : (
-					<TransformOverlay
-						session={session}
-						doc={doc}
-						view={view}
-						viewport={viewport}
-						transport={transport}
-						monitor={monitor}
-						onPan={setPan}
-						onContextMenu={setLayerMenu}
-					/>
+					<WithGestureDoc of={gesturePicture} doc={doc}>
+						{(d) => (
+							<TransformOverlay
+								session={session}
+								doc={d}
+								view={view}
+								viewport={viewport}
+								transport={transport}
+								monitor={monitor}
+								onPan={setPan}
+								onContextMenu={setLayerMenu}
+							/>
+						)}
+					</WithGestureDoc>
 				)}
 				{/* M2 overlays registered by feature packages (tracker, corner pin handles; ARCHITECTURE §19.10). */}
 				<ProgramOverlayLayers

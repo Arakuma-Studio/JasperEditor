@@ -60,6 +60,8 @@ export class PreviewEngine {
 	private worker: Worker | null = null;
 	private sender = new SnapshotSender();
 	private gesture: SnapshotSender | null = null;
+	/** Told when a frame of `setGesture` cannot be drawn. */
+	gestureRefused: (() => void) | null = null;
 	private facts: Record<string, VideoFacts> | null = null;
 	private copies: Record<string, string> | null = null;
 	private pages = 0;
@@ -168,6 +170,9 @@ export class PreviewEngine {
 				break;
 			case 'refused':
 				this.set({ refused: m.spans });
+				break;
+			case 'gesture-refused':
+				this.gestureRefused?.();
 				break;
 			case 'waiting':
 				this.set({ waiting: m.waiting });
