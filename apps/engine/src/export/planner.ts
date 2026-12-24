@@ -248,6 +248,8 @@ export type PlannedExport = {
 	/** mediaId → online local file. */
 	media: Record<string, LocalMedia>;
 	output: OutputSpec;
+	/** Fonts of this computer that draw letters the document's fonts lack, by clip (nested clips too). */
+	installedFonts?: ReadonlyMap<string, readonly string[]>;
 	/** wp captions: caption tracks burned in (snapshot option) and the caption output settings. */
 	captions?: SnapshotOptions['captions'];
 	captionSettings?: ExportSettings['captions'];
@@ -1398,6 +1400,7 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 			output,
 			captions: captionBurnMode(settings),
 			captionSettings: settings.captions,
+			...(standIns?.size ? { installedFonts: standIns } : {}),
 			...(draftProxies.length ? { draftProxies } : {}),
 			...(routed ? { routes: routed.runs } : {}),
 			deliverable: { kind: 'gif', gif, render: settings },
@@ -1413,6 +1416,7 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 		output,
 		captions: captionBurnMode(settings),
 		captionSettings: settings.captions,
+		...(standIns?.size ? { installedFonts: standIns } : {}),
 		...(draftProxies.length ? { draftProxies } : {}),
 		...(routed ? { routes: routed.runs } : {}),
 	};

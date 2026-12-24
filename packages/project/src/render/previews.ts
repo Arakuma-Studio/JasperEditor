@@ -54,6 +54,7 @@
 
 import { isCssBlend } from '../blend-modes.ts';
 import { canonicalJson } from '../color/runs.ts';
+import { trackMatteTracksOf } from '../masks/track-matte.ts';
 import { defaultEffectRegistry, type EffectRegistry } from '../registry/effects.ts';
 import type { Animatable, RGBA } from '../schema/common.ts';
 import type { ProjectDocument } from '../schema/document.ts';
@@ -580,7 +581,19 @@ function hashItems(
 			}
 		}
 	});
+	// A Track Matte Key names tracks of the sequence: which of them hold what is hashed above, and which nothing.
+	const refs = new Map<string, number | null>();
+	for (const it of items)
+		if (it.kind === 'clip') for (const id of trackMatteTracksOf(it.clip)) refs.set(id, null);
+	for (const it of items)
+		if (it.kind === 'clip' && refs.has(it.clip.trackId)) refs.set(it.clip.trackId, trackIndex.get(it.track)!);
 	const s3 = snap.scene3d;
+	const { toneMapping, exposure, glint } = s3 ?? {};
+	const origin = a * flicksPerFrame(snap.settings.fps);
+	const look =
+		toneMapping || exposure || glint
+			? [toneMapping ?? null, rebaseAnimatable(exposure, origin), rebaseAnimatables(glint, origin)]
+			: [];
 	const text = canonicalJson({
 		v: PREVIEW_HASH_VERSION,
 		kind: 'video',
@@ -592,7 +605,8 @@ function hashItems(
 		},
 		frames: b - a,
 		body,
-		scene3d: s3 ? [s3.renderer, s3.shadowMapSize ?? null, s3.supersampling ?? null] : null,
+		scene3d: s3 ? [s3.renderer, s3.shadowMapSize ?? null, s3.supersampling ?? null, ...look] : null,
+		...(refs.size ? { matteTracks: [...refs] } : {}),
 		media: [...media].sort().map((id) => [id, snap.media[id] ?? null]),
 		fonts: snap.fonts
 			.filter((f) => fonts.has(f.fontId))

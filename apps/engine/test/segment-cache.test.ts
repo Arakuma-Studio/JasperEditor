@@ -96,6 +96,7 @@ describe('chunk keys', () => {
 		start: 0,
 		end: 60,
 		parts: [{ hash: 'a', offset: 0, frames: 60 }],
+		clipIds: ['c1'],
 		mediaIds: ['m1'],
 		fontIds: ['f1'],
 	};
@@ -131,6 +132,11 @@ describe('chunk keys', () => {
 			'what a template loads',
 			chunk,
 			{ ...base, fonts: [...base.fonts, { fontId: null, face: 't', sha256: 'q' }] },
+		],
+		[
+			'another installed font for letters its own lacks',
+			chunk,
+			{ ...base, installed: new Map([['c1', ['Noto Sans#1']]]) },
 		],
 		['the quality', chunk, withPlan({ output: { ...base.planned.output, crf: 21 } })],
 		[

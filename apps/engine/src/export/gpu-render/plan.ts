@@ -1,7 +1,11 @@
 // The frame programs of a piece of a sequence as messages for jasper-render (docs/wp-notes/gpu-render.md). Runs on a
 // planning thread: it only gets what the piece draws, measures its texts through the engine's rasteriser, and answers
 // with bytes the engine passes on, or with what no frame program can draw.
-import { bindSnapshotExpressions, textSelectorExpressionHost } from '@jasper/expressions';
+import {
+	bindSnapshotExpressions,
+	loadExpressionEngine,
+	textSelectorExpressionHost,
+} from '@jasper/expressions';
 import {
 	type BakePlanner,
 	type BakeRequest,
@@ -151,6 +155,8 @@ function whole<T>(x: T | Refused): T {
 }
 
 export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanResult> {
+	// (without the engine they would be drawn as if they had none, and nothing would say so)
+	if (req.snapshot.expressions) await loadExpressionEngine();
 	const snapshot = bindSnapshotExpressions(req.snapshot);
 	const { fps } = snapshot.settings;
 	const ids: Record<string, string> = {};

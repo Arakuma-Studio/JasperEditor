@@ -12,8 +12,15 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
-import { canonicalJson, hash128, type RenderPreviewSegment } from '@jasper/project';
+import {
+	canonicalJson,
+	hash128,
+	type RenderPreviewSegment,
+	type RenderVisualClip,
+	trackMatteTracksOf,
+} from '@jasper/project';
 import { z } from 'zod';
+import { clipsOf } from '../raster/planner.ts';
 import { fsyncDir } from '../tools/fs.ts';
 import type { OutputSpec, PlannedExport } from './planner.ts';
 
@@ -46,6 +53,7 @@ export type ExportChunk = {
 	start: number;
 	end: number;
 	parts: ChunkPart[];
+	clipIds: string[];
 	mediaIds: string[];
 	fontIds: string[];
 };
@@ -134,6 +142,7 @@ export function exportChunks(o: {
 		const parts: ChunkPart[] = [];
 		const media = new Set<string>();
 		const fonts = new Set<string>();
+		const clips = new Set<string>();
 		let at = start;
 		while (first < segments.length && segments[first]!.startFrame + segments[first]!.frames <= start) first++;
 		for (let k = first; k < segments.length && segments[k]!.startFrame < stop; k++) {
@@ -144,10 +153,16 @@ export function exportChunks(o: {
 			parts.push({ hash: g.hash, offset: a - g.startFrame, frames: b - a });
 			for (const id of g.mediaIds) media.add(id);
 			for (const id of g.fontIds) fonts.add(id);
+			for (const id of g.clipIds) clips.add(id);
 			at = b;
 		}
 		if (at < stop) parts.push({ hash: null, offset: 0, frames: stop - at });
-		out.push({ start, end: stop, parts, mediaIds: [...media].sort(), fontIds: [...fonts].sort() });
+		const [clipIds, mediaIds, fontIds] = [clips, media, fonts].map((s) => [...s].sort()) as [
+			string[],
+			string[],
+			string[],
+		];
+		out.push({ start, end: stop, parts, clipIds, mediaIds, fontIds });
 	}
 	return out;
 }
@@ -184,13 +199,36 @@ export type ChunkKeyInput = {
 	planned: Pick<PlannedExport, 'output' | 'snapshot' | 'media'>;
 	/** The files behind the sequence's font faces; `fontId` null = in every key (what templates load). */
 	fonts: readonly { fontId: string | null; face: string; sha256: string | null }[];
+	/** Fonts of this computer that draw letters those lack, by clip of the sequence, named with their content. */
+	installed?: ReadonlyMap<string, readonly string[]>;
 	/** How the chunk is drawn when not by the native composite (a routed span). */
 	route?: string;
 };
 
+/** `PlannedExport.installedFonts` by clip of the sequence itself: a nest draws with those of the clips inside it. */
+export function installedByClip(
+	p: Pick<PlannedExport, 'snapshot' | 'installedFonts'>,
+): Map<string, readonly string[]> {
+	const out = new Map<string, readonly string[]>();
+	if (!p.installedFonts?.size) return out;
+	const namesOf = (c: RenderVisualClip) => {
+		const inside = 'nest' in c.source ? [...clipsOf(c.source.nest.snapshot)].map((x) => x.clip) : [];
+		return [c, ...inside].flatMap((x) => p.installedFonts!.get(x.clipId) ?? []);
+	};
+	// (a chunk lists the clips it shows: those of a hidden track count for the clips that read it)
+	const hidden = new Map((p.snapshot.matteTracks ?? []).map((t) => [t.trackId, t.clips.flatMap(namesOf)]));
+	for (const t of p.snapshot.videoTracks)
+		for (const c of t.clips) {
+			const names = [...namesOf(c), ...trackMatteTracksOf(c).flatMap((id) => hidden.get(id) ?? [])];
+			if (names.length) out.set(c.clipId, names);
+		}
+	return out;
+}
+
 export function chunkKey(c: ExportChunk, i: ChunkKeyInput): string {
 	const { snapshot, media, output } = i.planned;
 	const fonts = new Set(c.fontIds);
+	const installed = [...new Set(c.clipIds.flatMap((id) => i.installed?.get(id) ?? []))].sort();
 	return createHash('sha256')
 		.update(
 			canonicalJson({
@@ -208,6 +246,7 @@ export function chunkKey(c: ExportChunk, i: ChunkKeyInput): string {
 					.filter((f) => f.fontId === null || fonts.has(f.fontId))
 					.map((f) => [f.face, f.sha256])
 					.sort(),
+				...(installed.length ? { installed } : {}),
 			}),
 		)
 		.digest('hex')

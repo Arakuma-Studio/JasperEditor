@@ -1,6 +1,7 @@
 // Files the planner itself reads: colour tables and configurations, 3D models, panoramas, and pictures a simulation or a
 // solid text needs as numbers. They are asked for while a frame is planned: one that is not here yet stops the plan,
 // which is made again when it is.
+import { statSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import type { PlanAssets } from '@jasper/frame-program';
 import {
@@ -18,7 +19,7 @@ import type { PlanHost } from './plan.ts';
 
 /** Longest side of a texture of a model. */
 const TEXTURE_SIDE = 8192;
-/** Values kept by a thread. Engine-store files never change under their name; the pictures of a panorama are large. */
+/** Values kept by a thread, by the file as it was read; the pictures of a panorama are large. */
 const KEEP = 32;
 const kept = new Map<string, Promise<unknown>>();
 
@@ -31,6 +32,8 @@ class NotHere extends Error {
 export class Assets {
 	/** Of this plan: they stay, however many there are. */
 	private readonly here = new Map<string, unknown>();
+	/** The files as they were when the plan first asked: a linked file can be another one under the same path. */
+	private readonly names = new Map<string, string>();
 
 	constructor(
 		private readonly files: Record<string, string>,
@@ -59,9 +62,21 @@ export class Assets {
 		}
 		throw new NotHere(p.then((v) => this.here.set(key, v)));
 	}
-	private file<T>(id: string, what: string, make: (path: string) => Promise<T | null>): T | null {
+	private file<T>(
+		id: string,
+		what: string,
+		make: (path: string, name: string) => Promise<T | null>,
+	): T | null {
 		const path = this.files[id];
-		return path ? this.get(`${what} ${path}`, () => make(path)) : null;
+		if (!path) return null;
+		let name = this.names.get(path);
+		if (!name) {
+			const st = statSync(path, { throwIfNoEntry: false });
+			name = `${path}|${st?.size}|${st?.mtimeMs}`;
+			this.names.set(path, name);
+		}
+		const at = name;
+		return this.get(`${what} ${at}`, () => make(path, at));
 	}
 
 	private color(id: string): ColorAsset | null {
@@ -82,14 +97,14 @@ export class Assets {
 			const v = this.color(id);
 			return v instanceof OcioConfig ? v : null;
 		},
-		pixels: (id) => this.file(id, 'pixels', (path) => this.pixels(path, FX_PIXELS_MAX, path)),
+		pixels: (id) => this.file(id, 'pixels', (path, name) => this.pixels(path, FX_PIXELS_MAX, name)),
 		model: (id) =>
-			this.file(id, 'model', async (path) => {
+			this.file(id, 'model', async (path, name) => {
 				const bytes = new Uint8Array(await readFile(path));
 				const model = parseModel(bytes, sniffModelFormat(bytes));
 				const textures = await Promise.all(
 					model.primitives.map(({ material: { texture } }, i) =>
-						texture ? this.pixels(texture.bytes, TEXTURE_SIDE, `${path}#${i}`) : null,
+						texture ? this.pixels(texture.bytes, TEXTURE_SIDE, `${name}#${i}`) : null,
 					),
 				);
 				return { model, textures };

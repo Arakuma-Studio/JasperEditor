@@ -23,6 +23,7 @@ import {
 	segmentShape,
 	spanOf,
 } from '@jasper/project';
+import { engineCodeId, toolId } from '../../export/range-renderer.ts';
 import type { Ffmpeg } from '../../tools/ffmpeg.ts';
 import { ENGINE_VERSION } from '../../version.ts';
 import { clipDecodeArgs, needsSampleExactDecode } from '../decode.ts';
@@ -43,8 +44,8 @@ import {
 export const JOB_VERSION = 2;
 /** Samples (all channels) of a clip the engine runs effects on in memory (`MAX_FX_SAMPLES`, job.rs). */
 const MAX_EFFECT_SAMPLES = 64 * 1024 * 1024;
-/** Changes when a rendered clip or effect file would sound different without its settings having changed. */
-const STEM_VERSION = `${ENGINE_VERSION}/1`;
+/** Changes when a decoded clip would sound different without its settings having changed. */
+const DECODE_VERSION = `${ENGINE_VERSION}/1`;
 
 /** Why a mix goes through the JavaScript engine. */
 export class NativeUnsupported extends Error {}
@@ -226,6 +227,9 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 	const clips = parts.flatMap((p) => p.clips);
 
 	const tool = await o.ff.forTool();
+	const program = toolId(o.ff.bins.audio?.binary);
+	/** What makes the sound of an effect or of a clip the JavaScript mixer renders. */
+	const made = [engineCodeId(), program];
 	const files: PcmFile[] = [];
 	/** Files that hold one clip, by path. */
 	const single = new Map<string, number>();
@@ -306,7 +310,7 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 				sampleExact: needsSampleExactDecode(source.media, source.stream),
 			});
 			channels = d.channels;
-			const key = hash([STEM_VERSION, stampOf(source.media.path), d.args]);
+			const key = hash([DECODE_VERSION, stampOf(source.media.path), d.args]);
 			const make: Make = { kind: 'decode', args: tool.restrict(d.args) };
 			audio = whole(file({ path: at(key, 0), channels, frames: length, make }), length, channels);
 		} else {
@@ -334,7 +338,7 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 			const { sourceIn, duration, speed, mediaTime, generator, channels: own } = clip;
 			const plays = [sourceIn, duration, clip.headHandle, clip.tailHandle, speed, mediaTime, generator, own];
 			const how = reason ? effects : chain;
-			const key = hash([STEM_VERSION, !!reason, plays, phase, stamp, fps, sr, o.soxr, length, how]);
+			const key = hash([made, !!reason, plays, phase, stamp, fps, sr, o.soxr, length, how]);
 			const path = at(key, 0);
 			const make: Make = reason ? { kind: 'given' } : { kind: 'fx', audio: audio!, chain };
 			const isNew = () => {
@@ -383,7 +387,9 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 		jobParts.push({ start: part.start, length: part.length, strips, clips: own });
 	}
 	const out = conversionMatrix(masterLayout, outputLayout, o.mixdown ?? 'frontRear');
-	const pack = o.keep ? join(o.cacheDir, hash(['pack', snap.sequenceId, sr, out]), 'mix.pack') : null;
+	const pack = o.keep
+		? join(o.cacheDir, hash(['pack', program, snap.sequenceId, sr, out]), 'mix.pack')
+		: null;
 	return {
 		job: {
 			version: JOB_VERSION,

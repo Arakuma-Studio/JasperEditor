@@ -116,7 +116,7 @@ export function worldOfDocument(doc: ProjectDocument): World {
 	return world;
 }
 
-const snapCache = new WeakMap<RenderSnapshot, RenderSnapshot>();
+const snapCache = new WeakMap<RenderSnapshot, { data: ExpressionWorldData; out: RenderSnapshot }>();
 
 function boundAt(
 	seq: Sequence | undefined,
@@ -130,22 +130,25 @@ function boundAt(
 /**
  * Binds the expressions of a render snapshot (`snapshot.expressions` carries the world, so this works on a snapshot
  * that went through JSON, e.g. in the Remotion renderer). Animatables already bound (in-process snapshots built
- * from a bound document) are kept. Identity without expressions or before the engine is loaded.
+ * from a bound document) are kept. Identity without expressions or before the engine is loaded. Nested snapshots are
+ * bound with the world of the outermost one, `data`, and carry it from then on.
  */
-export function bindSnapshotExpressions(snap: RenderSnapshot): RenderSnapshot {
-	const data = snap.expressions;
+export function bindSnapshotExpressions(snap: RenderSnapshot, data = snap.expressions): RenderSnapshot {
 	if (!data || !isExpressionEngineLoaded()) return snap;
 	const hit = snapCache.get(snap);
-	if (hit) return hit;
+	if (hit?.data === data) return hit.out;
 	const { sequences } = bindWorld(data);
 	const seq = sequences[snap.sequenceId];
 	const locs = new Map<string, AnimLocation>();
 	const textLocs = new Map<string, AnimLocation[]>();
+	const surfaceLocs = new Map<string, AnimLocation[]>();
 	if (seq)
 		for (const loc of sequenceAnimatables(snap.sequenceId, seq)) {
 			locs.set(`${loc.ref.owner}|${loc.ref.path}`, loc);
 			if (loc.kind === 'anim' && /^(textAnimators|textPath|textMore)\./.test(loc.ref.path))
 				textLocs.set(loc.ref.owner, [...(textLocs.get(loc.ref.owner) ?? []), loc]);
+			if (loc.at[2] === 'threeD')
+				surfaceLocs.set(loc.ref.owner, [...(surfaceLocs.get(loc.ref.owner) ?? []), loc]);
 		}
 	const bind = <T>(anim: T, owner: string, path: string): T => {
 		if (!anim || typeof anim !== 'object' || expressionBindingOf(anim)) return anim;
@@ -210,7 +213,7 @@ export function bindSnapshotExpressions(snap: RenderSnapshot): RenderSnapshot {
 						...(appearance ? { appearance } : {}),
 					};
 		});
-	const videoTracks = snap.videoTracks.map((track) => ({
+	const bindTrack = <T extends NonNullable<RenderSnapshot['matteTracks']>[number]>(track: T): T => ({
 		...track,
 		clips: track.clips.map((c) => {
 			const o = c.clipId;
@@ -289,6 +292,19 @@ export function bindSnapshotExpressions(snap: RenderSnapshot): RenderSnapshot {
 				}
 				if (source !== src) out = { ...out, source };
 			}
+			// The surfaces, bevel bands and backplates of a 3D layer: stored in the clip as they are here.
+			for (const loc of surfaceLocs.get(o) ?? []) {
+				const rel = loc.at.slice(2);
+				let cur: unknown = out;
+				for (const k of rel) cur = (cur as Record<string | number, unknown> | undefined)?.[k];
+				const b = bind(cur, o, loc.ref.path);
+				if (b !== cur) out = setIn(out, rel, b);
+			}
+			if ('nest' in src) {
+				const { nest } = src;
+				const snapshot = bindSnapshotExpressions(nest.snapshot, data);
+				if (snapshot !== nest.snapshot) out = { ...out, source: { ...src, nest: { ...nest, snapshot } } };
+			}
 			return out;
 		}),
 		...(track.transitions
@@ -303,7 +319,8 @@ export function bindSnapshotExpressions(snap: RenderSnapshot): RenderSnapshot {
 					}),
 				}
 			: {}),
-	}));
+	});
+	const videoTracks = snap.videoTracks.map(bindTrack);
 	const audioClips = snap.audioClips.map((a) => {
 		let out = a;
 		for (const k of ['volumeDb', 'pan'] as const) {
@@ -321,8 +338,15 @@ export function bindSnapshotExpressions(snap: RenderSnapshot): RenderSnapshot {
 		return out;
 	});
 	const master = { ...snap.master, volumeDb: bind(snap.master.volumeDb, 'master', 'volumeDb') };
-	const out: RenderSnapshot = { ...snap, videoTracks, audioClips, master };
-	snapCache.set(snap, out);
-	snapCache.set(out, out);
+	const out: RenderSnapshot = {
+		...snap,
+		expressions: data,
+		videoTracks,
+		...(snap.matteTracks ? { matteTracks: snap.matteTracks.map(bindTrack) } : {}),
+		audioClips,
+		master,
+	};
+	snapCache.set(snap, { data, out });
+	snapCache.set(out, { data, out });
 	return out;
 }

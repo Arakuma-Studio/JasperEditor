@@ -219,6 +219,36 @@ describe('content hash: invalidation contract', () => {
 		expect(segs(h.doc, h.seqId)[0]!.hash).toBe(after[0]!.hash);
 	});
 
+	it('a matte moved off the track a key names invalidates', () => {
+		const h = new Harness();
+		const m = h.registerVideo({ seconds: 20 });
+		const [a] = place(h, m, 0, 'V1', [0, 60]);
+		h.ok([{ type: 'clip.addSolid', at: 0, duration: 60, track: 'V2', color: [1, 1, 1, 1] }]);
+		const matte = h.clips('V2')[0]!.id;
+		const params = { matteTrack: h.seq.videoTracks[1]!.id };
+		h.ok([
+			{ type: 'effect.add', target: { clipId: a! }, effectId: 'jasper.track-matte-key', params },
+			{ type: 'track.add', kind: 'video' },
+		]);
+		const before = segs(h.doc, h.seqId)[0]!.hash;
+		h.ok([{ type: 'clip.move', clipIds: [matte], deltaFrames: 0, deltaTracks: 1 }]);
+		expect(h.clips('V3')).toHaveLength(1);
+		expect(segs(h.doc, h.seqId)[0]!.hash).not.toBe(before);
+	});
+
+	it('3D: tone mapping and exposure are part of the picture', () => {
+		const h = new Harness();
+		const m = h.registerVideo({ seconds: 20 });
+		const [a] = place(h, m, 0, 'V1', [0, 60]);
+		h.ok([{ type: 'clip.set3d', clipIds: [a!], enabled: true }]);
+		const seen = [segs(h.doc, h.seqId)[0]!.hash];
+		for (const patch of [{ renderer: 'advanced', toneMapping: 'aces' }, { exposure: 2 }]) {
+			h.ok([{ type: 'sequence.set3dRenderer', ...patch }]);
+			seen.push(segs(h.doc, h.seqId)[0]!.hash);
+		}
+		expect(new Set(seen).size).toBe(3);
+	});
+
 	it('captions are part of the picture: text edits invalidate, moving keeps', () => {
 		const h = new Harness();
 		const m = h.registerVideo({ seconds: 20 });
