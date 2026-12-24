@@ -322,6 +322,8 @@ export const TranscriptionResultSchema = z.object({
 	}),
 	/** Where the model ran and any fallback (SG-003). */
 	device: SpeechDeviceReportSchema.optional(),
+	/** The result of an earlier job on the same audio with the same model and options (`timings` are that job's). */
+	cached: z.boolean().optional(),
 	/** What the hallucination guard removed (SG-011). */
 	guard: SpeechGuardReportSchema.optional(),
 	accuracy: z.enum(['standard', 'best']).optional(),

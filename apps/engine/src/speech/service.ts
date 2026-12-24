@@ -32,6 +32,7 @@ import {
 	type TranscribeOptions,
 	type TranscribeSequenceRequest,
 	type TranscriptionResult,
+	TranscriptionResultSchema,
 } from '@jasper/api';
 import {
 	type AudioStream,
@@ -45,6 +46,7 @@ import { PlanError, type PlannedExport } from '../export/planner.ts';
 import { type JobContext, JobError } from '../jobs/types.ts';
 import type { MediaRecord } from '../media/registry.ts';
 import type { ProcessingService } from '../processing/service.ts';
+import { AnalysisCache } from '../sound-design/analysis-cache.ts';
 import { DownloadError } from '../tools/download.ts';
 import { DESKTOP_VRAM_MB, freeVramMb } from '../tools/gpu-memory.ts';
 import {
@@ -145,6 +147,9 @@ export type SpeechScoreOptions = {
 /** SC-036: a cancelled scoring worker is killed this long after the request at the latest. */
 const SCORE_KILL_GRACE_MS = 1000;
 
+/** Raise when the same audio, model and options may give another result. */
+const RESULTS_VERSION = 1;
+
 type SpeechWorker = ChildProcessByStdio<Writable, Readable, Readable>;
 /** A worker waits this long for the next job before it frees the model's memory (the desktop uses the GPU too). */
 const IDLE_WORKER_MS = 60_000;
@@ -155,6 +160,9 @@ export class SpeechService {
 	private ortOk: boolean | null = null;
 	readonly state: SpeechStateStore;
 	readonly cuda: CudaProvider;
+	private readonly cacheDir: string;
+	/** Results by what was transcribed and how. */
+	private readonly results: AnalysisCache<TranscriptionResult>;
 	private memProbe: StoredProbe | null = null;
 	private probing: Promise<StoredProbe> | null = null;
 	private machineInfo: Machine | null = null;
@@ -171,6 +179,11 @@ export class SpeechService {
 		private readonly voice: () => VoiceAnalysisService | undefined = () => undefined,
 	) {
 		const paths = core.config.paths;
+		this.cacheDir = join(paths.cacheDir, 'speech');
+		this.results = new AnalysisCache(join(this.cacheDir, 'results'), TranscriptionResultSchema, {
+			max: 100,
+			memory: 2,
+		});
 		this.state = new SpeechStateStore(join(paths.engineDir, 'speech.json'));
 		this.cuda = new CudaProvider(paths.root, env, platform as NodeJS.Platform, arch as NodeJS.Architecture);
 		this.models.setRecommendation(() => this.recommendation());
@@ -971,6 +984,31 @@ export class SpeechService {
 		const { plan, env, gpuName, weights, needMb, hint } = await this.devicePlan(entry, request, beamSize);
 		const threads = Math.max(1, Math.min(ctx.slots, this.threads()));
 		if (hint) ctx.log(hint);
+		const { device: _, ...asked } = options;
+		/** Names the result of transcribing `audio` this way. */
+		const resultKey = (audio: unknown) =>
+			createHash('sha256')
+				.update(
+					JSON.stringify([
+						RESULTS_VERSION,
+						audio,
+						asked,
+						modelId,
+						entry.revision,
+						plan.encoder,
+						!!weights.gpu,
+						beamSize,
+					]),
+				)
+				.digest('hex');
+		let key: string;
+		const earlier = async (): Promise<TranscriptionResult | null> => {
+			const found = await this.results.get(key);
+			if (!found) return null;
+			ctx.log('The same audio was transcribed with this model and these options before: its result is used');
+			const { modelFallback: __, ...rest } = found;
+			return { ...rest, target, ...(modelFallback ? { modelFallback } : {}), cached: true };
+		};
 		let target: TranscriptionResult['target'];
 		let offsetFlicks = 0;
 		let span: [number, number] = [0, 1];
@@ -985,6 +1023,9 @@ export class SpeechService {
 			source = { path: file, ffmpeg, ...(input.streamIndex !== null ? { stream: input.streamIndex } : {}) };
 			durationSec = input.durationSec;
 			target = { type: 'media', mediaKey: input.mediaKey, streamIndex: input.streamIndex };
+			key = resultKey([record.fingerprint, input.streamIndex]);
+			const before = await earlier();
+			if (before) return before;
 			voiceAnalysis = await this.voiceAnalysisFor(record, input.mediaKey, input.streamIndex, ctx);
 		} else {
 			const req = input.request;
@@ -1001,6 +1042,16 @@ export class SpeechService {
 				range: { startFrame: planned.range.start, endFrame: planned.range.end },
 				mixHash,
 			};
+			key = resultKey([
+				mixHash,
+				planned.range,
+				snap.settings.fps,
+				Object.entries(planned.media)
+					.map(([id, m]) => [id, m.record.fingerprint])
+					.sort(),
+			]);
+			const before = await earlier();
+			if (before) return before;
 			const mix = await renderMixdown({
 				ff: this.core.ffmpeg,
 				snapshot: snap,
@@ -1043,6 +1094,7 @@ export class SpeechService {
 			...filesOf(entry),
 			...weights,
 			scratch,
+			cache: join(this.cacheDir, 'chunks.tsv'),
 			...(durationSec ? { durationSec } : {}),
 			...(voiceAnalysis ? { voiceAnalysis } : {}),
 		};
@@ -1195,6 +1247,12 @@ export class SpeechService {
 			accuracy,
 			beamSize,
 		};
+		// not the result of a run that had to do without the GPU or the voice analysis: the next one may be better
+		if (
+			!fallbacks.length &&
+			(!voiceAnalysis || entry.engine === 'parakeet' || out.guard.frames === 'voice-analysis')
+		)
+			await this.results.put(key, result).catch((e) => ctx.log(`the result was not kept: ${e}`));
 		return result;
 	}
 

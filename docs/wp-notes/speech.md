@@ -247,6 +247,8 @@ Differences (decided):
   package, so WebGPU's D3D12 backend must compile with the system's FXC — untested on Windows (the probe falls
   back to the CPU when WebGPU cannot start).
 - fp16 models run on the CPU too, 2–4× slower (research); they are recommended only for CUDA with ≥ 6 GB.
+- The chunk cache only serves chunks on the same 10 ms grid (§16): an edit that moves the sound by a third of a step
+  decodes everything after it again. The mix of a sequence is always rendered again.
 - Diarization is classical (no model): overlapping speech, similar voices or music beds confuse it; speakers who say
   less than 1.5 s in total merge into a neighbour. With speaker labels on, the samples are kept in a scratch file and
   read back for the MFCCs (4 bytes per sample: ≈ 230 MB per hour of audio) — recognition itself is memory-bounded.
@@ -790,5 +792,11 @@ process (start, model load, voice detection, words). "Before" is `f0c426ebf`.
   (`JASPER_WEBGPU_KEEP_BUFFERS`): 24.7–27.0 s against 30.3 s. A batch that still finds too little runs again in halves.
 - **Warm process.** The worker waits 60 s with its model loaded and serves the next job of the same environment; another
   environment, the end of the wait or the engine's stop ends it. Its graphics memory stays taken meanwhile.
+- **Kept results.** The same audio, model and options give the kept transcript (`cached` in the result). Otherwise
+  decoded chunks are read from `cache/speech/chunks.tsv` (`worker/span-cache.ts`): the key is the chunk's audio features,
+  the voice mask around it, the weights and the options, never a time, so an edit decodes only the chunks it changed.
+  With 1.5 s cut out, recognition alone: Parakeet, 722 s: 4.3 → 1.2 s (16 of 82 pieces decoded); Whisper turbo, 300 s,
+  cut in a pause: 20.9 → 0.3 s (none decoded). Same words as decoding everything, one start of 2 534 off by 100 ms.
+  The model is loaded even when no chunk needs it (4–6 s without a warm worker).
 - **Tried, no gain:** the encoder of turbo in batches (97 ms a window either way), the Parakeet front end with more
   threads, in batches or on CUDA; WebGPU's `simple` buffer mode runs out of memory.

@@ -47,6 +47,7 @@ import {
 } from '../core/vad.ts';
 import { CancelledError, decodeToInput, inputFromSamples, type SpeechInput } from './audio.ts';
 import { ParakeetModel } from './parakeet.ts';
+import { SpanCache } from './span-cache.ts';
 import {
 	type GlossaryGuard,
 	type LoadOptions,
@@ -86,6 +87,8 @@ export type SpeechJobSpec = {
 	files?: ModelFiles;
 	/** The same model's weights for a GPU encoder (half precision); on the CPU, `modelDir` and `files`. */
 	gpu?: { modelDir: string; files?: ModelFiles };
+	/** File of the decoded chunks of earlier jobs (`span-cache.ts`). */
+	cache?: string;
 	/** Whisper: chunks decoded side by side on a GPU (default 8). */
 	batch?: number;
 	verbatim?: boolean;
@@ -148,6 +151,8 @@ export type SpeechJobOutput = {
 	words: SpeechJobWord[];
 	segments: WhisperSegment[];
 	timings: { decodeMs: number; loadMs: number; transcribeMs: number };
+	/** Chunks taken from `cache` instead of decoded. */
+	cachedChunks?: number;
 	device: UsedProviders & { threads: number; fallbacks: SpeechFallbackOut[] };
 	calibration: {
 		provider: ProviderId;
@@ -1053,7 +1058,17 @@ async function recognise(
 	// and it finishes before or after the analysis by chance
 	const voiceMask = async (x: SpeechInput) =>
 		spec.voiceAnalysis && !parakeet ? await voiceAnalysisMask(spec.voiceAnalysis, x.db.length) : null;
-	const recogniseWith = async (model: Recogniser) => {
+	const cache = spec.cache ? new SpanCache(spec.cache) : null;
+	const recogniseWith = async (loaded: Recogniser, on: UsedProviders) => {
+		const model = cache
+			? {
+					transcribe: loaded.transcribe.bind(loaded),
+					transcribeSpans: cache.wrap(
+						JSON.stringify([spec.modelId, on]),
+						loaded.transcribeSpans.bind(loaded),
+					),
+				}
+			: loaded;
 		let chunked: ChunkedReport | null = null;
 		let first: WhisperResult;
 		if (spec.spans?.length) {
@@ -1186,6 +1201,7 @@ async function recognise(
 		timings: { decodeMs: t1 - t0, loadMs, transcribeMs: Date.now() - t1 - loadMs },
 		device: { ...model.providers, threads, fallbacks },
 		calibration: model.calibration,
+		...(cache?.hits ? { cachedChunks: cache.hits } : {}),
 		guard: {
 			skippedWindows: r.guard.skippedWindows,
 			droppedWords: refined.dropped,

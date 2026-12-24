@@ -196,6 +196,8 @@ describe('Parakeet as the default speech model', () => {
 			const after = await device();
 			expect(after).toMatchObject({ encoder: 'cuda', decoder: 'cuda', halfPrecision: true });
 			expect(after?.hint).toBeUndefined();
+			// the same request again is answered from its result
+			expect((await transcribe({ language: 'es' })).result).toMatchObject({ cached: true, device: after });
 		},
 	);
 
