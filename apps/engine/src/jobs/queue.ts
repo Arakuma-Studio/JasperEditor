@@ -377,7 +377,11 @@ export class JobQueue {
 			if (pauseBg && e.job.priority === 'background') continue;
 			if (!this.runners.has(e.job.kind)) continue;
 			// interactive jobs may also use the headroom: they start while an export holds every slot (S04:JB-012)
-			const avail = this.totalSlots + (e.job.priority === 'interactive' ? this.interactiveSlots : 0) - used;
+			// (never negative: a zero-slot job, such as the bake a still in that headroom waits for, always starts)
+			const avail = Math.max(
+				0,
+				this.totalSlots + (e.job.priority === 'interactive' ? this.interactiveSlots : 0) - used,
+			);
 			let grant: number;
 			if (avail >= e.job.cpuSlots) grant = e.job.cpuSlots;
 			else if (avail >= e.minSlots && avail > 0) grant = avail;
