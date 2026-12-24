@@ -1,5 +1,6 @@
 //! Writes one H.264/HEVC track into an MP4 file. Packets of several closed segments follow each other, which is how
 //! parallel encoder sessions (and copied ranges) are joined without another process.
+use crate::color::OutputColor;
 use crate::demux::Codec;
 use crate::error::{Error, Result};
 use std::fs::File;
@@ -18,6 +19,11 @@ pub struct Mp4Writer {
     keys: Vec<u32>,
     mdat: u64,
     buf: Vec<u8>,
+    /// Bits per sample.
+    depth: u8,
+    color: OutputColor,
+    /// HDR metadata as a unit in front of every key picture.
+    sei: Vec<u8>,
 }
 
 /// NAL units of an Annex B buffer, without start codes.
@@ -61,7 +67,7 @@ fn words(w: &[u32]) -> Vec<u8> {
 const MATRIX: [u32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000];
 
 impl Mp4Writer {
-    pub fn create(path: &Path, codec: Codec, size: (u32, u32), fps: (u32, u32), headers: Vec<u8>) -> Result<Self> {
+    pub fn create(path: &Path, codec: Codec, size: (u32, u32), fps: (u32, u32), depth: u8, color: &OutputColor, headers: Vec<u8>) -> Result<Self> {
         if !matches!(codec, Codec::H264 | Codec::Hevc) {
             return Err(Error::new("E_JOB_INVALID", "only H.264 and HEVC are written"));
         }
@@ -71,13 +77,13 @@ impl Mp4Writer {
         out.write_all(&ftyp)?;
         // 64-bit size, patched by `finish`.
         out.write_all(&[0, 0, 0, 1, b'm', b'd', b'a', b't', 0, 0, 0, 0, 0, 0, 0, 0])?;
-        Ok(Self { out, codec, size, fps, headers, sizes: vec![], pts: vec![], keys: vec![], mdat: ftyp.len() as u64, buf: vec![] })
+        Ok(Self { out, codec, size, fps, headers, sizes: vec![], pts: vec![], keys: vec![], mdat: ftyp.len() as u64, buf: vec![], depth, color: color.clone(), sei: if codec == Codec::Hevc { color.sei() } else { vec![] } })
     }
 
     /// Adds an Annex B access unit in decode order; `pts` counts output frames.
     pub fn packet(&mut self, data: &[u8], pts: u64, key: bool) -> Result<()> {
         self.buf.clear();
-        for n in nals(data) {
+        for n in Some(&self.sei[..]).filter(|s| key && !s.is_empty()).into_iter().chain(nals(data)) {
             self.buf.extend_from_slice(&(n.len() as u32).to_be_bytes());
             self.buf.extend_from_slice(n);
         }
@@ -131,7 +137,8 @@ impl Mp4Writer {
         }
         let mut c = vec![1];
         c.extend_from_slice(&ptl[..12]);
-        c.extend_from_slice(&[0xf0, 0, 0xfc, 0xfd, 0xf8, 0xf8, 0, 0, 0x0f, 3]);
+        let depth = 0xf8 | (self.depth - 8) & 7;
+        c.extend_from_slice(&[0xf0, 0, 0xfc, 0xfd, depth, depth, 0, 0, 0x0f, 3]);
         for (t, list) in [(32, vps), (33, sps), (34, pps)] {
             c.push(0x80 | t);
             c.extend_from_slice(&(list.len() as u16).to_be_bytes());
@@ -174,7 +181,13 @@ impl Mp4Writer {
         entry.extend_from_slice(&[0; 32]);
         entry.extend_from_slice(&[0, 24, 0xff, 0xff]);
         entry.extend_from_slice(&config);
-        entry.extend_from_slice(&boxed(b"colr", b"nclx\0\x01\0\x01\0\x01\0"));
+        let c = &self.color;
+        entry.extend_from_slice(&boxed(b"colr", &[b"nclx", &[0, c.primaries, 0, c.transfer, 0, c.matrix, 0][..]].concat()));
+        for (kind, p) in [(b"mdcv", c.mdcv()), (b"clli", c.clli())] {
+            if let Some(p) = p {
+                entry.extend_from_slice(&boxed(kind, &p));
+            }
+        }
         entry.extend_from_slice(&boxed(b"pasp", &words(&[1, 1])));
         let stsd = full(b"stsd", 0, &[words(&[1]), boxed(fourcc, &entry)].concat());
 

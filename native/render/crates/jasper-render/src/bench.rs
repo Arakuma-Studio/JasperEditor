@@ -1,4 +1,5 @@
 //! Ceilings of the engines alone, on real media: `decode` and `encode`.
+use crate::color::OutputColor;
 use crate::cuda::{Buffer, Cuda, Stream, dev_to_dev, dev_to_host};
 use crate::demux::Video;
 use crate::error::{Error, Result};
@@ -91,7 +92,7 @@ pub fn encode(file: &Path, pool: u32, frames: u32, sessions: usize, set: &Settin
         cuda.bind()?;
         let writer = Arc::new(Mutex::new(None::<Mp4Writer>));
         let (w2, bytes) = (writer.clone(), bytes.clone());
-        let mut e = Encoder::new(&nv, v.width, v.height, (60, 1), set, move |p| {
+        let mut e = Encoder::new(&nv, v.width, v.height, (60, 1), false, &OutputColor::default(), set, move |p| {
             *bytes.lock().unwrap() += p.data.len() as u64;
             if let Some(w) = &mut *w2.lock().unwrap() {
                 w.packet(p.data, p.ts, p.key)?;
@@ -102,7 +103,7 @@ pub fn encode(file: &Path, pool: u32, frames: u32, sessions: usize, set: &Settin
             eprintln!("{}", e.about);
         }
         if let (Some(o), 0) = (out, id) {
-            *writer.lock().unwrap() = Some(Mp4Writer::create(o, set.codec()?, (v.width, v.height), (60, 1), e.headers.clone())?);
+            *writer.lock().unwrap() = Some(Mp4Writer::create(o, set.codec()?, (v.width, v.height), (60, 1), 8, &OutputColor::default(), e.headers.clone())?);
         }
         let rows = v.height as usize * 3 / 2;
         for i in 0..frames as usize {

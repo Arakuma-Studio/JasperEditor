@@ -1,4 +1,5 @@
 //! Files without a GPU: the MP4 writer and reader agree, and damaged input ends in an error, never a panic.
+use jasper_render::color::OutputColor;
 use jasper_render::demux::{Codec, Video};
 use jasper_render::mux::Mp4Writer;
 use std::path::PathBuf;
@@ -24,7 +25,7 @@ fn unit(kind: u8, n: u8) -> Vec<u8> {
 /// Groups of I P B b b in decode order: display 0 4 2 1 3.
 fn write(t: &Temp, groups: u64) {
     let headers = [&[0, 0, 0, 1][..], &SPS, &[0, 0, 0, 1, 0x68, 0xee, 0x3c, 0xb0]].concat();
-    let mut w = Mp4Writer::create(&t.0, Codec::H264, (1920, 1080), (60, 1), headers).unwrap();
+    let mut w = Mp4Writer::create(&t.0, Codec::H264, (1920, 1080), (60, 1), 8, &OutputColor::default(), headers).unwrap();
     for g in 0..groups {
         for (i, (kind, at)) in [(0x65, 0), (0x41, 4), (0x41, 2), (0x01, 1), (0x01, 3)].into_iter().enumerate() {
             w.packet(&unit(kind, i as u8), g * 5 + at, i == 0).unwrap();
@@ -51,7 +52,7 @@ fn a_written_file_is_read_back_frame_by_frame() {
 fn repeated_or_missing_frames_are_refused_by_the_writer() {
     for pts in [[0, 0], [0, 2]] {
         let t = temp(&format!("order{}", pts[1]));
-        let mut w = Mp4Writer::create(&t.0, Codec::H264, (64, 64), (60, 1), vec![]).unwrap();
+        let mut w = Mp4Writer::create(&t.0, Codec::H264, (64, 64), (60, 1), 8, &OutputColor::default(), vec![]).unwrap();
         pts.iter().for_each(|&p| w.packet(&unit(0x65, 0), p, true).unwrap());
         assert_eq!(w.finish().unwrap_err().code, "E_FRAME_ORDER");
     }
