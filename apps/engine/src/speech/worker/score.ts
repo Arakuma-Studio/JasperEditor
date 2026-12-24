@@ -37,6 +37,7 @@ export const SCORE_LIMITS = {
 
 const ProviderSchema = z.enum(['cpu', 'cuda', 'webgpu', 'dml', 'coreml']);
 
+const FilesSchema = z.object({ encoder: z.string().optional(), decoder: z.string().optional() });
 export const ScoreJobSpecSchema = z.object({
 	modelDir: z.string().min(1),
 	modelId: z.string().min(1),
@@ -57,7 +58,8 @@ export const ScoreJobSpecSchema = z.object({
 			calibrate: ProviderSchema.nullable().optional(),
 		})
 		.optional(),
-	files: z.object({ encoder: z.string().optional(), decoder: z.string().optional() }).optional(),
+	files: FilesSchema.optional(),
+	gpu: z.object({ modelDir: z.string(), files: FilesSchema.optional() }).optional(),
 	scratch: z.string().optional(),
 	durationSec: z.number().min(0).optional(),
 	voiceAnalysis: z.object({ path: z.string(), fingerprint: z.string(), stream: z.number().int() }).optional(),
@@ -206,6 +208,7 @@ async function score(
 			let encoderPasses = 0;
 			let windowSec = 0;
 			let done = 0;
+			const before = model.timing;
 			for (const i of order) {
 				if (opts.signal?.aborted) throw new CancelledError();
 				const w = spec.windows[i]!;
@@ -233,7 +236,15 @@ async function score(
 					`Scoring ${done}/${totalReadings}`,
 				);
 			}
-			profile = { ...profile, encoderPasses, windowSec: Math.round(windowSec * 100) / 100, ...model.timing };
+			const { encoderMs, decoderMs, decoderRuns } = model.timing;
+			profile = {
+				...profile,
+				encoderPasses,
+				windowSec: Math.round(windowSec * 100) / 100,
+				encoderMs: encoderMs - before.encoderMs,
+				decoderMs: decoderMs - before.decoderMs,
+				decoderRuns: decoderRuns - before.decoderRuns,
+			};
 			return results;
 		},
 		0.05,

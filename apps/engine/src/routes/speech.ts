@@ -45,6 +45,7 @@ export default async function speechRoutes(app: FastifyInstance): Promise<void> 
 	);
 	app.jasper.services.speech = svc;
 	svc.registerRunners();
+	app.addHook('onClose', async () => svc.close());
 	await svc.init();
 	// spec 16 SG-008: the upscaler reads the same provider probe
 	processing.setOrtProviderSource((probe) => svc.upscalerProviders(probe));

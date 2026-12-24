@@ -6,13 +6,14 @@
 //   jasper-proc run --spec spec.json → processes; NDJSON events on stderr; exit 0 ok, 2 invalid spec,
 //                                      3 cancelled (SIGTERM/SIGINT), 1 other
 import { mkdirSync, readFileSync } from 'node:fs';
+import { isMainThread } from 'node:worker_threads';
 import { ProcessStepSchema } from '@jasper/project';
 import { z } from 'zod';
 import { killChildren } from './ffio.ts';
 import { PROC_NAME, PROC_VERSION, RECIPE_VERSION } from './recipe.ts';
 import { cleanupPartial, ProcError, runProc } from './runner.ts';
 import { createStepImpl } from './steps.ts';
-import { PROC_EXIT, type ProcEvent, type ProcSpec } from './types.ts';
+import { PROC_DEVICES, PROC_EXIT, type ProcEvent, type ProcSpec } from './types.ts';
 import { ortProviders } from './upscale.ts';
 
 const ProcSpecSchema = z.object({
@@ -29,7 +30,7 @@ const ProcSpecSchema = z.object({
 		)
 		.default({}),
 	threads: z.number().int().min(1).max(256).default(4),
-	device: z.enum(['cpu', 'cuda']).default('cpu'),
+	device: z.enum(PROC_DEVICES).default('cpu'),
 	scratch: z.string().min(1),
 	vidstabEngine: z.enum(['auto', 'wasm', 'ffmpeg']).optional(),
 });
@@ -85,7 +86,12 @@ export async function main(argv: string[]): Promise<number> {
 	process.once('SIGTERM', onSignal);
 	process.once('SIGINT', onSignal);
 	try {
-		const res = await runProc(spec, { emit: emitLine, signal: ac.signal, createStep: createStepImpl });
+		const res = await runProc(spec, {
+			emit: emitLine,
+			signal: ac.signal,
+			createStep: createStepImpl,
+			threads: true,
+		});
 		emitLine({ event: 'done', frames: res.frames, output: spec.output, sidecar: res.sidecar });
 		return PROC_EXIT.ok;
 	} catch (e) {
@@ -100,9 +106,9 @@ export async function main(argv: string[]): Promise<number> {
 	}
 }
 
-// Run when executed directly (bundle or tsx), not when imported by tests.
+// Run when executed directly (bundle or tsx), not when imported by tests or loaded by a thread (upscale.ts).
 const entry = process.argv[1] ?? '';
-if (/jasper-proc(\.m?js)?$|proc[\\/]cli\.ts$/.test(entry)) {
+if (isMainThread && /jasper-proc(\.m?js)?$|proc[\\/]cli\.ts$/.test(entry)) {
 	main(process.argv.slice(2)).then(
 		(code) => process.exit(code),
 		(e) => {

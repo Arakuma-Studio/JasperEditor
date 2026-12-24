@@ -7,6 +7,7 @@
 //   media-cache  cache/<fp64>/{poster,sprite,peaks}-<hash>[.ext|/]            <fp64>/<name>-<hash>
 //                cache/<fp64>/voice-analysis-<hash>.bin (spec 14, per stream)    <fp64>/voice-analysis-<hash>
 //                cache/<fp64>/span-words-<hash>.json (chunked words of a media range) <fp64>/span-words-<hash>
+//                cache/speech/ (transcriptions and their chunks, reused for the same audio)  speech
 //   proxies      cache/<fp64>/proxy-{720,540}-<hash>.{mp4,webm}              <fp64>/proxy-<tier>-<hash>
 //                cache/<fp64>/playback-audio-<hash>[.json|/]  (WAV per stream) <fp64>/playback-audio-<hash>
 //   luts         cache/luts/<sha256>.cube                                    <sha256>
@@ -246,6 +247,7 @@ export function entryOfPath(appdir: string, abs: string, stillHint?: boolean): E
 			return m ? entryRef('raster', m[1]!) : null;
 		}
 		if (b === 'jasper-proc-bundle') return entryRef('bundles', 'jasper-proc');
+		if (b === 'speech') return entryRef('media-cache', 'speech');
 		if (b === 'previews' && c && PREVIEW_FORMAT.test(c)) {
 			const f = s[3];
 			return f && PREVIEW_FILE.test(f) ? entryRef('previews', `${c}/${f}`) : null;
@@ -393,6 +395,8 @@ export async function scanAppdir(appdir: string): Promise<ScanResult> {
 			}
 		} else if (d.name === 'jasper-proc-bundle') {
 			entries.push(await entryFrom(entryRef('bundles', 'jasper-proc'), [p]));
+		} else if (d.name === 'speech') {
+			entries.push(await entryFrom(entryRef('media-cache', 'speech'), [p]));
 		} else if (HEX64.test(d.name) && d.isDirectory()) {
 			const groups = new Map<string, { kind: CacheKind; paths: string[] }>();
 			for (const f of await list(p)) {

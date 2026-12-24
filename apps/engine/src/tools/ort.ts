@@ -16,6 +16,13 @@ export type OrtTensor = import('onnxruntime-node').Tensor;
 
 export const ORT_DIR_ENV = 'JASPER_ORT_DIR';
 
+/**
+ * Set: WebGPU keeps the buffers it is done with for the next pass (ONNX Runtime's default), which makes a decoder with
+ * a growing cache ≈ 30 % faster and its memory ≈ 1.7 GB larger. Else they are released, so a long job cannot fill the
+ * card.
+ */
+export const KEEP_BUFFERS_ENV = 'JASPER_WEBGPU_KEEP_BUFFERS';
+
 /** Execution providers JasperEditor knows (spec 16). */
 export type ProviderId = 'cpu' | 'cuda' | 'webgpu' | 'dml' | 'coreml';
 
@@ -89,7 +96,10 @@ export function providerOption(
 		case 'cuda':
 			return { name: 'cuda', deviceId: 0 } as never;
 		case 'webgpu':
-			return { name: 'webgpu' } as never;
+			return {
+				name: 'webgpu',
+				...(process.env[KEEP_BUFFERS_ENV] ? {} : { storageBufferCacheMode: 'lazyRelease' }),
+			} as never;
 		case 'dml':
 			return { name: 'dml', deviceId: 0 } as never;
 		case 'coreml':
@@ -101,6 +111,30 @@ export function providerOption(
 
 /** A CUDA library's failure status in an ONNX Runtime error ("CUDNN failure 4: CUDNN_STATUS_INTERNAL_ERROR"). */
 export const CUDA_STATUS = /\b(?:CUDNN|CUBLAS|CUFFT|CURAND|CUDA) failure \d+: [^;]*[^;\s]/i;
+
+/**
+ * ONNX Runtime found too little memory on the GPU: its CUDA arena, Vulkan under WebGPU, or the first use of a WebGPU
+ * buffer that could not be made.
+ */
+const OUT_OF_MEMORY =
+	/failed to allocate m|out of memory|OUT_OF_(?:DEVICE_)?MEMORY|\[Invalid Buffer.*due to a previous error/i;
+
+export const outOfMemory = (e: unknown) => OUT_OF_MEMORY.test(e instanceof Error ? e.message : String(e));
+
+/** `run` on a batch; one that finds too little GPU memory runs again in halves (other programs use the card too). */
+export async function halvesWhenFull<T, R>(
+	group: readonly T[],
+	run: (some: readonly T[]) => Promise<R[]>,
+): Promise<R[]> {
+	try {
+		return await run(group);
+	} catch (e) {
+		if (group.length < 2 || !outOfMemory(e)) throw e;
+		const half = group.length >> 1;
+		const first = await halvesWhenFull(group.slice(0, half), run);
+		return [...first, ...(await halvesWhenFull(group.slice(half), run))];
+	}
+}
 
 /** The longest reason (characters). */
 const REASON_MAX = 300;

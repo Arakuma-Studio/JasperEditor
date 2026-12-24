@@ -38,7 +38,13 @@
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { performance } from 'node:perf_hooks';
-import { loadOrt, type Ort, type ProviderId, type OrtTensor as Tensor } from '../../tools/ort.ts';
+import {
+	halvesWhenFull,
+	loadOrt,
+	type Ort,
+	type ProviderId,
+	type OrtTensor as Tensor,
+} from '../../tools/ort.ts';
 import {
 	addWordTimestamps,
 	alignTokens,
@@ -67,6 +73,7 @@ import { type TokenizerJson, WhisperTokenizer } from '../core/tokenizer.ts';
 import { countVoiced, endOfVoice, voiceAfterSilence } from '../core/vad.ts';
 import { CancelledError, inputFromSamples, type SpeechInput } from './audio.ts';
 import { createPartSession, type PartSession, type SessionFallback } from './sessions.ts';
+import { Together } from './together.ts';
 
 export { CancelledError };
 
@@ -147,6 +154,8 @@ export type WhisperOptions = {
 	glossary?: string[];
 	/** OpenAI's hallucination silence threshold (seconds; default 2, 0 = off). */
 	hallucinationSilence?: number;
+	/** Spans that share the decoder's passes in `transcribeSpans` (default 8). */
+	batch?: number;
 	/** Decode only the content frames [start, end) (10 ms frames), each window zero-padded past `end`. */
 	span?: { start: number; end: number };
 	/** 0..1 progress and stage; return false to cancel. */
@@ -252,6 +261,25 @@ export type LoadOptions = {
 	decoderFile?: string;
 };
 
+type GreedyRequest = {
+	xa: Tensor;
+	sotSeq: number[];
+	prompt: readonly number[];
+	temperature: number;
+	seed: number;
+};
+type AlignRequest = { xa: Tensor; sotSeq: number[]; text: number[]; segmentFrames: number; language: string };
+
+/** The model passes recognition waits for: alone (`single`) or shared with other spans (`transcribeSpans`). */
+type WindowOps = {
+	encode(window: Float32Array): Promise<Tensor>;
+	greedy(r: GreedyRequest): Promise<DecodeResult>;
+	align(r: AlignRequest): Promise<WordTiming[]>;
+};
+
+/** Spans that share the decoder's passes on a GPU (≈ 200 MB of its memory each). */
+const DEFAULT_BATCH = 8;
+
 type DecodeResult = {
 	tokens: number[];
 	avgLogprob: number;
@@ -266,6 +294,11 @@ export class WhisperModel {
 	private gpuDecoder: PartSession | null = null;
 	private profile = { encoderMs: 0, decoderMs: 0, decoderRuns: 0 };
 	private melFrames: MelFrameComputer | null = null;
+	private readonly single: WindowOps = {
+		encode: (window) => this.encode(window),
+		greedy: async (r) => (await this.greedy([r]))[0]!,
+		align: async (r) => (await this.align([r]))[0]!,
+	};
 
 	private constructor(
 		private readonly ort: Pick<Ort, 'InferenceSession' | 'Tensor'>,
@@ -276,7 +309,6 @@ export class WhisperModel {
 		private readonly alignmentHeads: Array<[number, number]>,
 		private readonly filters: Omit<FilterConfig, 'timestamps'>,
 		private readonly medianWidth: number,
-		private readonly cpuDecoder: PartSession | null,
 	) {}
 
 	static readConfig(dir: string): Config & { median_filter_width?: number } {
@@ -317,18 +349,13 @@ export class WhisperModel {
 		try {
 			const wanted = opts.decoder ?? 'cpu';
 			const calibrate = opts.calibrate && opts.calibrate !== 'cpu' ? opts.calibrate : null;
-			if (wanted === 'webgpu' || calibrate === 'webgpu') {
-				// device-resident WebGPU decoding needs the CPU decoder for its uncached passes
-				cpuDecoder = await createPartSession(ort, decPath, { provider: 'cpu', threads });
-			}
 			if (calibrate) {
-				decoder = cpuDecoder ?? (await createPartSession(ort, decPath, { provider: 'cpu', threads }));
-				cpuDecoder = decoder;
+				cpuDecoder = await createPartSession(ort, decPath, { provider: 'cpu', threads });
+				decoder = cpuDecoder;
 				gpuDecoder = await createPartSession(ort, decPath, {
 					provider: calibrate,
 					threads,
 					deviceResident: calibrate === 'webgpu',
-					...(cpuDecoder ? { plain: cpuDecoder } : {}),
 				});
 				if (gpuDecoder.fallback) {
 					fallbacks.push({ ...gpuDecoder.fallback, part: 'decoder' });
@@ -340,7 +367,6 @@ export class WhisperModel {
 					provider: wanted,
 					threads,
 					deviceResident: wanted === 'webgpu',
-					...(cpuDecoder ? { plain: cpuDecoder } : {}),
 				});
 				if (decoder.fallback) fallbacks.push({ ...decoder.fallback, part: 'decoder' });
 			} else decoder = await createPartSession(ort, decPath, { provider: 'cpu', threads });
@@ -362,7 +388,6 @@ export class WhisperModel {
 				maxInitialTimestampIndex: gen.max_initial_timestamp_index ?? 50,
 			},
 			cfg.median_filter_width ?? 7,
-			cpuDecoder && cpuDecoder !== decoder ? cpuDecoder : null,
 		);
 		m.fallbacks.push(...fallbacks);
 		m.gpuDecoder = gpuDecoder;
@@ -378,7 +403,6 @@ export class WhisperModel {
 		await this.encoder.release();
 		await this.decoder.release();
 		if (this.gpuDecoder && this.gpuDecoder !== this.decoder) await this.gpuDecoder.release();
-		if (this.cpuDecoder && this.cpuDecoder !== this.decoder) await this.cpuDecoder.release();
 		this.gpuDecoder = null;
 	}
 
@@ -390,24 +414,39 @@ export class WhisperModel {
 		return this.tok.languages.map(([c]) => c);
 	}
 
-	private async timed<T>(part: 'encoder' | 'decoder', fn: () => Promise<T>): Promise<T> {
-		const t = performance.now();
-		try {
-			return await fn();
-		} finally {
-			const dt = performance.now() - t;
-			if (part === 'encoder') this.profile.encoderMs += dt;
-			else {
-				this.profile.decoderMs += dt;
-				this.profile.decoderRuns++;
+	private queue: Promise<unknown> = Promise.resolve();
+	/** Runs one model pass and adds its time; concurrent recognitions take turns, so no pass counts another's time. */
+	private timed<T>(part: 'encoder' | 'decoder', fn: () => Promise<T>): Promise<T> {
+		const pass = this.queue.then(async () => {
+			const t = performance.now();
+			try {
+				return await fn();
+			} finally {
+				const dt = performance.now() - t;
+				if (part === 'encoder') this.profile.encoderMs += dt;
+				else {
+					this.profile.decoderMs += dt;
+					this.profile.decoderRuns++;
+				}
 			}
-		}
+		});
+		this.queue = pass.catch(() => undefined);
+		return pass;
 	}
 
 	private async encode(window: Float32Array): Promise<Tensor> {
 		const x = new this.ort.Tensor('float32', window, [1, this.cfg.num_mel_bins, N_FRAMES]);
 		const out = await this.timed('encoder', () => this.encoder.run({ input_features: x }));
 		return out.last_hidden_state as Tensor;
+	}
+
+	/** Encoder outputs of several windows as one batch. */
+	private stack(xas: readonly Tensor[]): Tensor {
+		if (xas.length === 1) return xas[0]!;
+		const [, frames = 0, dim = 0] = xas[0]!.dims as number[];
+		const out = new Float32Array(xas.length * frames * dim);
+		for (const [i, x] of xas.entries()) out.set(x.data as Float32Array, i * frames * dim);
+		return new this.ort.Tensor('float32', out, [xas.length, frames, dim]);
 	}
 
 	private emptyPast(batch = 1): Record<string, Tensor> {
@@ -426,18 +465,26 @@ export class WhisperModel {
 		return feeds;
 	}
 
-	private ids(tokens: readonly number[]): Tensor {
-		return new this.ort.Tensor('int64', BigInt64Array.from(tokens.map((t) => BigInt(t))), [1, tokens.length]);
+	/** Token rows of the same length. */
+	private ids(rows: ReadonlyArray<readonly number[]>): Tensor {
+		return new this.ort.Tensor(
+			'int64',
+			BigInt64Array.from(rows.flat(), (t) => BigInt(t)),
+			[rows.length, rows[0]!.length],
+		);
 	}
 
-	/** Full (uncached) pass over `tokens`; optionally returns the cross-attention of some layers. */
+	/**
+	 * Full (uncached) pass over token rows of the same length (`xa`: one encoder output per row); optionally returns
+	 * the cross-attention of some layers. `logits: false`: they are not read back.
+	 */
 	private async full(
-		tokens: readonly number[],
+		rows: ReadonlyArray<readonly number[]>,
 		xa: Tensor,
-		opts: { cache?: boolean; crossLayers?: number[]; decoder?: PartSession } = {},
+		opts: { cache?: boolean; logits?: boolean; crossLayers?: number[]; decoder?: PartSession } = {},
 	): Promise<{ logits: Tensor; cache: Record<string, Tensor> | null; cross: Record<number, Tensor> }> {
 		const dec = opts.decoder ?? this.decoder;
-		const fetches = ['logits'];
+		const fetches = opts.logits === false ? [] : ['logits'];
 		if (opts.cache)
 			for (let l = 0; l < this.cfg.decoder_layers; l++)
 				for (const kind of ['decoder', 'encoder'])
@@ -446,9 +493,9 @@ export class WhisperModel {
 		const out = await this.timed('decoder', () =>
 			dec.run(
 				{
-					input_ids: this.ids(tokens),
+					input_ids: this.ids(rows),
 					encoder_hidden_states: xa,
-					...this.emptyPast(),
+					...this.emptyPast(rows.length),
 					use_cache_branch: new this.ort.Tensor('bool', [false], [1]),
 				},
 				fetches,
@@ -465,20 +512,20 @@ export class WhisperModel {
 		return { logits: out.logits as Tensor, cache, cross };
 	}
 
-	/** One cached step: logits of `token` and the grown self-attention cache. */
+	/** One cached step: the logits after each row's token; the self-attention cache grows. */
 	private async step(
-		token: number,
+		tokens: readonly number[],
 		cache: Record<string, Tensor>,
 		dec: PartSession = this.decoder,
-	): Promise<Float32Array> {
+	): Promise<Float32Array[]> {
 		const fetches = ['logits'];
 		for (let l = 0; l < this.cfg.decoder_layers; l++)
 			for (const kv of ['key', 'value']) fetches.push(`present.${l}.decoder.${kv}`);
 		const out = await this.timed('decoder', () =>
 			dec.run(
 				{
-					input_ids: this.ids([token]),
-					encoder_hidden_states: this.stepXa(1),
+					input_ids: this.ids(tokens.map((t) => [t])),
+					encoder_hidden_states: this.stepXa(tokens.length),
 					...cache,
 					use_cache_branch: new this.ort.Tensor('bool', [true], [1]),
 				},
@@ -492,7 +539,7 @@ export class WhisperModel {
 				cache[k] = out[`present.${l}.decoder.${kv}`] as Tensor;
 				if (dec.deviceResident && old && old !== cache[k] && old.location === 'gpu-buffer') old.dispose();
 			}
-		return rowOf(out.logits as Tensor, 0);
+		return tokens.map((_, b) => rowOf(out.logits as Tensor, 0, b));
 	}
 
 	private stepXaCache = new Map<number, Tensor>();
@@ -520,7 +567,7 @@ export class WhisperModel {
 
 	/** Most likely language of a window, with its probability. */
 	async detectLanguage(xa: Tensor): Promise<{ language: string; probability: number }> {
-		const { logits } = await this.full([this.tok.sot], xa);
+		const { logits } = await this.full([[this.tok.sot]], xa);
 		const l = rowOf(logits, 0);
 		const langs = this.tok.languages;
 		let m = Number.NEGATIVE_INFINITY;
@@ -557,15 +604,15 @@ export class WhisperModel {
 		const gpu = this.gpuDecoder;
 		if (!gpu) return;
 		const time = async (dec: PartSession): Promise<number> => {
-			const { logits, cache } = await this.full(sotSeq, xa, { cache: true, decoder: dec });
+			const { logits, cache } = await this.full([sotSeq], xa, { cache: true, decoder: dec });
 			let next = argmax(rowOf(logits, sotSeq.length - 1).subarray(0, this.tok.eot));
 			const times: number[] = [];
 			try {
 				for (let i = 0; i < CALIBRATION_STEPS; i++) {
 					const t = performance.now();
-					const row = await this.step(next, cache as Record<string, Tensor>, dec);
+					const [row] = await this.step([next], cache as Record<string, Tensor>, dec);
 					times.push(performance.now() - t);
-					next = argmax(row.subarray(0, this.tok.eot));
+					next = argmax(row!.subarray(0, this.tok.eot));
 				}
 			} finally {
 				this.disposeCache(cache, dec);
@@ -593,52 +640,81 @@ export class WhisperModel {
 		if (gpuError)
 			this.fallbacks.push({ part: 'decoder', from: gpu.provider, reason: `calibration failed: ${gpuError}` });
 		if (decoder !== 'cpu') {
-			// the CPU decoder stays for the uncached passes of a device-resident decoder
-			if (!gpu.deviceResident) await this.decoder.release();
+			await this.decoder.release();
 			this.decoder = gpu;
 		} else await gpu.release();
 		this.gpuDecoder = null;
 	}
 
-	private async decodeOnce(
-		xa: Tensor,
-		sotSeq: number[],
-		prompt: readonly number[],
-		temperature: number,
-		seed: number,
-	): Promise<DecodeResult> {
-		const pre = this.prefix(prompt);
-		const full = [...pre, ...sotSeq];
-		const sotIndex = pre.length;
-		const { logits, cache } = await this.full(full, xa, { cache: true });
+	/** Length of the decoder input a request starts with; only requests of the same length share a pass. */
+	private greedyLength(r: GreedyRequest): number {
+		return this.prefix(r.prompt).length + r.sotSeq.length;
+	}
+
+	/** Decodes windows side by side, one token of each per step (requests of the same `greedyLength`). */
+	private async greedy(group: readonly GreedyRequest[]): Promise<DecodeResult[]> {
+		const inputs = group.map((r) => [...this.prefix(r.prompt), ...r.sotSeq]);
+		const length = inputs[0]!.length;
+		const sotIndex = length - group[0]!.sotSeq.length;
+		// nobody reads the logits of a prompt, and those of a batch take longer to read back from a GPU than to compute:
+		// the prompt fills the cache, the start tokens follow as steps
+		const head = this.decoder.deviceResident && sotIndex > 0 ? sotIndex : length;
+		const { logits, cache } = await this.full(
+			inputs.map((x) => x.slice(0, head)),
+			this.stack(group.map((r) => r.xa)),
+			{ cache: true, logits: head === length },
+		);
 		try {
-			const noSpeechProb =
-				this.tok.noSpeech !== null ? softmaxAt(rowOf(logits, sotIndex), this.tok.noSpeech) : 0;
-			let cur = rowOf(logits, full.length - 1);
-			const seq: number[] = [];
-			let sumLogprob = 0;
-			const rand = mulberry32(seed);
-			const sampleLen = Math.min(224, this.cfg.max_target_positions - full.length - 1);
+			let cur: Float32Array[] = [];
+			let atSot: Float32Array[] = [];
+			if (head === length) {
+				cur = group.map((_, b) => rowOf(logits, length - 1, b));
+				atSot = group.map((_, b) => rowOf(logits, sotIndex, b));
+			}
+			for (let t = head; t < length; t++) {
+				cur = await this.step(
+					inputs.map((x) => x[t]!),
+					cache as Record<string, Tensor>,
+				);
+				if (t === sotIndex) atSot = cur;
+			}
+			const rows = group.map((r, b) => ({
+				seq: [] as number[],
+				sumLogprob: 0,
+				noSpeechProb: this.tok.noSpeech !== null ? softmaxAt(atSot[b]!, this.tok.noSpeech) : 0,
+				rand: mulberry32(r.seed),
+				done: false,
+			}));
+			const sampleLen = Math.min(224, this.cfg.max_target_positions - length - 1);
 			const cfg: FilterConfig = { ...this.filters, timestamps: true };
 			for (let i = 0; i < sampleLen; i++) {
-				applyFilters(cur, seq, this.tok, cfg);
-				const next = pickToken(cur, temperature, rand);
-				// log-probability of the chosen token without normalising the whole vocabulary into an array (SG-013)
-				sumLogprob += cur[next] - logSumExp(cur);
-				if (next === this.tok.eot) break;
-				seq.push(next);
-				if (repeating(seq, this.tok.timestampBegin)) break;
-				if (i + 1 >= sampleLen) break;
-				cur = await this.step(next, cache as Record<string, Tensor>);
+				rows.forEach((x, b) => {
+					if (x.done) return;
+					const l = cur[b]!;
+					applyFilters(l, x.seq, this.tok, cfg);
+					const next = pickToken(l, group[b]!.temperature, x.rand);
+					// log-probability of the chosen token without normalising the whole vocabulary into an array (SG-013)
+					x.sumLogprob += l[next]! - logSumExp(l);
+					if (next === this.tok.eot) x.done = true;
+					else {
+						x.seq.push(next);
+						x.done = repeating(x.seq, this.tok.timestampBegin);
+					}
+				});
+				if (i + 1 >= sampleLen || rows.every((x) => x.done)) break;
+				// a finished row waits for the others: what it is fed changes nothing in them
+				cur = await this.step(
+					rows.map((x) => (x.done ? this.tok.eot : x.seq[x.seq.length - 1]!)),
+					cache as Record<string, Tensor>,
+				);
 			}
-			const text = this.tok.decode(seq.filter((t) => t < this.tok.eot));
-			return {
-				tokens: seq,
-				avgLogprob: sumLogprob / (seq.length + 1),
-				noSpeechProb,
-				temperature,
-				compressionRatio: compressionRatio(text),
-			};
+			return rows.map((x, b) => ({
+				tokens: x.seq,
+				avgLogprob: x.sumLogprob / (x.seq.length + 1),
+				noSpeechProb: x.noSpeechProb,
+				temperature: group[b]!.temperature,
+				compressionRatio: compressionRatio(this.tok.decode(x.seq.filter((t) => t < this.tok.eot))),
+			}));
 		} finally {
 			this.disposeCache(cache);
 		}
@@ -682,7 +758,7 @@ export class WhisperModel {
 		if (this.decoder.deviceResident) throw new Error('beam search needs a CPU-resident decoder cache');
 		const pre = this.prefix(prompt);
 		const full = [...pre, ...sotSeq];
-		const { logits, cache: c0 } = await this.full(full, xa, { cache: true });
+		const { logits, cache: c0 } = await this.full([full], xa, { cache: true });
 		const noSpeechProb =
 			this.tok.noSpeech !== null ? softmaxAt(rowOf(logits, pre.length), this.tok.noSpeech) : 0;
 		let cache = c0 as Record<string, Tensor>;
@@ -781,6 +857,7 @@ export class WhisperModel {
 	}
 
 	private async decodeWithFallback(
+		ops: WindowOps,
 		xa: Tensor,
 		sotSeq: number[],
 		prompt: readonly number[],
@@ -793,7 +870,7 @@ export class WhisperModel {
 			const result =
 				t === 0 && beamSize > 1
 					? await this.decodeBeam(xa, sotSeq, prompt, beamSize)
-					: await this.decodeOnce(xa, sotSeq, prompt, t, seed);
+					: await ops.greedy({ xa, sotSeq, prompt, temperature: t, seed });
 			tried.push(result);
 			let needsFallback =
 				result.compressionRatio > COMPRESSION_RATIO_THRESHOLD || result.avgLogprob < LOGPROB_THRESHOLD;
@@ -813,6 +890,7 @@ export class WhisperModel {
 	 * removed repeated-token runs (window-relative times) and the word alignment; `parsed` null = a no-speech window.
 	 */
 	private async analyseWindow(
+		ops: WindowOps,
 		r: DecodeResult,
 		xa: Tensor,
 		sotSeq: number[],
@@ -855,41 +933,46 @@ export class WhisperModel {
 			segTokens.set(seg, cleaned.tokens);
 		}
 		const text = segs.flatMap((s) => s.textTokens);
-		const alignment = text.length ? await this.align(xa, sotSeq, text, segmentFrames, language) : null;
+		const alignment = text.length ? await ops.align({ xa, sotSeq, text, segmentFrames, language }) : null;
 		return { parsed, segs, segTokens, removedRuns, alignment, text: this.tok.decode(text).trim() };
 	}
 
-	/** Word timing for the text tokens of one window (seconds from the window start). */
-	private async align(xa: Tensor, sotSeq: number[], text: number[], segmentFrames: number, language: string) {
-		const tokens = [...sotSeq, this.tok.noTimestamps, ...text, this.tok.eot];
+	/** Word timing for the text tokens of each window (seconds from its start), in one uncached pass. */
+	private async align(group: readonly AlignRequest[]): Promise<WordTiming[][]> {
+		const rows = group.map((r) => [...r.sotSeq, this.tok.noTimestamps, ...r.text, this.tok.eot]);
+		const T = Math.max(...rows.map((x) => x.length));
 		const layers = [...new Set(this.alignmentHeads.map(([l]) => l))];
-		const { logits, cross } = await this.full(tokens, xa, { crossLayers: layers });
-		const attn: Float32Array[] = [];
-		let framesAll = 1500;
-		for (const [l, h] of this.alignmentHeads) {
-			const t = cross[l];
-			const [, H, T, F] = t.dims as number[];
-			framesAll = F;
-			const data = t.data as Float32Array;
-			if (h < H) attn.push(data.subarray(h * T * F, (h + 1) * T * F));
-		}
-		const jump = alignTokens(
-			attn,
-			tokens.length,
-			framesAll,
-			Math.floor(segmentFrames / 2),
-			sotSeq.length,
-			text.length,
-			this.medianWidth,
+		// the decoder is causal: end-of-text after a shorter row changes nothing before it
+		const { logits, cross } = await this.full(
+			rows.map((x) => [...x, ...new Array<number>(T - x.length).fill(this.tok.eot)]),
+			this.stack(group.map((r) => r.xa)),
+			{ crossLayers: layers },
 		);
-		// token probabilities (text vocabulary only)
-		const probs: number[] = [];
-		for (let i = 0; i < text.length; i++) {
-			const row = rowOf(logits, sotSeq.length + i).subarray(0, this.tok.eot);
-			probs.push(softmaxAt(row, text[i]));
-		}
-		const words = this.tok.splitToWordTokens(text, language);
-		return wordTimings(words, jump, probs);
+		return group.map(({ sotSeq, text, segmentFrames, language }, b) => {
+			const attn: Float32Array[] = [];
+			let framesAll = 1500;
+			for (const [l, h] of this.alignmentHeads) {
+				const t = cross[l]!;
+				const [, H = 0, , F = 0] = t.dims as number[];
+				framesAll = F;
+				const at = (b * H + h) * T * F;
+				if (h < H) attn.push((t.data as Float32Array).subarray(at, at + T * F));
+			}
+			const jump = alignTokens(
+				attn,
+				rows[b]!.length,
+				framesAll,
+				Math.floor(segmentFrames / 2),
+				sotSeq.length,
+				text.length,
+				this.medianWidth,
+			);
+			// token probabilities (text vocabulary only)
+			const probs = text.map((token, i) =>
+				softmaxAt(rowOf(logits, sotSeq.length + i, b).subarray(0, this.tok.eot), token),
+			);
+			return wordTimings(this.tok.splitToWordTokens(text, language), jump, probs);
+		});
 	}
 
 	// ------------------------------------------------------------ spec 17 SC-032: teacher-forced scoring
@@ -1183,9 +1266,86 @@ export class WhisperModel {
 		}
 	}
 
-	private async transcribeInput(input: SpeechInput, opts: WhisperOptions): Promise<WhisperResult> {
+	/**
+	 * Several spans (10 ms frames), each decoded alone. With a decoder whose cache stays on the GPU `opts.batch` of them
+	 * share its passes: each span runs its own `transcribeInput`, and what they wait for is run together.
+	 */
+	async transcribeSpans(
+		input: SpeechInput,
+		spans: ReadonlyArray<{ start: number; end: number }>,
+		opts: WhisperOptions,
+		onDone: (frames: number) => void = () => {},
+	): Promise<WhisperResult[]> {
+		const results: WhisperResult[] = new Array(spans.length);
+		// spans of similar length finish together
+		const order = spans
+			.map((_, i) => i)
+			.sort((a, b) => spans[b]!.end - spans[b]!.start - (spans[a]!.end - spans[a]!.start) || a - b);
+		let done = 0;
+		const one = async (ops: WindowOps) => {
+			const i = order.shift()!;
+			const span = spans[i]!;
+			results[i] = await this.transcribeInput(input, { ...opts, span }, ops);
+			done += span.end - span.start;
+			onDone(done);
+		};
+		// the calibration times both decoders on the first window
+		if (this.gpuDecoder && order.length) await one(this.single);
+		const greedy = Math.max(1, opts.beamSize ?? 1) === 1;
+		if (!this.decoder.deviceResident || !greedy) {
+			while (order.length) await one(this.single);
+			return results;
+		}
 		const t0 = performance.now();
-		this.profile = { encoderMs: 0, decoderMs: 0, decoderRuns: 0 };
+		const before = { ...this.profile };
+		const shared = [...order];
+		const together = new Together();
+		const greedyKind = {
+			run: (g: readonly GreedyRequest[]) => halvesWhenFull(g, (some) => this.greedy(some)),
+			key: (r: GreedyRequest) => this.greedyLength(r),
+		};
+		const alignKind = {
+			run: (g: readonly AlignRequest[]) => halvesWhenFull(g, (some) => this.align(some)),
+		};
+		const ops: WindowOps = {
+			// a batch of windows takes the encoder as long as one after another, and more memory
+			encode: this.single.encode,
+			greedy: (r) => together.ask(greedyKind, r),
+			align: (r) => together.ask(alignKind, r),
+		};
+		await together.run(Math.max(1, opts.batch ?? DEFAULT_BATCH), async () => {
+			while (order.length) await one(ops);
+		});
+		// the time of a shared pass belongs to no single span: the first one reports it
+		shared.forEach((i, k) => {
+			const r = results[i]!;
+			const since = this.profileSince(k ? this.profile : before, k ? performance.now() : t0);
+			r.profile = { ...since, windows: r.profile.windows };
+		});
+		return results;
+	}
+
+	private profileSince(
+		before: WhisperModel['profile'],
+		t0: number,
+	): Omit<WhisperResult['profile'], 'windows'> {
+		const encoderMs = this.profile.encoderMs - before.encoderMs;
+		const decoderMs = this.profile.decoderMs - before.decoderMs;
+		return {
+			encoderMs: Math.round(encoderMs),
+			decoderMs: Math.round(decoderMs),
+			jsMs: Math.round(Math.max(0, performance.now() - t0 - encoderMs - decoderMs)),
+			decoderRuns: this.profile.decoderRuns - before.decoderRuns,
+		};
+	}
+
+	private async transcribeInput(
+		input: SpeechInput,
+		opts: WhisperOptions,
+		ops: WindowOps = this.single,
+	): Promise<WhisperResult> {
+		const t0 = performance.now();
+		const before = { ...this.profile };
 		const nMels = this.cfg.num_mel_bins;
 		if (input.mel.nMels !== nMels)
 			throw new Error(`the input has ${input.mel.nMels} mel bands, the model ${nMels}`);
@@ -1263,7 +1423,7 @@ export class WhisperModel {
 			while (silenceStart > 0 && !(mask[silenceStart - 1] > 0)) silenceStart--;
 			if (firstVoiced - silenceStart >= HALLUCINATION_SILENCE * 100) promptResetSince = allTokens.length;
 			input.mel.window(seek, segmentFrames, win, N_FRAMES);
-			const xa = await this.encode(win);
+			const xa = await ops.encode(win);
 			windows++;
 			if (language === null) {
 				const d = await this.detectLanguage(xa);
@@ -1296,9 +1456,9 @@ export class WhisperModel {
 				? composePrompt(running, initialKept, gloss.tokens, this.maxPrompt)
 				: plainPrompt;
 			const seed = 1234 + windowIndex;
-			let r = await this.decodeWithFallback(xa, sotSeq, prompt, fallback, seed, beamSize);
+			let r = await this.decodeWithFallback(ops, xa, sotSeq, prompt, fallback, seed, beamSize);
 			windowIndex++;
-			let a = await this.analyseWindow(r, xa, sotSeq, segmentFrames, language, timeOffset);
+			let a = await this.analyseWindow(ops, r, xa, sotSeq, segmentFrames, language, timeOffset);
 			if (gloss.tokens.length && a.alignment && glossGuard) {
 				// SC-075: a carried term repeated ≥ 3 times within 10 s → decode the window without the glossary and
 				// keep that text when it differs
@@ -1308,8 +1468,8 @@ export class WhisperModel {
 				);
 				if (term) {
 					glossGuard.events++;
-					const r2 = await this.decodeWithFallback(xa, sotSeq, plainPrompt, fallback, seed, beamSize);
-					const a2 = await this.analyseWindow(r2, xa, sotSeq, segmentFrames, language, timeOffset);
+					const r2 = await this.decodeWithFallback(ops, xa, sotSeq, plainPrompt, fallback, seed, beamSize);
+					const a2 = await this.analyseWindow(ops, r2, xa, sotSeq, segmentFrames, language, timeOffset);
 					if (a2.text !== a.text) {
 						r = r2;
 						a = a2;
@@ -1431,20 +1591,13 @@ export class WhisperModel {
 			seek = Math.max(seek + 1, resumeBefore(Math.max(seek, lastWordFrame), nextSeek));
 		}
 		progress(0.97, 'Aligning words');
-		const totalMs = performance.now() - t0;
 		return {
 			language: language ?? 'en',
 			languageProbability,
 			words,
 			segments: segmentsOut,
 			guard: { skippedWindows, removed, glossary: glossGuard },
-			profile: {
-				encoderMs: Math.round(this.profile.encoderMs),
-				decoderMs: Math.round(this.profile.decoderMs),
-				jsMs: Math.round(Math.max(0, totalMs - this.profile.encoderMs - this.profile.decoderMs)),
-				decoderRuns: this.profile.decoderRuns,
-				windows,
-			},
+			profile: { ...this.profileSince(before, t0), windows },
 		};
 	}
 }
@@ -1453,9 +1606,9 @@ function round4(x: number): number {
 	return Number.isFinite(x) ? Math.round(x * 10_000) / 10_000 : 0;
 }
 
-/** Row `t` of logits shaped [1, T, V] (a copy). */
-function rowOf(logits: Tensor, t: number): Float32Array {
-	const [, , V] = logits.dims as number[];
+/** Position `t` of row `b` of logits shaped [B, T, V] (a copy). */
+function rowOf(logits: Tensor, t: number, b = 0): Float32Array {
+	const [, T = 0, V = 0] = logits.dims as number[];
 	const d = logits.data as Float32Array;
-	return d.slice(t * V, (t + 1) * V);
+	return d.slice((b * T + t) * V, (b * T + t + 1) * V);
 }
