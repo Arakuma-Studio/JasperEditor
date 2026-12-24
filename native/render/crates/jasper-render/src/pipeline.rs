@@ -1,5 +1,6 @@
 //! A whole render: a frame range in, an encoded file out. Threads: the feeder (parses and announces needs), the decoder
 //! lanes, this thread (OpenGL), and the encoder's output thread (muxing).
+use crate::bakes::{Budget, Pixels, RasterSetup, Shelf};
 use crate::cuda::Cuda;
 use crate::demux::Video;
 use crate::error::{Error, Result};
@@ -11,7 +12,7 @@ use crate::nvenc::{Encoder, Nvenc, Settings};
 use crate::plan::{Plan, Planner};
 use crate::pool::{Config, Later, Media, Pool, Slot, Stats};
 use crate::render::{Grown, Job, Picture, Renderer, Timing};
-use crate::transport::{self, Alpha, Baked, Matrix, Reader, Source, SourceKind, Store, VideoColor};
+use crate::transport::{self, Alpha, Matrix, Reader, Source, SourceKind, Store, VideoColor};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -53,6 +54,8 @@ pub struct Report {
     pub renderer: String,
     pub encoder: &'static str,
     pub decode: Stats,
+    /// Pictures fetched from producers.
+    pub baked: u64,
     pub timing: Timing,
 }
 
@@ -74,6 +77,9 @@ pub struct Setup {
     pub media: HashMap<String, PathBuf>,
     #[serde(default)]
     pub files: HashMap<String, PathBuf>,
+    /// Draws text, captions and shapes.
+    #[serde(default)]
+    pub raster: Option<RasterSetup>,
 }
 
 enum Message {
@@ -86,15 +92,14 @@ struct Announced {
     job: Job,
     /// Pictures still being decoded, by source use.
     video: Vec<(usize, Arc<Slot>)>,
-    raw: Vec<(usize, Arc<Later<[u8]>>)>,
+    raw: Vec<(usize, Arc<Later<Pixels>>)>,
 }
 
 /// Where the pictures of a source come from.
 enum Origin {
     Video(usize, Arc<Video>),
-    Image(Arc<Later<[u8]>>),
-    /// By picture; `None` until it arrives.
-    Baked(Vec<Option<Arc<[u8]>>>),
+    Image(Arc<Later<Pixels>>),
+    Baked(usize),
     Table,
 }
 
@@ -107,8 +112,7 @@ struct Feeder<'a> {
     origins: Vec<Origin>,
     /// Files already open, with how they are read.
     files: Vec<(PathBuf, Option<VideoColor>, bool, usize, Arc<Video>)>,
-    /// Pictures of bakes no source names yet.
-    early: Vec<Baked>,
+    shelf: &'a mut Shelf,
     stills: Vec<JoinHandle<()>>,
     planner: Planner,
     /// Table entries sent already.
@@ -125,7 +129,10 @@ impl Feeder<'_> {
             let f = r.next()?;
             r.refused.drain(..).for_each(|m| eprintln!("{m}"));
             for b in std::mem::take(&mut r.baked) {
-                self.baked(b);
+                self.shelf.give(&r.tables.bakes, b);
+            }
+            for s in std::mem::take(&mut r.stored) {
+                self.shelf.store(s)?;
             }
             if f.as_ref().is_some_and(|f| f.same) {
                 repeats += 1;
@@ -165,10 +172,6 @@ impl Feeder<'_> {
         }
     }
 
-    fn baked(&mut self, b: Baked) {
-        self.early.push(b);
-    }
-
     /// The table entries the renderer has not seen, and where their pictures come from.
     fn grown<R: Read>(&mut self, r: &Reader<R>) -> Result<Grown> {
         let t = &r.tables;
@@ -177,20 +180,6 @@ impl Feeder<'_> {
         for s in &g.sources {
             let o = self.origin(s)?;
             self.origins.push(o);
-        }
-        for b in std::mem::take(&mut self.early) {
-            let mut taken = false;
-            for (s, o) in t.sources.iter().zip(&mut self.origins) {
-                if let (SourceKind::Baked { bake, .. }, Origin::Baked(list)) = (&s.kind, o) {
-                    if let (true, Some(p)) = (*bake == b.bake, list.get_mut(b.index as usize)) {
-                        *p = Some(b.rgba.clone());
-                        taken = true;
-                    }
-                }
-            }
-            if !taken {
-                self.early.push(b);
-            }
         }
         Ok(g)
     }
@@ -236,28 +225,34 @@ impl Feeder<'_> {
                 self.stills.push(std::thread::Builder::new().name("still".into()).spawn(move || l.put(f.picture()))?);
                 Ok(Origin::Image(later))
             }
-            SourceKind::Baked { frames, .. } => Ok(Origin::Baked(vec![None; *frames as usize])),
+            SourceKind::Baked { bake, .. } => Ok(Origin::Baked(*bake)),
             _ => Ok(Origin::Table),
         }
     }
 
-    fn announce(&mut self, frame: transport::Frame, grown: Grown, plan: Plan, _: &transport::Tables) -> Result<Announced> {
+    fn announce(&mut self, mut frame: transport::Frame, grown: Grown, plan: Plan, tables: &transport::Tables) -> Result<Announced> {
         let inputs = plan.sources.iter().filter(|s| **s).count();
         let (mut pictures, mut video, mut raw) = (vec![Picture::None; frame.sources.len()], vec![], vec![]);
-        for (i, u) in frame.sources.iter().enumerate().filter(|x| plan.sources[x.0]) {
+        for (i, u) in frame.sources.iter_mut().enumerate().filter(|x| plan.sources[x.0]) {
             match &self.origins[u.source] {
                 Origin::Video(id, v) => {
                     let f = v.frame_at(u.time, u.at);
                     video.push((i, self.pool.need(*id, f, self.time, inputs)?));
                 }
                 Origin::Image(l) => raw.push((i, l.clone())),
-                Origin::Baked(list) => match list.get(u.index as usize) {
-                    Some(Some(p)) => pictures[i] = Picture::Raw(p.clone()),
-                    _ if self.lenient => {
-                        eprintln!("frame {}: no picture {} of source {}", frame.frame, u.index, u.source);
+                Origin::Baked(bake) => match self.shelf.picture(&tables.bakes, *bake, u.index.cast_unsigned()) {
+                    Ok((index, p)) => {
+                        u.index = index.cast_signed();
+                        raw.push((i, p));
+                    }
+                    Err(e) if self.lenient => {
+                        eprintln!("frame {}: {e}", frame.frame);
                         pictures[i] = Picture::Absent;
                     }
-                    _ => return Err(Error::new("E_JOB_INVALID", format!("frame {}: picture {} of source {} never arrived", frame.frame, u.index, u.source))),
+                    Err(mut e) => {
+                        e.message = format!("frame {}: {}", frame.frame, e.message);
+                        return Err(e);
+                    }
                 },
                 Origin::Table => {}
             }
@@ -332,13 +327,15 @@ pub fn render(input: &mut (dyn Read + Send), opt: &Options) -> Result<Report> {
     // Two batches of one source can be alive at once; with fewer buffers the renderer would wait for itself.
     let cfg = Config { stock: opt.pool.stock.max(2 * batch + 2), gpu_lanes: opt.pool.gpu_lanes.max(1), ..opt.pool };
     let mut pool = Pool::new(nvdec, cfg, cancel.clone());
+    let mut shelf = Shelf::new(setup.raster.clone());
+    let budget = shelf.budget.clone();
     let start = Instant::now();
     let mut time = Timing::default();
     let (tx, rx) = sync_channel::<Result<Message>>(opt.window.max(1));
     let (count, stats) = std::thread::scope(|sc| -> Result<(u64, Stats)> {
         let feeder = sc.spawn(|| {
             let tx = tx;
-            let mut feeder = Feeder { setup: &setup, lenient: opt.lenient, gpu: cuda.is_some(), pool: &mut pool, origins: vec![], files: vec![], early: vec![], stills: vec![], planner: Planner::default(), sent: [0; 4], time: 0 };
+            let mut feeder = Feeder { setup: &setup, lenient: opt.lenient, gpu: cuda.is_some(), pool: &mut pool, origins: vec![], files: vec![], shelf: &mut shelf, stills: vec![], planner: Planner::default(), sent: [0; 4], time: 0 };
             let end = feeder.run(&mut reader, &tx);
             for t in feeder.stills {
                 let _ = t.join();
@@ -352,7 +349,7 @@ pub fn render(input: &mut (dyn Read + Send), opt: &Options) -> Result<Report> {
             drop(tx);
             pool
         });
-        let r = draw_all(&mut r, &rx, &mut out, batch, &mut time);
+        let r = draw_all(&mut r, &rx, &mut out, batch, &mut time, &budget);
         if r.is_err() {
             cancel.store(true, SeqCst);
         }
@@ -374,7 +371,7 @@ pub fn render(input: &mut (dyn Read + Send), opt: &Options) -> Result<Report> {
         Out::Nothing => {}
     }
     let seconds = start.elapsed().as_secs_f64();
-    Ok(Report { frames: count, seconds, fps: count as f64 / seconds, renderer: renderer_name, encoder, decode: stats, timing: time })
+    Ok(Report { frames: count, seconds, fps: count as f64 / seconds, renderer: renderer_name, encoder, decode: stats, baked: shelf.made(), timing: time })
 }
 
 /// An opaque sRGB picture, whole or not at all.
@@ -390,19 +387,23 @@ fn write_png(path: &Path, size: (u32, u32), rgba: &[u8]) -> Result<()> {
 }
 
 /// Waits for the pictures of an announced frame.
-fn ready(m: Message) -> Result<Option<Job>> {
+fn ready(m: Message, budget: &Budget) -> Result<Option<Job>> {
     let Message::Frame(a) = m else { return Ok(None) };
     let Announced { mut job, video, raw } = *a;
     for (i, s) in video {
         job.pictures[i] = Picture::Video(s.wait()?);
     }
-    for (i, s) in raw {
-        job.pictures[i] = Picture::Raw(s.wait()?);
+    if !raw.is_empty() {
+        budget.hurry(true);
+        for (i, s) in raw {
+            job.pictures[i] = Picture::Raw(s.wait()?);
+        }
+        budget.hurry(false);
     }
     Ok(Some(job))
 }
 
-fn draw_all(r: &mut Renderer, rx: &Receiver<Result<Message>>, out: &mut Out, batch: usize, time: &mut Timing) -> Result<u64> {
+fn draw_all(r: &mut Renderer, rx: &Receiver<Result<Message>>, out: &mut Out, batch: usize, time: &mut Timing, budget: &Budget) -> Result<u64> {
     let mut count = 0u64;
     loop {
         let t = Instant::now();
@@ -418,7 +419,7 @@ fn draw_all(r: &mut Renderer, rx: &Receiver<Result<Message>>, out: &mut Out, bat
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
-        let mut jobs = list.into_iter().map(ready).collect::<Result<Vec<_>>>()?;
+        let mut jobs = list.into_iter().map(|m| ready(m, budget)).collect::<Result<Vec<_>>>()?;
         time.decode_wait += t.elapsed().as_secs_f64();
         r.batch(&mut jobs, time)?;
         let n = jobs.len();

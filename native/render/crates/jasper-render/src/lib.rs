@@ -1,3 +1,4 @@
+pub mod bakes;
 pub mod bench;
 pub mod cuda;
 pub mod demux;

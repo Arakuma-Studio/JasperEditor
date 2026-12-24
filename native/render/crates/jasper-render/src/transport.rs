@@ -3,11 +3,14 @@
 //!
 //! Two chunks of our own travel in the same stream, written by the process that starts the renderer:
 //!   16 SETUP    JSON, before HEAD: where the media lie and where the result goes (`pipeline::Setup`)
+//!   18 STORED   JSON `Stored`: where a producer has put pictures of a baked source, before the frame that shows them
 //!   17 PICTURE  u32 bake, u32 index, then `width` x `height` premultiplied RGBA8: a picture of a baked source, some time
 //!               before the first frame that shows it
 use crate::error::{Error, Result};
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const VERSION: u32 = 1;
@@ -216,10 +219,61 @@ pub struct Source {
     pub kind: SourceKind,
 }
 
-/// The parts of a bake request the renderer needs; the payload belongs to the producer.
+/// A picture asked of a producer, whose payload the renderer passes on.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Bake {
     pub key: String,
+    pub width: u32,
+    pub height: u32,
+    /// The part of the layer the picture shows, and its pixels per layer pixel.
+    pub rect: [f64; 4],
+    pub scale: f64,
+    #[serde(default)]
+    pub payload: Option<Box<RawValue>>,
+}
+
+impl Bake {
+    /// The scene of a still picture for the rasteriser.
+    pub fn scene(&self) -> Result<Option<&RawValue>> {
+        #[derive(Deserialize)]
+        struct Payload<'a> {
+            #[serde(default)]
+            kind: Option<serde_json::Value>,
+            #[serde(borrow, default)]
+            scene: Option<&'a RawValue>,
+        }
+        let Some(p) = &self.payload else { return Ok(None) };
+        let Ok(p) = serde_json::from_str::<Payload>(p.get()) else { return Ok(None) };
+        Ok(p.scene.filter(|_| p.kind.is_some_and(|k| k == "still")))
+    }
+}
+
+/// Pictures a producer has written to an append-only file (chunk 18), or why it cannot.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Stored {
+    pub key: String,
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    #[serde(default)]
+    pub pictures: Vec<StoredPicture>,
+    #[serde(default)]
+    pub error: Option<StoredError>,
+}
+#[derive(Debug, Clone, Deserialize)]
+pub struct StoredError {
+    pub code: String,
+    pub message: String,
+}
+/// Rows of premultiplied RGBA8 for a rectangle of the picture, the rest is transparent. `codec` 0 = as they are, 1 = one
+/// zstd frame.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct StoredPicture {
+    pub index: u32,
+    pub offset: u64,
+    pub size: u32,
+    pub codec: u8,
+    pub x: u32,
+    pub y: u32,
     pub width: u32,
     pub height: u32,
 }
@@ -264,6 +318,13 @@ pub struct Tables {
     pub data: Vec<Option<Data>>,
     pub bakes: Vec<Bake>,
     refusals: Vec<Refusal>,
+}
+
+impl StoredPicture {
+    /// Equal names, equal pictures.
+    pub fn name(&self) -> [u64; 7] {
+        [self.offset, self.size.into(), self.codec.into(), self.x.into(), self.y.into(), self.width.into(), self.height.into()]
+    }
 }
 
 /// What a pass reads: an earlier pass of the frame, a source use of the frame, or nothing.
@@ -348,7 +409,7 @@ fn size_ok(w: u32, h: u32) -> bool {
 pub struct Baked {
     pub bake: usize,
     pub index: u32,
-    pub rgba: Arc<[u8]>,
+    pub rgba: Vec<u8>,
 }
 
 pub struct Reader<R> {
@@ -362,6 +423,7 @@ pub struct Reader<R> {
     pub refused: Vec<String>,
     /// Pictures that arrived since they were last taken.
     pub baked: Vec<Baked>,
+    pub stored: Vec<Stored>,
     pub header: Header,
     pub tables: Tables,
     frames: u32,
@@ -381,6 +443,7 @@ fn chunk<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>)> {
         5 => 4,
         16 => MAX_JSON,
         17 => MAX_DATA,
+        18 => MAX_JSON,
         _ => return Err(bad(format!("unknown chunk {kind}"))),
     };
     if len > limit {
@@ -414,7 +477,7 @@ impl<R: Read> Reader<R> {
         if !size_ok(header.width, header.height) || header.fps.num == 0 || header.fps.den == 0 || header.end < header.start {
             return Err(bad("size, frame rate or frames out of range"));
         }
-        Ok(Self { input, setup, sparse: false, lenient: false, refused: vec![], last: None, baked: vec![], header, tables: Tables::default(), frames: 0, done: false })
+        Ok(Self { input, setup, sparse: false, lenient: false, refused: vec![], last: None, baked: vec![], stored: vec![], header, tables: Tables::default(), frames: 0, done: false })
     }
 
     /// The next frame, with every table entry it uses already in `tables`; `None` after the last one.
@@ -439,6 +502,13 @@ impl<R: Read> Reader<R> {
                         return Err(bad("a baked picture of another size"));
                     }
                     self.baked.push(Baked { bake, index, rgba: w.0.into() });
+                }
+                18 => {
+                    let s: Stored = serde_json::from_slice(&data).map_err(|e| bad(format!("stored pictures: {e}")))?;
+                    if s.error.is_none() && s.path.as_ref().is_none_or(|p| !p.is_absolute()) || s.pictures.iter().any(|p| p.codec > 1) {
+                        return Err(bad("stored pictures without an absolute path, or packed in an unknown way"));
+                    }
+                    self.stored.push(s);
                 }
                 5 => {
                     if Words(&data).u()? != self.frames || !self.sparse && i64::from(self.header.start) + i64::from(self.frames) != i64::from(self.header.end) {
@@ -477,7 +547,7 @@ impl<R: Read> Reader<R> {
         t.programs.extend(f.programs);
         t.refusals.extend(f.refusals);
         for b in &f.bakes {
-            if !size_ok(b.width, b.height) {
+            if !size_ok(b.width, b.height) || !b.rect.iter().all(|v| v.is_finite()) || !b.scale.is_finite() || b.scale <= 0.0 {
                 return Err(bad("the size of a baked picture"));
             }
         }

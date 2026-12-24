@@ -128,12 +128,12 @@ impl FileSource {
     }
 
     /// The first picture.
-    pub fn picture(&self) -> Result<Arc<[u8]>> {
+    pub fn picture(&self) -> Result<Arc<crate::bakes::Pixels>> {
         let mut buf = Vec::new();
         if !self.reader(0, 1)?.next(&mut buf)? {
             return Err(Error::new("E_MEDIA_INVALID", "a still without a picture"));
         }
-        Ok(buf.into())
+        Ok(Arc::new(buf.into()))
     }
 }
 

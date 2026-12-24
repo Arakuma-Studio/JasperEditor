@@ -49,7 +49,7 @@ pub enum Picture {
     /// A frame of the decoder pool.
     Video(Arc<Frame>),
     /// RGBA in main memory: a still (straight) or a producer's picture (premultiplied).
-    Raw(Arc<[u8]>),
+    Raw(Arc<crate::bakes::Pixels>),
     /// The tables hold everything (`solid`, `texels`, `lut3d`), or no drawn pass reads it.
     None,
     /// A picture that never came, drawn as nothing (development only).
