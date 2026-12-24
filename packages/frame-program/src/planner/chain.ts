@@ -124,7 +124,8 @@ export class EffectChain {
 		props: ResolvedLayerProps;
 		at: Map<string, FxParamsAt | undefined>;
 	} | null = null;
-	private last: { effects: readonly ResolvedEffect[]; box: object; chain: ChainPlan } | null = null;
+	private last: { effects: readonly ResolvedEffect[]; box: object; shown: number; chain: ChainPlan } | null =
+		null;
 	/** The effects of the clip that show other frames of it. */
 	private readonly timed: boolean;
 
@@ -202,8 +203,9 @@ export class EffectChain {
 	/** The steps of `effects` (a subset of the clip's stack) and the canvas they need; null = nothing to run. */
 	plan(f: ChainFrame, effects: readonly ResolvedEffect[], masks: readonly ResolvedMask[]): ChainPlan | null {
 		const { props } = f;
+		const shown = this.shownScale(f);
 		const hit = this.last;
-		if (hit && hit.effects === effects && hit.box === props.box) return hit.chain;
+		if (hit && hit.effects === effects && hit.box === props.box && hit.shown === shown) return hit.chain;
 		const { doc, env, fps } = this.scene;
 		const plan = planLayerFx(effects, {
 			registry: defaultEffectRegistry,
@@ -221,16 +223,17 @@ export class EffectChain {
 		})!;
 		if (!plan.steps.length && !plan.cssEffects.length) return null;
 		const p = plan.padding;
+		const k = env.scale * this.workScale(f, plan, shown);
 		// Whole canvas pixels: the layer's own pixels stay on the grid.
-		const grid = (v: number) => Math.ceil(Math.ceil(v) * env.scale) / env.scale;
+		const grid = (v: number) => Math.ceil(Math.ceil(v) * k) / k;
 		const layout = fxCanvasLayout(
 			props.box,
 			{ left: grid(p.left), top: grid(p.top), right: grid(p.right), bottom: grid(p.bottom) },
 			FX_MAX_CANVAS,
-			env.scale,
+			k,
 		);
 		const chain: ChainPlan = { plan, layout, still: plan.timeDependent ? null : new Map() };
-		this.last = plan.timeDependent ? null : { effects, box: props.box, chain };
+		this.last = plan.timeDependent ? null : { effects, box: props.box, shown, chain };
 		return chain;
 	}
 
@@ -356,6 +359,41 @@ export class EffectChain {
 			}
 		});
 		return cur;
+	}
+
+	/** How large the frame shows a layer px, in steps of a quarter octave rounded up; at most 1. */
+	private shownScale({ layerToComp: m }: ChainFrame): number {
+		if (this.clip.threeD || m[6] || m[7]) return 1;
+		const [a, b, c, d] = [m[0]!, m[1]!, m[3]!, m[4]!];
+		// The larger singular value: no direction loses pixels.
+		const s = (a * a + b * b + c * c + d * d) / 2;
+		const most = Math.sqrt(s + Math.sqrt(Math.max(0, s * s - (a * d - b * c) ** 2)));
+		return most > 0 ? Math.min(1, 2 ** (Math.ceil(Math.log2(most) * 4 - 1e-6) / 4)) : 1;
+	}
+
+	/** The part of the layer's resolution its effects are drawn at: less only where the frame shows no more of it. */
+	private workScale(f: ChainFrame, plan: LayerFxPlan, shown: number): number {
+		if (shown >= 1) return 1;
+		let k = shown;
+		for (const s of plan.steps) {
+			if (s.kind !== 'gpu') continue;
+			const p = s.fx.params;
+			if (s.fx.effectId === 'jasper.transform') {
+				if (p.skew) return 1;
+				// It may show its input enlarged.
+				k *=
+					Math.max(100, Math.abs(Number(p.scaleHeight ?? 100)), Math.abs(Number(p.scaleWidth ?? 100))) / 100;
+			} else if (s.fx.effectId !== 'jasper.s.shake') {
+				const reach = s.spec.gpu?.reach?.(p, {
+					...f.props.box,
+					pxScale: 1,
+					fps: this.scene.fps,
+					frame: f.local,
+				});
+				if (reach === undefined || !Number.isFinite(reach)) return 1;
+			}
+		}
+		return Math.min(1, k);
 	}
 
 	private context(f: ChainFrame, layout: FxCanvasLayout) {
