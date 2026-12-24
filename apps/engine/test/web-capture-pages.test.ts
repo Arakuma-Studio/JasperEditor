@@ -153,7 +153,7 @@ describe.skipIf(process.env.MG_E2E !== '1')('captured frames of real pages', () 
 				'--use-gl=angle',
 				'--use-angle=swiftshader',
 				'--force-color-profile=srgb',
-				'--font-render-hinting=none',
+				'--font-render-hinting=slight',
 				'--disable-partial-raster',
 			],
 		});

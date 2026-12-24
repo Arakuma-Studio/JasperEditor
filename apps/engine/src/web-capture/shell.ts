@@ -115,7 +115,9 @@ export function shellArgs(o: ShellOptions): string[] {
 		'--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,IntensiveWakeUpThrottling,LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults',
 		'--disk-cache-size=268435456',
 		'--force-color-profile=srgb',
-		'--font-render-hinting=none',
+		// What the full Chrome does with fontconfig's defaults: with it the pictures are those of the renders and of the
+		// preview, byte for byte; without it the edges of small text lie up to a pixel off.
+		'--font-render-hinting=slight',
 		'--force-gpu-mem-available-mb=1024',
 		'--ignore-gpu-blocklist',
 		'--enable-unsafe-webgpu',
