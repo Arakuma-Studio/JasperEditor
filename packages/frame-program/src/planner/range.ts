@@ -54,6 +54,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		}
 		return f;
 	};
+	const clear = !!opts.transparent;
 	const planner = new SequencePlanner(
 		{
 			emit,
@@ -64,7 +65,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 			facts: (id, rate, height) => facts(id, opts.facts, rate, height),
 			fileFacts: (url, rate, height) => facts(url, opts.fileFacts, rate, height),
 		},
-		doc,
+		clear ? { ...doc, settings: { ...doc.settings, backgroundColor: [0, 0, 0, 0] } } : doc,
 	);
 	const { out } = planner;
 	const { width, height, fps, backgroundColor: bg } = doc.settings;
@@ -78,7 +79,6 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		start: opts.start ?? doc.range.start,
 		end: opts.end ?? doc.range.end,
 	};
-	const clear = !!opts.transparent;
 	const behind: RGBA = [bg[0] * bg[3], bg[1] * bg[3], bg[2] * bg[3], 1];
 	const black = behind[0] === 0 && behind[1] === 0 && behind[2] === 0;
 	return {
