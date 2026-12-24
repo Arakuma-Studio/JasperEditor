@@ -106,6 +106,8 @@ describe.runIf(enabled)('layer bake end to end (REMOTION_E2E=1, S11 §11 test 4)
 			dev: true,
 			env: {
 				PATH: process.env.PATH,
+				// (the layers' masters are of the FFmpeg path)
+				JASPER_GPU_RENDER: '0',
 				...(process.env.JASPER_BROWSER_EXECUTABLE
 					? { JASPER_BROWSER_EXECUTABLE: process.env.JASPER_BROWSER_EXECUTABLE }
 					: {}),

@@ -87,6 +87,8 @@ describe.runIf(enabled)('GPU transitions and GPU effects on the native path (REM
 			dev: true,
 			env: {
 				PATH: process.env.PATH,
+				// (the layers' masters are of the FFmpeg path)
+				JASPER_GPU_RENDER: '0',
 				...(process.env.JASPER_BROWSER_EXECUTABLE
 					? { JASPER_BROWSER_EXECUTABLE: process.env.JASPER_BROWSER_EXECUTABLE }
 					: {}),
