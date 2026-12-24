@@ -91,8 +91,8 @@ Scale, Framing (Stabilize Only / Stabilize, Crop / Stabilize, Crop, Auto-scale /
 Maximum Scale, Action-Safe Margin, Additional Scale, Detailed Analysis, Rolling Shutter Ripple, Crop Less ↔ Smooth
 More (Adobe's 0–100, 50 = balanced), Synthesis Input Range / Edge Feather / Edge Cropping, Hide Warning Banner.
 - *Analysis* (background, as Premiere): when a clip has an enabled stabiliser without a usable analysis, the editor
-  starts the engine job `warp-analysis` on the clip's media range ± 15 frames (`tracking/warp.ts` in the OpenCV
-  worker: Shi–Tomasi features with ids, pyramidal LK with a forward–backward check, median translation, RANSAC
+  starts the engine job `warp-analysis` on the clip's media range ± 15 frames (jasper-track, [tracking.md](tracking.md),
+  or `tracking/warp.ts` in the OpenCV worker: Shi–Tomasi features with ids, pyramidal LK with a forward–backward check, median translation, RANSAC
   similarity, RANSAC homography; trajectories ≥ 6 frames). The result is stored **with the effect instance**
   (`EffectInstance.warpAnalysis`, `effect.setWarpAnalysis`, origin system: no undo step). It is indexed by media time,
   so trims inside the analysed span need no re-analysis. The Program monitor shows "Analyzing in background (step 1 of
@@ -109,7 +109,7 @@ More (Adobe's 0–100, 50 = balanced), Synthesis Input Range / Edge Feather / Ed
 9:16, Horizontal 16:9, Custom) and Motion Tracking (Slower / Default / Faster). The engine job `reframe` finds the
 subject per frame: faces (BlazeFace through the roto workstream's model, every 3rd frame, when installed) else a
 saliency centroid (motion after removing the dominant camera shift + centre-surround contrast of luma and chroma +
-skin tone, top 15 %). `sequence.autoReframe` duplicates the sequence at the new size, scales video clips to fill and
+skin tone, top 15 %; jasper-track measures it, or the engine without that binary). `sequence.autoReframe` duplicates the sequence at the new size, scales video clips to fill and
 keys their Position (Gaussian + dead-zone smoothing per preset, kept covering the frame, thinned to ≤ 1.5 px error
 with a key at least every 2 s). Clips with animated Motion are kept as they are (reported). *Not done:* Premiere's
 "Clip Nesting" option.

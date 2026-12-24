@@ -6,27 +6,20 @@
 import { createHash } from 'node:crypto';
 import type { EngineJob, SceneDetectRequest, SceneDetectResult } from '@jasper/api';
 import { SceneDetectResultSchema } from '@jasper/api';
-import {
-	detectSceneCuts,
-	frameIndexAt,
-	SCENE_DECODE,
-	type SceneSignature,
-	sceneDissimilarity,
-	sceneSignature,
-	sceneThreshold,
-} from '@jasper/project';
+import { detectSceneCuts, frameIndexAt, sceneThreshold } from '@jasper/project';
 import { cachedFrameTimes } from '../export/retime/frames.ts';
 import { type JobContext, JobError } from '../jobs/types.ts';
 import { AnalysisCache } from '../sound-design/analysis-cache.ts';
 import { HttpError } from '../tools/reply.ts';
 import type { CoreServices } from '../tools/services.ts';
+import { measureSceneFrames } from './scene-frames.ts';
 
 type SceneJobInput = {
 	request: SceneDetectRequest;
 	file: string;
 	fingerprint: string;
-	width: number;
-	height: number;
+	/** Display size of the media. */
+	size: { width: number; height: number };
 };
 
 /** Bump when the detection changes (cached results of older versions are not reused). */
@@ -117,15 +110,11 @@ export class SceneService {
 		if (!(r.endSec > r.startSec))
 			throw new HttpError(400, 'VALIDATION_FAILED', 'endSec must be after startSec');
 		const display = rec.display ?? { width: vs.width, height: vs.height };
-		const s = Math.min(1, SCENE_DECODE / Math.max(display.width, display.height));
-		const width = Math.max(8, Math.round((display.width * s) / 2) * 2);
-		const height = Math.max(8, Math.round((display.height * s) / 2) * 2);
 		return {
 			request: r,
 			file,
 			fingerprint: `${rec.fingerprint}|${rec.sizeBytes}|${rec.mtimeMs}`,
-			width,
-			height,
+			size: display,
 		};
 	}
 
@@ -153,7 +142,7 @@ export class SceneService {
 	}
 
 	private async analyze(input: SceneJobInput, ctx: JobContext): Promise<SceneDetectResult> {
-		const { request: r, file, fingerprint, width, height } = input;
+		const { request: r, file, fingerprint, size } = input;
 		const started = Date.now();
 		ctx.progress(null, { stage: 'Reading frame times' });
 		const ft = await cachedFrameTimes(
@@ -171,76 +160,30 @@ export class SceneService {
 		const t0 = times[first] ?? 0;
 		const prev = first > 0 ? times[first - 1]! : 0;
 		const seek = first > 0 ? t0 - Math.min(0.5 * (t0 - prev), 0.01) : 0;
-		const args = [
-			...(seek > 0 ? ['-ss', seek.toFixed(6)] : []),
-			'-i',
-			file,
-			...['-map', '0:v:0', '-an', '-sn', '-dn'],
-			...['-vf', `scale=${width}:${height}:flags=area,format=rgba`],
-			...[
-				'-fps_mode',
-				'passthrough',
-				'-frames:v',
-				String(count),
-				'-f',
-				'rawvideo',
-				'-pix_fmt',
-				'rgba',
-				'pipe:1',
-			],
-		];
-		ctx.log(`scene-detect: ffmpeg ${args.join(' ')}`);
-		const child = this.core.ffmpeg.spawnRaw(args, { signal: ctx.signal });
-		ctx.trackChild(child);
-		const frameBytes = width * height * 4;
-		const sigs: SceneSignature[] = [];
-		const scores: number[] = [];
-		let stderr = '';
-		child.stderr?.setEncoding('utf8').on('data', (d: string) => {
-			stderr = (stderr + d).slice(-4000);
-		});
-		await new Promise<void>((resolve, reject) => {
-			let cur = Buffer.alloc(frameBytes);
-			let filled = 0;
-			child.stdout!.on('data', (chunk: Buffer) => {
-				let off = 0;
-				while (off < chunk.length) {
-					const n = Math.min(frameBytes - filled, chunk.length - off);
-					chunk.copy(cur, filled, off, off + n);
-					filled += n;
-					off += n;
-					if (filled === frameBytes) {
-						const sig = sceneSignature({ width, height, data: cur });
-						scores.push(sigs.length === 0 ? 0 : sceneDissimilarity(sigs[sigs.length - 1]!, sig));
-						sigs.push(sig);
-						cur = Buffer.alloc(frameBytes);
-						filled = 0;
-						if (sigs.length % 10 === 0)
-							ctx.progress(sigs.length / count, { stage: `Analysing frame ${sigs.length} of ${count}` });
-					}
-				}
-			});
-			child.on('error', reject);
-			child.on('close', (code, sig) => {
-				if (ctx.signal.aborted)
-					return reject(new JobError('JOB_CANCELLED', 'Scene Edit Detection cancelled'));
-				if (code !== 0)
-					return reject(new JobError('TOOL_FAILED', `ffmpeg exited ${code ?? sig}: ${stderr.trim()}`, true));
-				resolve();
-			});
+		const threshold = sceneThreshold(r.sensitivity);
+		const { scores, flash } = await measureSceneFrames(
+			this.core.ffmpeg,
+			{ input: [...(seek > 0 ? ['-ss', seek.toFixed(6)] : []), '-i', file], size, count, threshold },
+			ctx,
+			(n) => {
+				if (n % 10 === 0) ctx.progress(n / count, { stage: `Analysing frame ${n} of ${count}` });
+			},
+		).catch((e) => {
+			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Scene Edit Detection cancelled');
+			throw e;
 		});
 		const opts = { sensitivity: r.sensitivity, minShotFrames: r.minShotFrames };
-		const cutIdx = detectSceneCuts(scores, opts, sigs);
-		const frameTimes = sigs.map((_, k) => times[first + k] ?? t0);
+		const cutIdx = detectSceneCuts(scores, opts, flash);
+		const frameTimes = scores.map((_, k) => times[first + k] ?? t0);
 		const secs = (Date.now() - started) / 1000;
-		ctx.log(`scene-detect: ${sigs.length} frames, ${cutIdx.length} cut(s) in ${secs.toFixed(1)} s`);
+		ctx.log(`scene-detect: ${scores.length} frames, ${cutIdx.length} cut(s) in ${secs.toFixed(1)} s`);
 		const result: SceneDetectResult = {
 			cuts: cutIdx.map((k) => frameTimes[k]!),
-			frames: sigs.length,
+			frames: scores.length,
 			scores,
 			times: frameTimes,
-			threshold: sceneThreshold(r.sensitivity),
-			framesPerSec: sigs.length / Math.max(1e-3, secs),
+			threshold,
+			framesPerSec: scores.length / Math.max(1e-3, secs),
 		};
 		await this.remember(r, result);
 		return result;
