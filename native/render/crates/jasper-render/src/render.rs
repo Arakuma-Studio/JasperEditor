@@ -2,7 +2,7 @@
 //! Everything here runs on the one thread that owns the OpenGL context.
 use crate::color::Cube;
 use crate::cuda::{Cuda, GlResource, Stream, array_to_dev, dev_to_array, host_to_array};
-use crate::error::{Error, Result};
+use crate::error::{with_patience, Error, Result};
 use crate::gl::api::*;
 use crate::gl::program::{Program, Uniform};
 use crate::gl::yuv::Form;
@@ -395,15 +395,19 @@ impl Renderer {
         Ok(())
     }
 
-    /// Runs `make`; when the card is full, once more after making room.
+    /// Runs `make`; when the card is full, again after making room.
     fn with_room<T>(&mut self, make: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
-        match make(self) {
-            Err(e) if e.code == "E_GPU_MEMORY" => {
+        let mut first = true;
+        let r = with_patience(|| {
+            if !std::mem::take(&mut first) {
                 self.relieve();
-                make(self)
+                // What a single frame needs at once may exceed the limit.
+                self.targets.strict = false;
             }
-            r => r,
-        }
+            make(self)
+        });
+        self.targets.strict = true;
+        r
     }
 
     fn target(&mut self, w: u32, h: u32, format: Format, mipmaps: bool) -> Result<Target> {

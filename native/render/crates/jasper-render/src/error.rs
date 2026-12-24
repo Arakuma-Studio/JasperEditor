@@ -15,7 +15,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub fn new(code: &'static str, message: impl Into<String>) -> Self {
-        Self { code, message: message.into(), detail: None, retryable: false }
+        Self { code, message: message.into(), detail: None, retryable: code == "E_GPU_MEMORY" }
     }
     pub fn detail(mut self, detail: impl Into<String>) -> Self {
         self.detail = Some(detail.into());
@@ -25,6 +25,19 @@ impl Error {
         self.retryable = true;
         self
     }
+}
+
+/// Runs `make` again while the card is full, for a few seconds: what fills it is often another job that is about to end.
+pub fn with_patience<T>(mut make: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut r = make();
+    for wait in [0, 50, 200, 500, 1000, 2000] {
+        if !matches!(&r, Err(e) if e.code == "E_GPU_MEMORY") {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(wait));
+        r = make();
+    }
+    r
 }
 
 /// The code for what another program says went wrong.
