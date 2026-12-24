@@ -75,6 +75,6 @@ export async function createStepImpl(step: ProcessStep, env: StepEnv): Promise<S
 			return { kind: 'frames', step: m.createDejudderStep(step) };
 		}
 		case 'upscale':
-			return { kind: 'frames', step: createUpscaleStep(step) };
+			return { kind: 'frames', step: createUpscaleStep(step, env.threads) };
 	}
 }
