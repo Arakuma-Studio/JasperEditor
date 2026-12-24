@@ -8,6 +8,7 @@ import {
 	fpsOf,
 	invertMatrix,
 	legacyAnimators,
+	type MediaHandle,
 	needsTypeset,
 	type Rational,
 	type RenderVisualClip,
@@ -24,6 +25,7 @@ import type { FaceList } from './fonts.ts';
 import { expressionsIn, type FramesPayload, framesPayload } from './frames.ts';
 import { type LegacyPayload, legacyAt, legacyBoxes, legacyPayload } from './legacy.ts';
 import type { MeasureScene } from './measure.ts';
+import { isDrawnMedia, type LottiePayload, lottieAt, mediaPayload } from './media.ts';
 import { RasterRefusal } from './refusal.ts';
 import type { Box4, Installed, Measured, Scene } from './scene.ts';
 import { type ShapePayload, shapeAt } from './shapes.ts';
@@ -47,6 +49,7 @@ export type RasterPayload =
 		| LegacyPayload
 		| CaptionsPayload
 		| ShapePayload
+		| LottiePayload
 		| FramesPayload
 	) & {
 		/** Fonts of this computer the pictures need (`Installed`). */
@@ -62,12 +65,14 @@ export type RasterContext = {
 	measure: MeasureScene;
 	/** The frame, which the camera of characters in 3D looks at. */
 	frame: { width: number; height: number };
+	/** The media of a clip, and the name of the file to draw (`filesOf`); null = it is not there. */
+	media?(mediaId: string): Promise<{ handle: MediaHandle; file: string | null } | null>;
 	/** Evaluates the expressions of a clip's text selectors; null = the expression engine is not there. */
 	expressions?(clipId: string): TextSelectorExpressionHost | null;
 };
 
 export type RasterPicture = {
-	producer: 'text' | 'captions' | 'shape';
+	producer: 'text' | 'captions' | 'shape' | 'vector' | 'lottie';
 	payload: RasterPayload;
 	/** Whole layer pixels that hold everything of every frame. */
 	rect: Box4;
@@ -98,6 +103,8 @@ function drawnAt(p: RasterPayload, f: RasterFrame, scale: number): Scene {
 			return captionsAt(p, f.local);
 		case 'shape':
 			return shapeAt(p, f.content, scale);
+		case 'lottie':
+			return lottieAt(p, f.content);
 		case 'frames':
 			return p.scenes[p.at[Math.min(p.at.length - 1, Math.max(0, f.local - p.first))]!]!;
 	}
@@ -165,6 +172,12 @@ async function pictureOf(clip: RenderVisualClip, ctx: RasterContext): Promise<Ra
 			? framesPayload(frames(), (f) => shapeAt(shape, f.content, 1))
 			: shape;
 		return { producer: 'shape', ...(await covered(payload, frames, ctx.measure)) };
+	}
+	const media = 'mediaId' in source ? await ctx.media?.(source.mediaId) : null;
+	if (media && isDrawnMedia(media.handle)) {
+		const payload = mediaPayload(clip, media.handle, media.file);
+		const drawn = await covered(payload, frames, ctx.measure);
+		return { producer: payload.kind === 'lottie' ? 'lottie' : 'vector', ...drawn };
 	}
 	throw new RasterRefusal('unsupported-kind', `${clip.kind} clips`);
 }

@@ -12,6 +12,19 @@ pub enum Scene {
     Text(TextScene),
     Units(UnitsScene),
     Draw(DrawScene),
+    Svg(SvgScene),
+}
+
+/// An SVG stretched over the box `[0, 0, width, height]`: a file (`FontFiles` has its path), or the text itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SvgScene {
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub width: f32,
+    pub height: f32,
 }
 
 // --- text ------------------------------------------------------------------------------------------------------------
@@ -457,6 +470,13 @@ impl Scene {
             Scene::Text(t) => (&mut t.fonts, &mut t.styles),
             Scene::Units(u) => (&mut u.fonts, &mut u.styles),
             Scene::Draw(_) => return Ok(()),
+            Scene::Svg(s) => {
+                if let Some(f) = &mut s.file {
+                    let path = files.get(f).ok_or_else(|| Refusal::new("file-missing", f.clone()))?;
+                    *f = path.to_string_lossy().into_owned();
+                }
+                return Ok(());
+            }
         };
         let found: Vec<Option<&std::path::PathBuf>> = fonts.iter().map(|f| files.get(f)).collect();
         for s in styles.iter_mut() {
@@ -472,6 +492,10 @@ impl Scene {
 
     pub fn check(&self) -> Result<(), Refusal> {
         match self {
+            Scene::Svg(s) => {
+                num("the width", s.width, 0.5, MAX_COORD)?;
+                num("the height", s.height, 0.5, MAX_COORD)
+            }
             Scene::Text(t) => {
                 styles(&t.fonts, &t.styles)?;
                 if t.blocks.len() > MAX_ITEMS || t.blocks.iter().map(|b| b.text.len()).sum::<usize>() > MAX_TEXT {

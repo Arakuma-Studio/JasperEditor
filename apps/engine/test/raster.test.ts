@@ -10,6 +10,7 @@ import { resolveRasterBinary } from '../src/raster/binary.ts';
 import { closeApps, JSON_H, makeApp, tempAppdir } from './helpers.ts';
 import { animations, animators, captions, plainText, shapes, typography } from './raster/cases.ts';
 import { drawCase, startRaster } from './raster/draw.ts';
+import { media } from './raster/media-cases.ts';
 
 const built = resolveRasterBinary().path !== null;
 afterAll(closeApps);
@@ -44,6 +45,7 @@ describe.skipIf(!built)('jasper-raster', () => {
 			'camera-3d',
 			'blended',
 		]),
+		...media,
 	])('$name looks as it did', async (c) => {
 		const { image } = await drawCase(raster, c);
 		// Vector instructions of different processors round differently.
@@ -54,7 +56,7 @@ describe.skipIf(!built)('jasper-raster', () => {
 		});
 	});
 
-	const scenes = [plainText[5]!, plainText[7]!, animations[0]!, captions[2]!, ...shapes.slice(6)];
+	const scenes = [plainText[5]!, plainText[7]!, animations[0]!, captions[2]!, ...shapes.slice(6), ...media];
 	const sceneOf = async (c: (typeof scenes)[number]): Promise<Scene> => (await drawCase(raster, c)).scene;
 
 	let pid: number | null = null;

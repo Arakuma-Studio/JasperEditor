@@ -1,4 +1,7 @@
 // Draws oracle cases with jasper-raster, and compares pictures.
+import { createHash } from 'node:crypto';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import type { RenderSnapshot, RenderVisualClip } from '@jasper/project';
 import { type RasterPicture, type Scene, scenesOf } from '@jasper/raster';
 import type { Rgba8 } from '@jasper/testkit';
@@ -6,13 +9,20 @@ import { FontCatalogService } from '../../src/fonts/catalog.ts';
 import { FileHashCache } from '../../src/layer-bake/key.ts';
 import { RasterFonts } from '../../src/raster/fonts.ts';
 import { RasterService } from '../../src/raster/service.ts';
+import { tempAppdir } from '../temp.ts';
 import type { OracleCase } from './chrome.ts';
 
 export const FPS = { num: 30, den: 1 };
 
 export function startRaster(cacheDir: string | null = null): RasterService & { fonts: RasterFonts } {
 	const fonts = new RasterFonts(new FontCatalogService({}), new FileHashCache());
-	const raster = new RasterService({ fonts, cacheDir, threads: 2, log: (m) => console.error(m) });
+	const dir = tempAppdir();
+	const document = async ({ url }: { url: string }) => {
+		const file = join(dir, createHash('sha256').update(url).digest('hex'));
+		writeFileSync(file, Buffer.from(url.slice(url.indexOf(',') + 1), 'base64'));
+		return file;
+	};
+	const raster = new RasterService({ fonts, document, cacheDir, threads: 2, log: (m) => console.error(m) });
 	return Object.assign(raster, { fonts });
 }
 
@@ -33,6 +43,7 @@ export async function pictureOf(raster: RasterService, c: OracleCase): Promise<R
 	const p = await raster.picture(clipOf(c), {
 		fonts: c.fonts,
 		settings: { fps: FPS, width: 2560, height: 1600 } as RenderSnapshot['settings'],
+		media: c.media ? { m: c.media } : {},
 	});
 	if ('refused' in p) throw new Error(`${c.name}: refused ${p.refused} (${p.detail})`);
 	return p;

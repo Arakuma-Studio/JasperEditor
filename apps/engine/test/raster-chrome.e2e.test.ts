@@ -4,8 +4,8 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { animations, animators, captions, plainText, shapes, typography } from './raster/cases.ts';
 import { type ChromeOracle, startChromeOracle } from './raster/chrome.ts';
 import { compare, drawCase, startRaster } from './raster/draw.ts';
+import { media } from './raster/media-cases.ts';
 
-/** Chrome puts each slanted letter on a whole pixel; the rasteriser puts it where the layout says. */
 /** Chrome draws a turned letter from a reduced texture whose baseline is on whole pixels, up to half a pixel off its own matrix. */
 const FLOORS: Record<string, number> = { 'camera-3d': 0.95 };
 
@@ -20,7 +20,7 @@ describe.runIf(process.env.JASPER_RASTER_ORACLE === '1')('jasper-raster against 
 		await chrome?.close();
 	});
 
-	it.each([...plainText, ...typography, ...captions, ...shapes, ...animations, ...animators])(
+	it.each([...plainText, ...typography, ...captions, ...shapes, ...animations, ...animators, ...media])(
 		'$name',
 		async (c) => {
 			const { picture, image } = await drawCase(raster, c);

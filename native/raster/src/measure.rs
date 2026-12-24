@@ -2,7 +2,7 @@
 use crate::layout::{layout, GlyphRun, Line, Metrics};
 use crate::paint::{self, stroke_extent, MITER};
 use crate::scene::{Scene, Style, TextScene};
-use crate::{caps, draw, units, Refusal};
+use crate::{caps, draw, svg, units, Refusal};
 use serde::{Deserialize, Serialize};
 use skia_safe::Rect;
 use std::{cell::RefCell, collections::{BTreeSet, HashMap}};
@@ -42,6 +42,11 @@ pub fn measure(item: &Item) -> Result<Measured, Refusal> {
         Scene::Units(u) => {
             let (ink, installed) = units::ink(u)?;
             Ok(Measured { ink: ink.map(list), installed, ..Default::default() })
+        }
+        Scene::Svg(s) => {
+            svg::read(s)?.fit(s)?;
+            let ink = Some([0.0, 0.0, s.width, s.height]);
+            Ok(Measured { ink, width: s.width, height: s.height, ..Default::default() })
         }
         Scene::Draw(d) => Ok(Measured { ink: draw::ink(d)?.map(list), ..Default::default() }),
     }

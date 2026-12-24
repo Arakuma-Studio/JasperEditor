@@ -1,4 +1,4 @@
-// The files of the fonts scenes name, and what is in them: a replaced file makes new pictures.
+// The files scenes name (fonts, vector files, animations), and what is in them: a replaced file makes new pictures.
 import type { FontFiles } from './process.ts';
 
 type Catalog = {
@@ -13,6 +13,7 @@ const FALLBACK_FAMILY = 'Source Sans 3';
 export class RasterFonts {
 	/** Counts the files that changed since they were first looked up. */
 	changes = 0;
+	private readonly drawn = new Map<string, string>();
 	private readonly known = new Map<string, { path: string; hash: string }>();
 
 	constructor(
@@ -20,7 +21,17 @@ export class RasterFonts {
 		private readonly hashes: Hashes,
 	) {}
 
+	/** The name of a media file in scenes: what is in it, so the same picture in two projects is drawn once. */
+	async media(path: string): Promise<string | null> {
+		const hash = await this.hashes.hash(path);
+		if (!hash) return null;
+		const name = `media:${hash.slice(0, 32)}`;
+		this.drawn.set(name, path);
+		return name;
+	}
+
 	private path(name: string): string | null {
+		if (name.startsWith('media:')) return this.drawn.get(name) ?? null;
 		const m = /^fallback:(\d{1,4}):(normal|italic)$/.exec(name);
 		if (!m) return this.catalog.filePath(name);
 		const face = this.catalog.resolve(FALLBACK_FAMILY, Number(m[1]), m[2] === 'italic');

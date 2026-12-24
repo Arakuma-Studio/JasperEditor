@@ -2,7 +2,7 @@
 use crate::layout::{dress, layout, GlyphRun, Layout};
 use crate::paint::{self, Parts, Pass};
 use crate::scene::{Scene, Style, TextScene, MAX_PIXELS, MAX_SIDE};
-use crate::{caps, draw, fonts, units, Refusal};
+use crate::{caps, draw, fonts, svg, units, Refusal};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use skia_safe::{
@@ -46,6 +46,9 @@ pub fn draw(p: &Picture) -> Result<Drawn, Refusal> {
             Scene::Text(t) => fonts::agree(&text(canvas, t)?, &t.installed)?,
             Scene::Units(u) => fonts::agree(&units::draw(canvas, u)?, &u.installed)?,
             Scene::Draw(d) => draw::draw(canvas, d)?,
+            Scene::Svg(s) => {
+                svg::read(s)?.draw(canvas, s, (p.width, p.height), (p.x, p.y), p.scale)?
+            }
         }
     }
     Ok(Drawn { pixels })

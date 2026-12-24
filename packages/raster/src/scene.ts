@@ -126,7 +126,26 @@ export type DrawNode =
 
 export type DrawScene = { type: 'draw'; nodes: DrawNode[] };
 
-export type Scene = TextScene | UnitsScene | DrawScene;
+/** An SVG fitted in the box `[0, 0, width, height]`: a file by name (`filesOf`), or its text. */
+export type SvgScene = {
+	type: 'svg';
+	file?: string;
+	source?: string;
+	width: number;
+	height: number;
+};
+
+/** A frame of a Lottie animation, counted from its first; whoever draws it turns it into an SVG. */
+export type LottieScene = { type: 'lottie'; file: string; frame: number; width: number; height: number };
+
+/** A page of a PDF, stretched over `[0, 0, width, height]`; whoever draws it has pdf.js. */
+export type PdfScene = { type: 'pdf'; file: string; page: number; width: number; height: number };
+
+export type Scene = TextScene | UnitsScene | DrawScene | SvgScene | LottieScene | PdfScene;
+
+/** The names of the files a scene is drawn with; whoever draws it knows where they are and what is in them. */
+export const filesOf = (s: Scene): string[] =>
+	'fonts' in s ? s.fonts : 'file' in s && s.file ? [s.file] : [];
 
 /** What `measure` answers for a scene (`native/raster/src/measure.rs`). */
 export type Measured = {

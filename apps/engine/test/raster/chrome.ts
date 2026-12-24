@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { RenderSnapshot, RenderVisualClip } from '@jasper/project';
+import type { MediaHandle, RenderSnapshot, RenderVisualClip } from '@jasper/project';
 import { decodePng, type Rgba8 } from '@jasper/testkit';
 import { bundleForBrowser, findChrome } from '@jasper/testkit/browser';
 import { chromium } from '@playwright/test';
@@ -18,6 +18,8 @@ export type OracleCase = {
 	/** Clip-local frame and content time (flicks). */
 	local?: number;
 	content?: number;
+	/** What `clip` shows, its document in a `data:` URL. */
+	media?: MediaHandle;
 };
 
 export type Cells = ([left: number, width: number, top: number, height: number] | null)[];
