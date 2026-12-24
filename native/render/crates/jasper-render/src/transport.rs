@@ -129,6 +129,9 @@ pub struct Shape {
     pub blend: Blend,
     pub samplers: Vec<Sampler>,
     pub uniforms: Vec<Uniform>,
+    /// The pass only copies its first input.
+    #[serde(default)]
+    pub copy: bool,
     pub label: String,
     #[serde(skip)]
     pub inputs: usize,

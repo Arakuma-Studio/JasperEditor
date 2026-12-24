@@ -19,7 +19,7 @@ pub enum Format {
 }
 
 impl Format {
-    fn internal(self) -> u32 {
+    pub fn internal(self) -> u32 {
         match self {
             Format::Rgba8 => RGBA8,
             Format::Rgba16f => RGBA16F,

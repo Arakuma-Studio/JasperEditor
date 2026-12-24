@@ -103,6 +103,15 @@ struct BoundSampler {
     mips: bool,
 }
 
+/// A video picture as RGBA, for the source it belongs to.
+struct Video {
+    frame: Arc<Frame>,
+    source: usize,
+    target: Target,
+    /// The last job of the batch that shows it.
+    last: usize,
+}
+
 struct Static {
     tex: u32,
     /// Pictures can also be drawn from (mipmaps, output); tables cannot.
@@ -118,11 +127,13 @@ pub struct Renderer {
     /// Output picture of each frame of the last batch.
     shown: Vec<usize>,
     interop: Option<Interop>,
-    videos: Vec<(Arc<Frame>, usize, Target)>,
+    videos: Vec<Video>,
+    /// Frames whose picture was taken over: their copies into textures may still run.
+    taken: Vec<Arc<Frame>>,
     statics: HashMap<(usize, i32), Static>,
     static_bytes: u64,
     static_limit: u64,
-    arrays: HashMap<(u32, u32, u32, bool), u32>,
+    arrays: HashMap<(u32, u32, u32, bool, Format), u32>,
     layer_fbo: u32,
     held: HashMap<u64, Target>,
     targets: Targets,
@@ -136,6 +147,8 @@ pub struct Renderer {
     pbo: Option<(u32, usize)>,
     pub cx: Context,
     size: (u32, u32),
+    /// The job of the batch being drawn.
+    job: usize,
     /// Finished frames are RGBA for main memory instead of NV12 for an encoder.
     rgba: bool,
     clock: u64,
@@ -212,6 +225,7 @@ impl Renderer {
             shown: vec![],
             interop,
             videos: vec![],
+            taken: vec![],
             statics: HashMap::new(),
             static_bytes: 0,
             static_limit,
@@ -228,6 +242,7 @@ impl Renderer {
             pbo: None,
             cx,
             size: (0, 0),
+            job: 0,
             rgba: false,
             clock: 0,
         })
@@ -238,8 +253,9 @@ impl Renderer {
         if let Some(io) = &self.interop {
             io.stream.sync()?;
         }
-        for (_, _, t) in std::mem::take(&mut self.videos) {
-            self.targets.give(t);
+        self.taken.clear();
+        for v in std::mem::take(&mut self.videos) {
+            self.targets.give(v.target);
         }
         for (_, t) in std::mem::take(&mut self.held) {
             self.targets.give(t);
@@ -343,30 +359,32 @@ impl Renderer {
         if let Some(io) = &self.interop {
             io.stream.sync()?;
         }
-        let mut wanted: Vec<(Arc<Frame>, usize)> = Vec::new();
-        for j in jobs {
+        self.taken.clear();
+        let mut wanted: Vec<(Arc<Frame>, usize, usize)> = Vec::new();
+        for (n, j) in jobs.iter().enumerate() {
             for (u, p) in j.frame.sources.iter().zip(&j.pictures) {
                 if let Picture::Video(f) = p {
-                    if !wanted.iter().any(|x| x.1 == u.source && Arc::ptr_eq(&x.0, f)) {
-                        wanted.push((f.clone(), u.source));
+                    match wanted.iter_mut().find(|x| x.1 == u.source && Arc::ptr_eq(&x.0, f)) {
+                        Some(x) => x.2 = n,
+                        None => wanted.push((f.clone(), u.source, n)),
                     }
                 }
             }
         }
         let mut k = 0;
         while k < self.videos.len() {
-            let v = &self.videos[k];
-            if let Some(i) = wanted.iter().position(|x| x.1 == v.1 && Arc::ptr_eq(&x.0, &v.0)) {
-                wanted.swap_remove(i);
+            let v = &mut self.videos[k];
+            if let Some(i) = wanted.iter().position(|x| x.1 == v.source && Arc::ptr_eq(&x.0, &v.frame)) {
+                v.last = wanted.swap_remove(i).2;
                 k += 1;
             } else {
-                let (_, _, t) = self.videos.swap_remove(k);
-                self.targets.give(t);
+                let v = self.videos.swap_remove(k);
+                self.targets.give(v.target);
             }
         }
         // Each picture is copied into a texture as it is stored, and drawn from there as upright RGB.
-        let mut stored: Vec<(Arc<Frame>, usize, Shared)> = Vec::new();
-        for (f, source) in wanted {
+        let mut stored: Vec<(Arc<Frame>, usize, usize, Shared)> = Vec::new();
+        for (f, source, last) in wanted {
             let (rows, format, row) = stored_as(&f);
             let s = match self.inputs.iter().position(|s| (s.tex.width, s.tex.height, s.tex.format) == (f.width, rows, format)) {
                 Some(i) => self.inputs.swap_remove(i),
@@ -380,9 +398,9 @@ impl Renderer {
                     self.fill(&s.tex, v)?;
                 }
             }
-            stored.push((f, source, s));
+            stored.push((f, source, last, s));
         }
-        let mapped: Vec<_> = stored.iter().filter_map(|(f, _, s)| s.res.as_ref().map(|r| (f, r))).collect();
+        let mapped: Vec<_> = stored.iter().filter_map(|(f, _, _, s)| s.res.as_ref().map(|r| (f, r))).collect();
         if let (Some(io), false) = (&self.interop, mapped.is_empty()) {
             let list: Vec<_> = mapped.iter().map(|m| m.1).collect();
             io.cuda.with_mapped(&list, &io.stream, |arrays| {
@@ -398,7 +416,7 @@ impl Renderer {
                 Ok(())
             })?;
         }
-        for (f, source, s) in stored {
+        for (f, source, last, s) in stored {
             let SourceKind::Video { color, alpha, invert_alpha, rotation, store, .. } = &self.tables.sources[source].kind else { return Err(Error::new("E_INTERNAL", "a picture without a video source")) };
             let planar = matches!(f.layout, Layout::Nv12 | Layout::P016);
             let shader = if planar { yuv::to_rgb(f.layout == Layout::P016, color, *rotation) } else { yuv::from_rgba(f.layout == Layout::Rgba16, *alpha, *invert_alpha, *rotation) };
@@ -415,7 +433,7 @@ impl Renderer {
                 Ok(())
             })?;
             self.inputs.push(s);
-            self.videos.push((f, source, out));
+            self.videos.push(Video { frame: f, source, target: out, last });
         }
         self.cx.check("input frames")
     }
@@ -608,7 +626,7 @@ impl Renderer {
     fn source(&mut self, job: &Job, i: usize) -> Result<(u32, Option<Target>)> {
         let (u, p) = (&job.frame.sources[i], &job.pictures[i]);
         if let Picture::Video(f) = p {
-            let t = self.videos.iter().find(|v| v.1 == u.source && Arc::ptr_eq(&v.0, f)).ok_or_else(|| Error::new("E_INTERNAL", "a video picture is gone"))?.2;
+            let t = self.videos.iter().find(|v| v.source == u.source && Arc::ptr_eq(&v.frame, f)).ok_or_else(|| Error::new("E_INTERNAL", "a video picture is gone"))?.target;
             return Ok((t.tex, Some(t)));
         }
         if matches!(p, Picture::Absent) {
@@ -637,8 +655,8 @@ impl Renderer {
             Ref::Pass(p) => done[p] = Some(m),
             Ref::Source(s) => {
                 let source = job.frame.sources[s];
-                if let Some(v) = self.videos.iter_mut().find(|v| v.2.tex == t.tex) {
-                    v.2 = m;
+                if let Some(v) = self.videos.iter_mut().find(|v| v.target.tex == t.tex) {
+                    v.target = m;
                 } else if let Some(x) = self.statics.get_mut(&(source.source, source.index)) {
                     self.static_bytes += m.bytes() - x.bytes;
                     (x.tex, x.target, x.bytes) = (m.tex, Some(m), m.bytes());
@@ -671,12 +689,13 @@ impl Renderer {
             layers.push(self.picture(job, *r, done)?.1);
         }
         let Some(size) = layers.iter().flatten().map(|t| (t.width, t.height)).next() else { return Ok(self.dummy[1]) };
-        if layers.iter().flatten().any(|t| (t.width, t.height) != size || t.format != Format::Rgba8) {
+        let fmt = layers.iter().flatten().map(|t| t.format).next().unwrap_or_default();
+        if layers.iter().flatten().any(|t| (t.width, t.height) != size || t.format != fmt) || !matches!(fmt, Format::Rgba8 | Format::Rgba16f) {
             return Err(Error::new("E_JOB_INVALID", "the layers of an array sampler have different sizes or formats"));
         }
         let gl = &self.cx.gl;
         let (w, h, n) = (size.0 as i32, size.1 as i32, layers.len() as u32);
-        let tex = *self.arrays.entry((size.0, size.1, n, s.mips)).or_insert_with(|| {
+        let tex = *self.arrays.entry((size.0, size.1, n, s.mips, fmt)).or_insert_with(|| {
             let mut t = 0;
             let levels = if s.mips { 32 - size.0.max(size.1).leading_zeros() } else { 1 };
             // SAFETY: a name written to a local; at most 8 layers of a size that exists as a texture already.
@@ -684,7 +703,7 @@ impl Renderer {
                 (gl.GenTextures)(1, &mut t);
                 (gl.ActiveTexture)(TEXTURE0);
                 (gl.BindTexture)(TEXTURE_2D_ARRAY, t);
-                (gl.TexStorage3D)(TEXTURE_2D_ARRAY, levels as i32, RGBA8, w, h, n as i32);
+                (gl.TexStorage3D)(TEXTURE_2D_ARRAY, levels as i32, fmt.internal(), w, h, n as i32);
             }
             t
         });
@@ -721,9 +740,35 @@ impl Renderer {
         }
     }
 
+    /// The input of a pass that only copies it, when it is a video picture nobody else needs.
+    fn take_over(&mut self, job: &Job, i: usize) -> Option<Target> {
+        let p = &job.frame.passes[i];
+        let input = *p.inputs.first()?;
+        let (Ref::Source(s), Ref::Empty) = (input, p.base) else { return None };
+        let Picture::Video(f) = &job.pictures[s] else { return None };
+        let source = job.frame.sources[s].source;
+        let k = self.videos.iter().position(|v| v.source == source && Arc::ptr_eq(&v.frame, f))?;
+        let v = &self.videos[k];
+        let fits = (v.target.width, v.target.height, v.target.format) == (p.width, p.height, format(self.tables.shapes[p.shape].format));
+        // Another use of the frame may name the same picture.
+        let same = |r: Ref| matches!(r, Ref::Source(o) if job.frame.sources[o].source == source && matches!(&job.pictures[o], Picture::Video(g) if Arc::ptr_eq(f, g)));
+        let read = |n: usize| job.plan.acts[n] == Act::Draw && job.frame.passes[n].inputs.iter().any(|r| same(*r));
+        if !fits || v.last > self.job || same(job.frame.output) || (i + 1..job.frame.passes.len()).any(read) {
+            return None;
+        }
+        let v = self.videos.swap_remove(k);
+        self.taken.push(v.frame);
+        Some(Target { fresh_mips: false, ..v.target })
+    }
+
     fn pass(&mut self, job: &Job, i: usize, done: &mut [Option<Target>]) -> Result<Target> {
         let p: &Pass = &job.frame.passes[i];
         let plan = &job.plan;
+        if self.tables.shapes[p.shape].copy {
+            if let Some(t) = self.take_over(job, i) {
+                return Ok(t);
+            }
+        }
         self.bind(p.shape)?;
         let real = |r: Ref| match r {
             Ref::Pass(j) => Ref::Pass(if let Act::Same(k) = plan.acts[j] { k } else { j }),
@@ -839,7 +884,7 @@ impl Renderer {
         if let Some(&last) = self.shown.last() {
             self.outputs.swap(0, last);
         }
-        let mut at = 0;
+        let (mut at, mut drawn) = (0, 0);
         self.shown.clear();
         for (i, job) in jobs.iter().enumerate() {
             let Some(job) = job else {
@@ -847,6 +892,8 @@ impl Renderer {
                 continue;
             };
             self.clock += 1;
+            self.job = drawn;
+            drawn += 1;
             let (rgb, owned) = self.draw(job).map_err(|mut e| {
                 e.message = format!("frame {}: {}", job.frame.frame, e.message);
                 e

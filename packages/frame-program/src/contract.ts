@@ -68,6 +68,11 @@ export type PassShape = {
 	blend: 'replace' | 'over' | 'add' | 'max' | 'min';
 	samplers: SamplerDef[];
 	uniforms: UniformDef[];
+	/**
+	 * The pass only copies its first input, texel for texel, to have a target later passes can draw onto. If that input
+	 * really has the size and the format of the pass, an executor that is done with it may take it over instead.
+	 */
+	copy?: true;
 	/** What asked for the pass, for errors and profiles: `<effect id>#<pass>`, `composite`, … */
 	label: string;
 };

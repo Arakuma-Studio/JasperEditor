@@ -50,6 +50,7 @@ export type PassSpec = {
 	size: Size;
 	region?: Rect;
 	base?: ResourceRef;
+	copy?: boolean;
 	/** By sampler name; a sampler without an input reads `EMPTY`. */
 	inputs: Readonly<Record<string, Input>>;
 	/** Later lists win. */
@@ -364,7 +365,7 @@ export class Emitter {
 				for (let i = 0; i < n; i++) to[slot.at + i] = u.value[i]!;
 			}
 		const inputs: ResourceRef[] = [];
-		let shape = `${s.label}|${format}|${blend}`;
+		let shape = `${s.label}|${format}|${blend}|${!!s.copy}`;
 		const h = new Hash().add(p.index).add(FORMATS[format]).add(BLENDS[blend]);
 		h.add(width)
 			.add(height)
@@ -409,6 +410,7 @@ export class Emitter {
 					blend,
 					samplers,
 					uniforms: p.uniforms,
+					...(s.copy ? { copy: true as const } : {}),
 					label: s.label,
 				}) - 1;
 			p.shapes.set(shape, index);

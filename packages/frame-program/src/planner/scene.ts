@@ -198,7 +198,9 @@ export class SequencePlanner implements SourceScene {
 	private canvas(s: Stack): ResourceRef {
 		if (s.ref !== null && !isSourceRef(s.ref)) return s.ref;
 		if (s.ref === null && !s.fill) return EMPTY;
-		return this.placed('composite', { ref: this.ground(s), ...this.out }, IDENTITY, 1, {});
+		return this.placed('composite', { ref: this.ground(s), ...this.out }, IDENTITY, 1, {
+			copy: s.ref !== null,
+		});
 	}
 
 	private placed(
@@ -206,13 +208,14 @@ export class SequencePlanner implements SourceScene {
 		pic: { ref: ResourceRef; width: number; height: number; mips?: boolean },
 		outToPicture: Map3,
 		opacity: number,
-		o: { region?: Rect; base?: ResourceRef; under?: RGBA | null; over?: boolean },
+		o: { region?: Rect; base?: ResourceRef; under?: RGBA | null; over?: boolean; copy?: boolean },
 	): ResourceRef {
 		return this.env.emit.pass({
 			label,
 			fragment: PLACE_FS,
 			size: this.out,
 			blend: o.over ? 'over' : 'replace',
+			copy: o.copy,
 			inputs: { u_in: { ref: pic.ref, ...(pic.mips ? { mips: true } : {}) } },
 			uniforms: [
 				[
