@@ -80,7 +80,7 @@ small frames with known pixels.
 ## Refused
 
 `frame.unsupported` names the clip, the feature and the reason. Refused now: Advanced 3D solids from a text or shape whose effects or masks change its
-outline, 3D models, panoramas and environment pictures the host cannot read, shadow maps that do not fit one texture,
+outline (a look that only paints the letters keeps it: `lookKeepsAlpha`), 3D models, panoramas and environment pictures the host cannot read, shadow maps that do not fit one texture,
 effects and transitions without
 a shader, offline or unreadable media of an effect, roto objects without a matte for the frame, a track that is its own
 matte, nesting deeper than the limit, blending of variable-frame-rate media whose timestamps are not known, 3D runs whose

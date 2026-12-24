@@ -137,6 +137,28 @@ const solidText = ({ text }: Setup, base: string | SurfaceValues, more: Record<s
 	} as never;
 };
 
+/** A look that only paints the letters. */
+const face = (finish: string, ...more: string[]) =>
+	({
+		id: 'fx',
+		effectId: 'jasper.title-look',
+		effectVersion: 1,
+		enabled: true,
+		params: {},
+		appearance: {
+			v: 1,
+			seed: 1,
+			palette: {},
+			light: { source: 'look', angle: anim(225), altitude: anim(45) },
+			layers: ['face', ...more].map((type) => ({
+				id: type,
+				type,
+				enabled: true,
+				params: type === 'face' ? { finish: anim(finish) } : {},
+			})),
+		},
+	}) as unknown as RenderVisualClip['effects'][number];
+
 const CASES: Record<string, Case> = {
 	'layers, a spot light with shadows and an ambient light': {
 		psnr: 40,
@@ -157,6 +179,15 @@ const CASES: Record<string, Case> = {
 			s.tile.threeD!.positionZ = anim(80);
 			light(s.doc, 'environment', { intensity: 100 });
 			s.doc.scene3d.toneMapping = 'aces';
+		},
+	},
+	'a solid whose letters wear a look': {
+		psnr: 38,
+		members: ['text'],
+		set(s) {
+			solidText(s, 'gold');
+			s.text.effects.push(face('metal'));
+			light(s.doc, 'environment', { intensity: 100 });
 		},
 	},
 	'rough glass over the sequence and an opaque layer': {
@@ -410,5 +441,14 @@ describe.runIf(CHROME)('Advanced 3D as a frame program', { timeout: 300_000 }, (
 		const want = { ...got, data: new Uint8Array(Buffer.from(px, 'base64')) };
 		const d = diffImages(got, want);
 		expect(d.psnr, formatDiff(d)).toBeGreaterThan(c.psnr);
+	});
+
+	it.each([
+		['a rim', face('flat', 'rim')],
+		['glass', face('glass')],
+	])('refuses a solid of letters %s gives another outline', (_, look) => {
+		const { doc, text: title } = setup({ members: ['text'], psnr: 0, set: (s) => solidText(s, 'gold') });
+		title.effects.push(look);
+		expect(plan(doc).frames[0]!.unsupported.map((u) => u.feature)).toEqual(['3D solid']);
 	});
 });
