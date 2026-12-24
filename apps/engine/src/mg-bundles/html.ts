@@ -408,7 +408,7 @@ export function proResSink(ff: Ffmpeg, input: SinkInput, out: string, o: SinkOpt
 	};
 }
 
-type SinkOptions = { signal?: AbortSignal; nice?: number; trackChild?: (c: ChildProcess) => void };
+export type SinkOptions = { signal?: AbortSignal; nice?: number; trackChild?: (c: ChildProcess) => void };
 
 /**
  * Renders composition frames `[startFrame, startFrame + durationFrames)` of a page (frame f = `__seek(f / fps)`)
