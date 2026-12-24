@@ -772,7 +772,8 @@ class CaptureTask {
 					if (unseen.length >= AUDIT_FRAMES) await audit(page);
 				}
 				this.busyMs += performance.now() - t;
-				this.o.onProgress?.(++this.done, this.total);
+				this.done++;
+				this.o.onProgress?.(this.done, this.total);
 				chunk.shift();
 			}
 			await Promise.all(frames);
