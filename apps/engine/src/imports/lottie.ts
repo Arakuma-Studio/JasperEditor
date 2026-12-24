@@ -3,7 +3,7 @@
 // load one normalised JSON (`/media/:key/lottie.json`): the chosen animation of a dotLottie with its images embedded
 // as data URIs, or a plain document whose external images (next to the file) are embedded the same way.
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, stat } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { dirname, join, normalize, resolve, sep } from 'node:path';
 import {
 	EMPTY_PROBE,
