@@ -148,7 +148,11 @@ impl UnitDecoder {
             _ => return Err(Error::new("E_MEDIA_UNSUPPORTED", "only H.264 and HEVC are decoded through pipes")),
         };
         let mut c = command();
-        c.args(["-threads", &threads.to_string(), "-probesize", "32", "-analyzeduration", "0", "-f", f, "-i", "-"]);
+        c.args(["-threads", &threads.to_string(), "-probesize", "32", "-analyzeduration", "0"]);
+        // Strict: the picture order of streams that do not declare their reordering is taken from the DPB size
+        // instead of being guessed from the first frames (which loses frames).
+        // Output corrupt: the last pictures after an open-group key frame are held back otherwise; they are intact.
+        c.args(["-strict", "strict", "-flags", "+output_corrupt", "-f", f, "-i", "-"]);
         c.args(["-vf", &format!("select=gte(n\\,{skip})"), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
         let (process, input, output) = Process::start(c, true, true)?;
         Ok(Self { input, process: Some(process), output })

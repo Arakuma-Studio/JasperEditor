@@ -152,7 +152,10 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
     let encoder = if matches!(out, Out::Nvenc(..)) { "nvenc" } else { "ffmpeg" };
 
     let cancel = Arc::new(AtomicBool::new(false));
-    let mut pool = Pool::new(nvdec, media, opt.pool, cancel.clone());
+    let batch = opt.batch.clamp(1, 16);
+    // Two batches of one source can be alive at once; with fewer buffers the renderer would wait for itself.
+    let cfg = Config { stock: opt.pool.stock.max(2 * batch + 2), gpu_lanes: opt.pool.gpu_lanes.max(1), ..opt.pool };
+    let mut pool = Pool::new(nvdec, media, cfg, cancel.clone());
     let start = Instant::now();
     let mut time = Timing::default();
     let (tx, rx) = sync_channel::<Result<Pending>>(opt.window.max(1));
@@ -168,7 +171,7 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
             drop(tx);
             pool
         });
-        let r = draw_all(&mut r, h, &rx, &mut out, opt.batch.max(1), &mut time);
+        let r = draw_all(&mut r, h, &rx, &mut out, batch, &mut time);
         if r.is_err() {
             cancel.store(true, SeqCst);
         }

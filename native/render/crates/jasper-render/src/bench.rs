@@ -82,6 +82,9 @@ pub fn encode(file: &Path, pool: u32, frames: u32, sessions: usize, set: &Settin
             }
             Ok(())
         })?;
+        if id == 0 {
+            eprintln!("{}", e.about);
+        }
         if let (Some(o), 0) = (out, id) {
             *writer.lock().unwrap() = Some(Mp4Writer::create(o, set.codec()?, (v.width, v.height), (60, 1), e.headers.clone())?);
         }

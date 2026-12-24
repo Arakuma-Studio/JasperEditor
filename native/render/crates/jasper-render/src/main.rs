@@ -1,12 +1,15 @@
 use jasper_render::error::{Error, Result};
 use jasper_render::gl::{Context, Device};
 use jasper_render::{bench, cuda, nvdec, nvenc, pipeline};
+use std::io::{Read, Write};
 use std::path::Path;
 
 const USAGE: &str = "usage:
   jasper-render probe                                     what this machine can do, as JSON
   jasper-render render [options] < job.jsonl              renders a job (see src/job.rs)
       --device auto|nvidia|any|software  --batch N  --window N  --gpu-lanes N  --cpu-lanes N  --cpu-threads N  --stock N
+  jasper-render compile < programs.jsonl                  compiles {id, fragment, vertex} lines, reports failures
+  jasper-render convert rgba|nv12 <w> <h> center|left|nearest < raw > raw   converts one picture to that layout
   jasper-render bench decode <sessions> <frames> <file>...
   jasper-render bench encode <sessions> <frames> <pool frames> <file> <settings json> [out.mp4]";
 
@@ -17,6 +20,14 @@ fn num(s: Option<&String>) -> Result<u32> {
 fn run(a: &[String]) -> Result<serde_json::Value> {
     let usage = || Error::new("E_USAGE", USAGE);
     match (a.first().map(String::as_str), a.get(1).map(String::as_str)) {
+        (Some("convert"), Some(to)) => {
+            let chroma = serde_json::from_value(serde_json::json!(a.get(4).ok_or_else(usage)?)).map_err(|_| usage())?;
+            let mut data = Vec::new();
+            std::io::stdin().take(1 << 30).read_to_end(&mut data)?;
+            let out = jasper_render::gl::yuv::convert(&Context::new(Device::Any)?, to == "nv12", (num(a.get(2))?, num(a.get(3))?), chroma, &data)?;
+            std::io::stdout().write_all(&out)?;
+            std::process::exit(0);
+        }
         (Some("bench"), Some("decode")) => {
             let files: Vec<&Path> = a.get(4..).unwrap_or_default().iter().map(Path::new).collect();
             if files.is_empty() {
@@ -38,6 +49,7 @@ fn run(a: &[String]) -> Result<serde_json::Value> {
             serde_json::to_value(report).map_err(|e| Error::new("E_INTERNAL", e.to_string()))
         }
         (Some("probe"), _) => Ok(probe()),
+        (Some("compile"), _) => compile(if a.get(1).is_some_and(|d| d == "software") { Device::Software } else { Device::Any }),
         _ => Err(usage()),
     }
 }
@@ -66,6 +78,27 @@ fn options(a: &[String]) -> Result<pipeline::Options> {
         }
     }
     Ok(o)
+}
+
+fn compile(device: Device) -> Result<serde_json::Value> {
+    #[derive(serde::Deserialize)]
+    struct Line {
+        id: String,
+        fragment: String,
+        vertex: Option<String>,
+    }
+    let cx = Context::new(device)?;
+    let mut programs = jasper_render::gl::Programs::default();
+    let (mut ok, mut failed) = (0, vec![]);
+    let start = std::time::Instant::now();
+    for line in std::io::stdin().lines() {
+        let l: Line = serde_json::from_str(&line?).map_err(|e| Error::new("E_JOB_INVALID", e.to_string()))?;
+        match programs.get(&cx, &l.fragment, l.vertex.as_deref()) {
+            Ok(_) => ok += 1,
+            Err(e) => failed.push(serde_json::json!({ "id": l.id, "error": e })),
+        }
+    }
+    Ok(serde_json::json!({ "renderer": cx.renderer, "compiled": ok, "seconds": start.elapsed().as_secs_f64(), "failed": failed }))
 }
 
 fn probe() -> serde_json::Value {

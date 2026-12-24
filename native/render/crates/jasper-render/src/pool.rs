@@ -504,6 +504,8 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
     d.sink().color = v.color;
     // Next sample to feed; None = the decoder must start at a key frame.
     let mut at: Option<u32> = None;
+    // Display number of the key frame it started at: leading pictures before it cannot be decoded.
+    let mut from = 0;
     let mut buf = Vec::new();
     loop {
         let drained = d.sink().expected.is_empty();
@@ -528,9 +530,13 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
             Some(p) if p >= key => p,
             Some(_) => {
                 d.flush()?;
+                from = v.frame_of[key as usize];
                 key
             }
-            None => key,
+            None => {
+                from = v.frame_of[key as usize];
+                key
+            }
         };
         while p <= last {
             if s.cancel.load(SeqCst) {
@@ -540,9 +546,10 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
                 buf.extend_from_slice(&v.headers);
             }
             let reference = v.read(p, &mut buf)?;
+            let shown = v.frame_of[p as usize];
             // Pictures nothing refers to and nobody shows are not decoded at all.
-            if reference || p == last || v.frame_of[p as usize] > frame || d.sink().expected.iter().any(|n| n.0 == v.frame_of[p as usize]) {
-                d.feed(&buf, v.frame_of[p as usize] as i64)?;
+            if shown >= from && (reference || shown > frame || d.sink().expected.iter().any(|n| n.0 == shown)) {
+                d.feed(&buf, shown as i64)?;
                 s.decoded.fetch_add(1, SeqCst);
             }
             buf.clear();
@@ -586,13 +593,15 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
         };
         // The pre-roll is read first: its size tells ffmpeg how many frames not to send.
         let (key, frame) = (v.key_before(first.0), first.0);
+        let from = v.frame_of[key as usize];
         let last = v.order[frame as usize];
         let mut data = v.headers.clone();
         let mut fed = Fed::default();
         let mut skip = 0;
         for p in key..=last {
             let (start, f) = (data.len(), v.frame_of[p as usize]);
-            if !v.read(p, &mut data)? && f < frame {
+            // Leading pictures of an open group refer to frames before the key frame: the decoder drops them.
+            if f < from || !v.read(p, &mut data)? && f < frame {
                 data.truncate(start);
                 continue;
             }
@@ -653,7 +662,7 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
                         let reference = v.read(p, &mut data)?;
                         let f = v.frame_of[p as usize];
                         let mut st = lock(&fed);
-                        if reference || f >= frame || st.expected.iter().any(|n| n.0 == f) {
+                        if f >= from && (reference || f >= frame || st.expected.iter().any(|n| n.0 == f)) {
                             st.inside.insert(f);
                             drop(st);
                             s.decoded.fetch_add(1, SeqCst);
@@ -677,7 +686,9 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
             Ok(())
         })?;
         dec.finish()?;
-        lock(&fed).expected.drain(..).for_each(|n| n.1.put(Err(missing(n.0))));
+        let mut st = lock(&fed);
+        let (left, first) = (st.inside.len(), st.inside.first().copied());
+        st.expected.drain(..).for_each(|n| n.1.put(Err(missing(n.0).detail(format!("software decoder started at {key}, skipped {skip}, kept {left} from {first:?}")))));
     }
 }
 

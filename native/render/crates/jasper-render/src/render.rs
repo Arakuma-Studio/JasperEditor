@@ -17,7 +17,7 @@ uniform mat3 u_matrix;
 uniform vec2 u_resolution;
 out vec2 v_uv;
 void main() {
-  vec2 q = vec2((gl_VertexID & 1) != 0 ? 1.0 : 0.0, (gl_VertexID == 2 || gl_VertexID == 3 || gl_VertexID == 5) ? 1.0 : 0.0);
+  vec2 q = vec2((gl_VertexID & 1) != 0 ? 1.0 : 0.0, (gl_VertexID >= 2 && gl_VertexID <= 4) ? 1.0 : 0.0);
   v_uv = q;
   vec2 p = (u_matrix * vec3(q, 1.0)).xy;
   gl_Position = vec4(p / u_resolution * 2.0 - 1.0, 0.0, 1.0);
@@ -171,6 +171,10 @@ impl Renderer {
 
     /// Makes every input of the batch available as an RGBA texture.
     fn bring_in(&mut self, jobs: &[Job]) -> Result<()> {
+        // The copies of the last batch must have ended before its frame buffers go back to the decoders.
+        if let Some(io) = &self.interop {
+            io.stream.sync()?;
+        }
         let used = |f: &Arc<Frame>| jobs.iter().any(|j| j.inputs.iter().any(|i| Arc::ptr_eq(&i.1, f)));
         let mut k = 0;
         while k < self.cache.len() {

@@ -59,6 +59,8 @@ struct State<S> {
     lib: Arc<Nvdec>,
     decoder: CUvideodecoder,
     format: Option<(i32, i32, u32, u32, u32, u32, i32)>,
+    /// Decode surfaces of the current decoder.
+    surfaces: u32,
     display: (u32, u32),
     deep: bool,
     stream: Stream,
@@ -90,7 +92,7 @@ fn codec_id(c: Codec) -> i32 {
 impl<S: Sink> Decoder<S> {
     pub fn new(lib: &Arc<Nvdec>, codec: Codec, sink: S) -> Result<Self> {
         lib.cuda.bind()?;
-        let mut state = Box::new(State { lib: lib.clone(), decoder: null_mut(), format: None, display: (0, 0), deep: false, stream: lib.cuda.stream()?, sink, error: None });
+        let mut state = Box::new(State { lib: lib.clone(), decoder: null_mut(), format: None, surfaces: 0, display: (0, 0), deep: false, stream: lib.cuda.stream()?, sink, error: None });
         let mut params = CUVIDPARSERPARAMS {
             CodecType: codec_id(codec) as _,
             ulMaxNumDecodeSurfaces: 1,
@@ -198,8 +200,9 @@ impl<S: Sink> State<S> {
         let (w, h) = ((a.right - a.left).max(0) as u32 & !1, (a.bottom - a.top).max(0) as u32 & !1);
         let surfaces = f.min_num_decode_surfaces as u32 + EXTRA_SURFACES;
         let key = (f.codec as i32, f.chroma_format as i32, f.coded_width, f.coded_height, w, h, f.bit_depth_luma_minus8 as i32);
-        if self.format == Some(key) {
-            return Ok(surfaces as c_int);
+        // Streams of one size may still need different numbers of reference pictures.
+        if self.format == Some(key) && self.surfaces >= surfaces {
+            return Ok(self.surfaces as c_int);
         }
         if f.chroma_format as u32 != cudaVideoChromaFormat_420 as u32 || w == 0 || h == 0 {
             return Err(Error::new("E_MEDIA_UNSUPPORTED", "only 4:2:0 video is decoded on the GPU"));
@@ -240,6 +243,7 @@ impl<S: Sink> State<S> {
         self.lib.cuda.check(unsafe { (self.lib.lib.create)(&mut self.decoder, &mut info) }, "cuvidCreateDecoder")?;
         self.display = (w, h);
         self.format = Some(key);
+        self.surfaces = surfaces;
         Ok(surfaces as c_int)
     }
 

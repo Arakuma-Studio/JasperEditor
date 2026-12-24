@@ -111,6 +111,8 @@ struct Session {
     enc: *mut c_void,
     inputs: Vec<Mutex<Input>>,
     outputs: Vec<NV_ENC_OUTPUT_PTR>,
+    /// The newest submitted pictures whose bitstreams may not be asked for yet.
+    held: usize,
     shared: Mutex<Shared>,
     wake: Condvar,
     stream: Stream,
@@ -129,6 +131,8 @@ pub struct Encoder {
     /// Pictures a picture may wait for in decode order (0 without B-frames).
     pub reorder: u32,
     submitted: u32,
+    /// What the preset chose, for reports.
+    pub about: String,
 }
 
 /// Pictures in flight: more than the engine holds, so that the submitting thread never waits for a single one.
@@ -206,6 +210,7 @@ impl Encoder {
             enc,
             inputs: vec![],
             outputs: vec![],
+            held: 0,
             shared: Mutex::new(Shared { free_in: vec![], free_out: VecDeque::new(), pending: VecDeque::new(), ready: VecDeque::new(), done: false, error: None }),
             wake: Condvar::new(),
             stream: nv.cuda.stream()?,
@@ -260,6 +265,7 @@ impl Encoder {
                 c.sliceMode = 3;
                 c.sliceModeData = 1;
                 c.chromaFormatIDC = 1;
+                (c.maxNumRefFrames, c.numRefL0, c.numRefL1) = (0, 0, 0); // chosen by the driver
                 c.h264VUIParameters = vui;
             } else {
                 let c = &mut cfg.encodeCodecConfig.hevcConfig;
@@ -269,10 +275,12 @@ impl Encoder {
                 c.set_outputAUD(0);
                 c.sliceMode = 3;
                 c.sliceModeData = 1;
+                (c.maxNumRefFramesInDPB, c.numRefL0, c.numRefL1) = (0, 0, 0);
                 c.hevcVUIParameters = vui;
             }
         }
         let reorder = u32::from(cfg.frameIntervalP > 1) * if cfg.frameIntervalP > 2 && codec_b_ref(cfg, codec) { 2 } else { 1 };
+        let about = format!("lookahead {} ({}), gop P distance {}, b-ref {}, aq {}/{}", cfg.rcParams.enableLookahead(), cfg.rcParams.lookaheadDepth, cfg.frameIntervalP, codec_b_ref(cfg, codec), cfg.rcParams.enableAQ(), cfg.rcParams.enableTemporalAQ());
         let mut init: Box<NV_ENC_INITIALIZE_PARAMS> = Box::new(zeroed());
         init.version = ver(6) | HIGH;
         init.encodeGUID = guid;
@@ -289,7 +297,10 @@ impl Encoder {
         let p: NV_ENC_CUSTREAM_PTR = (&raw mut raw).cast();
         nv!(nv, enc, nvEncSetIOCudaStreams(p, p))?;
 
-        for i in 0..INPUTS {
+        // The engine keeps the look-ahead and the B-frame group before it gives the first packet back.
+        let held = if cfg.rcParams.enableLookahead() != 0 { cfg.rcParams.lookaheadDepth as usize } else { 0 } + cfg.frameIntervalP.max(1) as usize;
+        s.held = held;
+        for i in 0..INPUTS + held {
             let buffer = nv.cuda.alloc_pitch(width as usize, height as usize * 3 / 2)?;
             let mut r = NV_ENC_REGISTER_RESOURCE { version: ver(4), resourceType: NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, width, height, pitch: buffer.pitch as u32, resourceToRegister: buffer.ptr as *mut c_void, bufferFormat: NV_ENC_BUFFER_FORMAT_NV12, bufferUsage: NV_ENC_INPUT_IMAGE, ..Default::default() };
             nv!(nv, enc, nvEncRegisterResource(&mut r))?;
@@ -316,7 +327,7 @@ impl Encoder {
                 worker.wake.notify_all();
             }
         })?;
-        Ok(Self { s, thread: Some(thread), width, height, headers, reorder, submitted: 0 })
+        Ok(Self { s, thread: Some(thread), width, height, headers, reorder, submitted: 0, about })
     }
 
     /// A free input picture: the slot, its address and its pitch. Waits for the encoder when all are in use.
@@ -382,8 +393,13 @@ impl Encoder {
         let mut sh = lock(&s.shared);
         sh.pending.push_back(out);
         if r == 0 {
-            let Shared { pending, ready, .. } = &mut *sh;
-            ready.append(pending);
+            // "Success" says that some packets are ready, not that all are: with look-ahead the last ones are not.
+            let n = sh.pending.len().saturating_sub(s.held);
+            for _ in 0..n {
+                let o = sh.pending.pop_front();
+                sh.ready.extend(o);
+            }
+            drop(sh);
             s.wake.notify_all();
         }
         Ok(())

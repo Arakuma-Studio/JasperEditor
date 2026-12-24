@@ -112,3 +112,44 @@ pub fn matrix(code: Option<u8>, height: u32) -> [f32; 2] {
 pub fn range(full: bool) -> [f32; 3] {
     if full { [0.0, 1.0 / 255.0, 1.0 / 255.0] } else { [16.0, 1.0 / 219.0, 1.0 / 224.0] }
 }
+
+/// Converts one raw picture (NV12 to RGBA, or RGBA to NV12 in BT.709 limited range), for comparisons.
+pub fn convert(cx: &super::Context, encode: bool, size: (u32, u32), chroma: Chroma, data: &[u8]) -> crate::error::Result<Vec<u8>> {
+    use super::api::*;
+    use super::program::{Geometry, Programs};
+    use super::{Format, Target};
+    use crate::error::Error;
+    let (w, h) = size;
+    let nv12 = (w as usize) * (h as usize) * 3 / 2;
+    let rgba = (w as usize) * (h as usize) * 4;
+    if w % 2 != 0 || h % 2 != 0 || data.len() != if encode { rgba } else { nv12 } {
+        return Err(Error::new("E_USAGE", "the picture does not have the stated size"));
+    }
+    let gl = &cx.gl;
+    let geometry = Geometry::new(cx)?;
+    let mut programs = Programs::default();
+    let yuv_tex = Target::new(cx, w, h * 3 / 2, Format::R8, false)?;
+    let rgb_tex = Target::new(cx, w, h, Format::Rgba8, false)?;
+    let (from, to, format) = if encode { (rgb_tex, yuv_tex, RGBA) } else { (yuv_tex, rgb_tex, RED) };
+    let p = programs.get(cx, &if encode { from_rgb(chroma) } else { to_rgb(false, chroma) }, None)?;
+    let p = programs.at(p);
+    // SAFETY: `data` holds the source picture and `out` four bytes per target pixel.
+    unsafe {
+        (gl.PixelStorei)(0x0CF5, 1);
+        (gl.Disable)(0x0BD0);
+        (gl.ActiveTexture)(TEXTURE0);
+        (gl.BindTexture)(TEXTURE_2D, from.tex);
+        (gl.TexSubImage2D)(TEXTURE_2D, 0, 0, 0, from.width as i32, from.height as i32, format, UNSIGNED_BYTE, data.as_ptr().cast());
+        (gl.BindFramebuffer)(FRAMEBUFFER, to.fbo);
+        (gl.Viewport)(0, 0, to.width as i32, to.height as i32);
+        p.activate(gl);
+        p.set(gl, "u_size", &[w as f32, h as f32])?;
+        p.set(gl, "u_range", &range(false))?;
+        p.set(gl, "u_k", &matrix(Some(1), h))?;
+        geometry.draw(gl, None);
+        let mut out = vec![0u8; to.width as usize * to.height as usize * 4];
+        (gl.ReadPixels)(0, 0, to.width as i32, to.height as i32, RGBA, UNSIGNED_BYTE, out.as_mut_ptr().cast());
+        cx.check("convert")?;
+        Ok(if encode { out.into_iter().step_by(4).collect() } else { out })
+    }
+}
