@@ -8,6 +8,7 @@ import {
 	type InputVideoTrack,
 	UrlSource,
 } from 'mediabunny';
+import { patient } from '../shelf.ts';
 import type { Choice, FrameCache } from './frames.ts';
 import type { Uploader } from './upload.ts';
 
@@ -58,7 +59,8 @@ class File {
 			formats: ALL_FORMATS,
 			source: new UrlSource(this.url, {
 				requestInit: { credentials: 'same-origin' },
-				getRetryDelay: (n) => (n < 3 ? 0.3 * (n + 1) : null),
+				fetchFn: patient((input: string | URL | Request, init) => fetch(input, init)),
+				getRetryDelay: () => 0.5,
 			}),
 		});
 		const track: InputVideoTrack | null = await input.getPrimaryVideoTrack();

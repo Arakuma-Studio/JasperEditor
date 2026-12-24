@@ -8,15 +8,19 @@ export type Fetch = (path: string, init?: RequestInit) => Promise<Response>;
 const AGAIN = 500;
 const SLOWEST = 8000;
 
-/** Waits for an engine that does not answer: it restarts, or the network is gone for a moment. */
-export function patient(
-	fetcher: Fetch,
+/**
+ * Waits for an engine that does not answer: it restarts, or the network is gone for a moment. What the engine answers, a
+ * 503 for a missing program included, is an answer; 502 is a proxy that did not reach it.
+ */
+export function patient<P>(
+	fetcher: (path: P, init?: RequestInit) => Promise<Response>,
 	wait: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
-): Fetch {
+): (path: P, init?: RequestInit) => Promise<Response> {
 	return async (path, init) => {
 		for (let ms = AGAIN; ; ms = Math.min(SLOWEST, ms * 2)) {
 			const res = await fetcher(path, init).catch(() => null);
-			if (res && res.status !== 502 && res.status !== 503) return res;
+			if (res && res.status !== 502) return res;
+			init?.signal?.throwIfAborted();
 			await wait(ms);
 		}
 	};

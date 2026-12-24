@@ -219,7 +219,7 @@ describe('web compositions', () => {
 it('a request waits for an engine that restarts instead of giving the picture up', async () => {
 	const answers = [
 		() => Promise.reject(new TypeError('Failed to fetch')),
-		() => new Response('', { status: 503 }),
+		() => new Response('', { status: 502 }),
 	];
 	const waits: number[] = [];
 	const get = patient(
