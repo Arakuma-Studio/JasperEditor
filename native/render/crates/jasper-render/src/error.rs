@@ -27,6 +27,11 @@ impl Error {
     }
 }
 
+/// The code for what another program says went wrong.
+pub fn code_of(log: &str, otherwise: &'static str) -> &'static str {
+    if log.contains("No space left on device") || log.contains("Disk quota exceeded") { "E_DISK_FULL" } else { otherwise }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}: {}", self.code, self.message)?;
@@ -41,6 +46,7 @@ impl std::error::Error for Error {}
 
 impl From<std::io::Error> for Error {
     fn from(e: std::io::Error) -> Self {
-        Error::new("E_IO", e.to_string())
+        let full = matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded);
+        Error::new(if full { "E_DISK_FULL" } else { "E_IO" }, e.to_string())
     }
 }

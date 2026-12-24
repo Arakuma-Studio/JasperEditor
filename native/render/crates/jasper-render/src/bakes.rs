@@ -2,7 +2,7 @@
 //! growing file), or bytes that came with the range. Stills of the project are fetched the same way. All of them are fetched
 //! when a frame that shows them is announced, so the look-ahead of the feeder is also theirs; the last ones stay in memory
 //! for the next job.
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, code_of};
 use crate::ff::FileSource;
 use crate::pool::Later;
 use crate::transport::{Bake, Baked, Scenes, Stored, StoredPicture};
@@ -133,7 +133,8 @@ struct Refused {
 }
 
 fn raster_error(m: impl Into<String>) -> Error {
-    Error::new("E_RASTER", m)
+    let m = m.into();
+    Error::new(code_of(&m, "E_RASTER"), m)
 }
 
 fn read_replies(mut out: BufReader<std::process::ChildStdout>, pending: &Pending) -> Result<()> {

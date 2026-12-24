@@ -1,7 +1,8 @@
 //! ffmpeg as a separate process: decoding what the GPU cannot (ProRes, PNG, alpha), software decoding of compressed
 //! access units next to NVDEC, and encoding when there is no NVENC. Frames travel as raw video through pipes.
+use crate::color::OutputColor;
 use crate::demux::{Codec, Video};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, code_of};
 use crate::transport::{Matrix, Range, VideoColor};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -61,13 +62,14 @@ impl Process {
     pub fn finish(mut self) -> Result<()> {
         let status = self.child.wait()?;
         let log = self.log.take().and_then(|l| l.join().ok()).unwrap_or_default();
-        if status.success() { Ok(()) } else { Err(Error::new("E_FFMPEG", format!("ffmpeg ended with {status}")).detail(log)) }
+        if status.success() { Ok(()) } else { Err(Error::new(code_of(&log, "E_FFMPEG"), format!("ffmpeg ended with {status}")).detail(log)) }
     }
 
     fn failure(mut self, what: &str) -> Error {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        Error::new("E_FFMPEG", what).detail(self.log.take().and_then(|l| l.join().ok()).unwrap_or_default())
+        let log = self.log.take().and_then(|l| l.join().ok()).unwrap_or_default();
+        Error::new(code_of(&log, "E_FFMPEG"), what).detail(log)
     }
 }
 
@@ -209,15 +211,19 @@ impl Drop for FileWriter {
 }
 
 impl FileWriter {
-    /// Writes to `path`, which gets the container `name` stands for. `pixels`: "nv12" (BT.709, limited range) or "rgba".
-    pub fn create(path: &Path, name: &Path, size: (u32, u32), fps: (u32, u32), pixels: &str, encoder: &[String]) -> Result<Self> {
+    /// Writes to `path`, which gets the container `name` stands for. `pixels`: "nv12" or "p010le" (limited range), "rgba" or
+    /// "rgba64le", in the colours `color` names.
+    pub fn create(path: &Path, name: &Path, size: (u32, u32), fps: (u32, u32), pixels: &str, color: &OutputColor, encoder: &[String]) -> Result<Self> {
         let mut c = command();
         c.args(["-f", "rawvideo", "-pix_fmt", pixels, "-s", &format!("{}x{}", size.0, size.1), "-r", &format!("{}/{}", fps.0, fps.1)]);
-        if pixels == "nv12" {
-            c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-i", "-"]);
+        let [primaries, transfer, matrix] = color.names();
+        let tags = ["-colorspace", matrix, "-color_primaries", primaries, "-color_trc", transfer, "-color_range", "tv"];
+        if pixels.starts_with("rgba") {
+            let out = if color.matrix == 9 { "bt2020" } else { "bt709" };
+            c.args(["-i", "-", "-vf", &format!("scale=out_color_matrix={out}:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,setparams=range=tv:color_primaries={primaries}:color_trc={transfer}:colorspace={matrix}")]);
+            c.args(tags);
         } else {
-            c.args(["-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp,setparams=range=tv:color_primaries=bt709:color_trc=bt709:colorspace=bt709"]);
-            c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
+            c.args(tags).args(["-i", "-"]);
         }
         // The host's arguments come last and win.
         c.args(encoder);

@@ -3,7 +3,7 @@
 //! In, for any number of jobs mixed: the chunks of `transport.rs` with their own kinds (a job begins with its SETUP), and
 //!   32 CANCEL   stops the job; it still ends with FAILED
 //! Out:
-//!   64 HELLO    JSON (job 0): version, what the machine can do
+//!   64 HELLO    JSON (job 0): version, protocol, what the machine can do
 //!   65 PROGRESS JSON {frames}: drawn so far. Writing a range far ahead of it only costs memory (`MOST_AHEAD`).
 //!   66 FILE     JSON {path, first, frames, bytes}: a complete file
 //!   67 PICTURE  i32 frame, u32 width, u32 height, u32 format (0 = PNG, 1 = RGBA8), then the picture
@@ -22,6 +22,10 @@ use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+/// Raised whenever a message, a field of the setup or the frame program changes its shape: a host and a program of
+/// different numbers do not talk to each other.
+pub const PROTOCOL: u32 = 1;
 
 /// Bytes of a job that may wait to be read.
 const MOST_AHEAD: usize = 1 << 30;
@@ -151,10 +155,10 @@ fn worker(jobs: &Mutex<Receiver<Job>>, opt: &Options, idle: Duration, out: &Outp
             Ok(r) => send(out, job.id, 68, &[&serde_json::to_vec(&r).unwrap_or_default()]),
             Err(mut e) => {
                 // Errors of the input leave the machine as it was; anything else may be the device.
-                if !matches!(e.code, "E_CANCELLED" | "E_IO" | "E_MEDIA_MISSING" | "E_MEDIA_INVALID" | "E_BAKE" | "E_BAKE_MISSING" | "E_RASTER") {
+                if !matches!(e.code, "E_CANCELLED" | "E_IO" | "E_DISK_FULL" | "E_MEDIA_MISSING" | "E_MEDIA_INVALID" | "E_BAKE" | "E_BAKE_MISSING" | "E_RASTER") {
                     machine = None;
                 }
-                if matches!(e.code, "E_CUDA" | "E_GL" | "E_GPU_MEMORY" | "E_ENCODER" | "E_DEVICE_LOST") {
+                if matches!(e.code, "E_CUDA" | "E_GL" | "E_GPU_MEMORY" | "E_ENCODER" | "E_ENCODER_SESSIONS" | "E_DEVICE_LOST") {
                     e = e.retryable();
                 }
                 say(out, job.id, 69, &serde_json::to_value(&e).unwrap_or_default());

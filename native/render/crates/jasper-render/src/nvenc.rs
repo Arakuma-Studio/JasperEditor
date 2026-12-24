@@ -1,5 +1,6 @@
 //! NVENC: NV12 pictures in GPU memory in, H.264/HEVC access units out in decode order. `Encoder` is the submitting
 //! side; a thread of its own waits for the bitstreams and hands them to a callback.
+use crate::color::OutputColor;
 use crate::cuda::{Buffer, Cuda, Stream};
 use crate::demux::Codec;
 use crate::dylib;
@@ -31,6 +32,7 @@ const H264_GUID: GUID = guid!(0x6bc82762, 0x4e63, 0x4ca4, 0xaa, 0x85, 0x1e, 0x50
 const HEVC_GUID: GUID = guid!(0x790cdc88, 0x4522, 0x4d7b, 0x94, 0x25, 0xbd, 0xa9, 0x97, 0x5f, 0x76, 0x3);
 const H264_HIGH_GUID: GUID = guid!(0xe7cbc309, 0x4f7a, 0x4b89, 0xaf, 0x2a, 0xd5, 0x37, 0xc9, 0x2b, 0xe3, 0x10);
 const HEVC_MAIN_GUID: GUID = guid!(0xb514c39a, 0xb55b, 0x40fa, 0x87, 0x8f, 0xf1, 0x25, 0x3b, 0x4d, 0xfd, 0xec);
+const HEVC_MAIN10_GUID: GUID = guid!(0xfa4d2b6c, 0x3a5b, 0x411a, 0x80, 0x18, 0x0a, 0x3f, 0x5e, 0x3c, 0x9b, 0xe5);
 const PRESETS: [GUID; 7] = [
     guid!(0xfc0a8d3e, 0x45f8, 0x4cf8, 0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0xe, 0xbf),
     guid!(0xf581cfb8, 0x88d6, 0x4381, 0x93, 0xf0, 0xdf, 0x13, 0xf9, 0xc2, 0x7d, 0xab),
@@ -230,7 +232,13 @@ fn nv_error(nv: &Nvenc, enc: *mut c_void, what: &str, r: u32) -> Error {
     let text = unsafe {
         nv.f.nvEncGetLastErrorString.filter(|_| !enc.is_null()).map(|f| f(enc)).filter(|p| !p.is_null()).map(|p| CStr::from_ptr(p).to_string_lossy().into_owned())
     };
-    let code = if r == NV_ENC_ERR_OUT_OF_MEMORY as u32 { "E_ENCODER_SESSIONS" } else { "E_ENCODER" };
+    let code = match r {
+        NV_ENC_ERR_DEVICE_NOT_EXIST => "E_DEVICE_LOST",
+        // Without a session yet: also the answer when the driver allows no more of them on this machine.
+        NV_ENC_ERR_OUT_OF_MEMORY | NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY if enc.is_null() => "E_ENCODER_SESSIONS",
+        NV_ENC_ERR_OUT_OF_MEMORY => "E_GPU_MEMORY",
+        _ => "E_ENCODER",
+    };
     let e = Error::new(code, format!("{what} failed")).detail(format!("NVENC status {r} {}", text.unwrap_or_default()));
     if code == "E_ENCODER_SESSIONS" { e.retryable() } else { e }
 }
@@ -242,8 +250,10 @@ fn zeroed<T>() -> T {
 }
 
 impl Encoder {
-    /// Opens a session. `on_packet` runs on the encoder's own thread, in decode order.
-    pub fn new(nv: &Arc<Nvenc>, width: u32, height: u32, fps: (u32, u32), set: &Settings, mut on_packet: impl FnMut(Packet) -> Result<()> + Send + 'static) -> Result<Self> {
+    /// Opens a session for NV12 pictures, or P010 ones with `deep` (HEVC only). `on_packet` runs on the encoder's own
+    /// thread, in decode order.
+    #[allow(clippy::too_many_arguments)] // What the stream is, then how it is made.
+    pub fn new(nv: &Arc<Nvenc>, width: u32, height: u32, fps: (u32, u32), deep: bool, color: &OutputColor, set: &Settings, mut on_packet: impl FnMut(Packet) -> Result<()> + Send + 'static) -> Result<Self> {
         let codec = set.codec()?;
         let (preset, b_frames, b_ref) = match (set.preset, codec) {
             (None, Codec::H264) => (3, set.b_frames.or(Some(3)), set.b_ref.or(Some(true))),
@@ -254,6 +264,9 @@ impl Encoder {
         }
         if width < SMALLEST.0 || height < SMALLEST.1 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || fps.0 == 0 || fps.1 == 0 {
             return Err(Error::new("E_JOB_INVALID", format!("cannot encode {width}x{height}")));
+        }
+        if deep && codec != Codec::Hevc {
+            return Err(Error::new("E_JOB_INVALID", "NVENC writes 10 bits as HEVC only"));
         }
         nv.cuda.bind()?;
         let stream = nv.cuda.stream()?;
@@ -278,7 +291,7 @@ impl Encoder {
         nv!(nv, enc, nvEncGetEncodePresetConfigEx(guid, preset, NV_ENC_TUNING_INFO_HIGH_QUALITY, &mut *pc))?;
         let cfg = &mut pc.presetCfg;
         cfg.version = ver(8) | HIGH;
-        cfg.profileGUID = if codec == Codec::H264 { H264_HIGH_GUID } else { HEVC_MAIN_GUID };
+        cfg.profileGUID = if codec == Codec::H264 { H264_HIGH_GUID } else if deep { HEVC_MAIN10_GUID } else { HEVC_MAIN_GUID };
         cfg.gopLength = set.gop;
         if let Some(b) = b_frames {
             cfg.frameIntervalP = b as i32 + 1;
@@ -316,9 +329,9 @@ impl Encoder {
             videoSignalTypePresentFlag: 1,
             videoFormat: 5,
             colourDescriptionPresentFlag: 1,
-            colourPrimaries: NV_ENC_VUI_COLOR_PRIMARIES_BT709,
-            transferCharacteristics: NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
-            colourMatrix: NV_ENC_VUI_MATRIX_COEFFS_BT709,
+            colourPrimaries: color.primaries.into(),
+            transferCharacteristics: color.transfer.into(),
+            colourMatrix: color.matrix.into(),
             // Tells the reorder depth: without it ffmpeg decodes the start of every file to guess it.
             bitstreamRestrictionFlag: 1,
             ..Default::default()
@@ -348,6 +361,10 @@ impl Encoder {
                 c.sliceMode = 3;
                 c.sliceModeData = 1;
                 (c.maxNumRefFramesInDPB, c.numRefL0, c.numRefL1) = (0, 0, 0);
+                if deep {
+                    c.set_pixelBitDepthMinus8(2);
+                    c.set_chromaFormatIDC(1);
+                }
                 c.hevcVUIParameters = vui;
                 if let Some(b) = b_ref {
                     c.useBFramesAsRef = b;
@@ -375,15 +392,17 @@ impl Encoder {
         // The engine keeps the look-ahead and the B-frame group before it gives the first packet back.
         let held = if cfg.rcParams.enableLookahead() != 0 { cfg.rcParams.lookaheadDepth as usize } else { 0 } + cfg.frameIntervalP.max(1) as usize;
         s.held = held;
-        let inputs = (INPUT_BYTES / (width as usize * height as usize * 3 / 2)).clamp(INPUTS.0, INPUTS.1);
+        let row = width as usize * if deep { 2 } else { 1 };
+        let inputs = (INPUT_BYTES / (row * height as usize * 3 / 2)).clamp(INPUTS.0, INPUTS.1);
+        let layout = if deep { NV_ENC_BUFFER_FORMAT_YUV420_10BIT } else { NV_ENC_BUFFER_FORMAT_NV12 };
         for i in 0..inputs + held {
-            let buffer = match nv.cuda.alloc_pitch(width as usize, height as usize * 3 / 2) {
+            let buffer = match nv.cuda.alloc_pitch(row, height as usize * 3 / 2) {
                 Ok(b) => b,
                 // Fewer than wished for: enough for a batch of the renderer and what the engine holds back.
                 Err(e) if e.code == "E_GPU_MEMORY" && i >= FEWEST_INPUTS + held => break,
                 Err(e) => return Err(e),
             };
-            let mut r = NV_ENC_REGISTER_RESOURCE { version: ver(4), resourceType: NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, width, height, pitch: buffer.pitch as u32, resourceToRegister: buffer.ptr as *mut c_void, bufferFormat: NV_ENC_BUFFER_FORMAT_NV12, bufferUsage: NV_ENC_INPUT_IMAGE, ..Default::default() };
+            let mut r = NV_ENC_REGISTER_RESOURCE { version: ver(4), resourceType: NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, width, height, pitch: buffer.pitch as u32, resourceToRegister: buffer.ptr as *mut c_void, bufferFormat: layout, bufferUsage: NV_ENC_INPUT_IMAGE, ..Default::default() };
             nv!(nv, enc, nvEncRegisterResource(&mut r))?;
             s.inputs.push(Mutex::new(Input { buffer, registered: r.registeredResource, mapped: null_mut(), ts: 0 }));
             let mut b = NV_ENC_CREATE_BITSTREAM_BUFFER { version: ver(1), ..Default::default() };

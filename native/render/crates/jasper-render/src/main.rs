@@ -64,6 +64,7 @@ fn run(a: &[String]) -> Result<serde_json::Value> {
             }
             let mut hello = probe();
             hello["version"] = env!("CARGO_PKG_VERSION").into();
+            hello["protocol"] = serve::PROTOCOL.into();
             let input = &mut std::io::BufReader::with_capacity(1 << 20, std::io::stdin());
             serve::serve(input, Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout())), &options(&rest)?, workers as usize, std::time::Duration::from_secs(idle.into()), &hello)?;
             serve::quit();

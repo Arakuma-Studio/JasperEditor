@@ -2,10 +2,12 @@
 //! decoder lanes, this thread (OpenGL), and the encoder's output thread (muxing). A `Machine` keeps the GPU, its decoders,
 //! compiled programs and open files from one job to the next.
 use crate::bakes::{Budget, Pixels, RasterSetup, Shelf};
+use crate::color::OutputColor;
 use crate::cuda::Cuda;
 use crate::demux::Video;
 use crate::error::{Error, Result};
 use crate::ff::FileSource;
+use crate::gl::yuv::Form;
 use crate::gl::{Context, Device};
 use crate::nvdec::Nvdec;
 use crate::nvenc::{Encoder, Nvenc, Settings};
@@ -81,12 +83,21 @@ pub struct Setup {
     pub extension: Option<String>,
     #[serde(default)]
     pub encoder: Settings,
-    /// Encode with ffmpeg and these arguments, from 8-bit RGBA (`["-c:v","prores_ks","-profile:v","3"]`).
+    /// Encode with ffmpeg and these arguments, from RGBA (`["-c:v","prores_ks","-profile:v","3"]`).
     #[serde(default)]
     pub ffmpeg: Option<Vec<String>>,
     /// Arguments of an ffmpeg encoder used when there is no NVENC, e.g. `["-c:v","libopenh264","-b:v","12M"]`.
     #[serde(default)]
     pub fallback_encoder: Vec<String>,
+    /// Bits per channel of the output: 8, 10 for HEVC, 9 to 16 for ffmpeg, which then gets 16-bit RGBA. More than 8 need a
+    /// range planned for them.
+    #[serde(default = "eight")]
+    pub depth: u8,
+    /// `ffmpeg` gets the transparency of the picture, straight, instead of the picture over black.
+    #[serde(default)]
+    pub alpha: bool,
+    #[serde(default)]
+    pub color: OutputColor,
     /// Paths by `mediaId`, and of derived files by `file`.
     #[serde(default)]
     pub media: HashMap<String, PathBuf>,
@@ -95,6 +106,10 @@ pub struct Setup {
     /// Draws text, captions and shapes.
     #[serde(default)]
     pub raster: Option<RasterSetup>,
+}
+
+fn eight() -> u8 {
+    8
 }
 
 /// What a job tells while it runs.
@@ -372,23 +387,32 @@ impl Machine {
         if !even || h.width > 8192 || h.height > 8192 {
             return Err(Error::new("E_JOB_INVALID", format!("output size {}x{} is out of range", h.width, h.height)));
         }
+        let (deep, rgba) = (setup.depth > 8, setup.stills || setup.ffmpeg.is_some());
+        if !(8..=16).contains(&setup.depth) || deep && (setup.stills || !rgba && setup.depth != 10) || setup.alpha && setup.ffmpeg.is_none() {
+            return Err(Error::new("E_JOB_INVALID", format!("this output has no {} bits{}", setup.depth, if setup.alpha { " with transparency" } else { "" })));
+        }
+        if deep && h.depth != 16 {
+            return Err(Error::new("E_JOB_INVALID", "a range planned for 8 bits cannot give more"));
+        }
+        setup.color.check()?;
+        let table = setup.color.table()?.map(Arc::new);
         let output = || setup.output.clone().ok_or_else(|| Error::new("E_JOB_INVALID", "the setup names no output"));
         let cuts = setup.cuts.as_ref().map(|c| Cuts::new(c, h.start)).transpose()?;
         let piped = |pixels, encoder: &[String]| -> Result<Out> {
-            let p = Piped { path: output()?, cuts: cuts.clone(), extension: setup.extension.clone().unwrap_or_else(|| "mp4".into()), size, fps, pixels, encoder: encoder.to_vec(), first: h.start.into(), events: events.clone(), now: None };
+            let p = Piped { path: output()?, cuts: cuts.clone(), extension: setup.extension.clone().unwrap_or_else(|| "mp4".into()), size, fps, pixels, color: setup.color.clone(), encoder: encoder.to_vec(), first: h.start.into(), events: events.clone(), now: None };
             Ok(Out::Ffmpeg(p.open()?, vec![]))
         };
         let nvenc = self.nvenc.clone();
         let mut out = match &nvenc {
             _ if self.opt.discard => Out::Nothing,
             _ if setup.stills => Out::Stills(setup.output.clone(), setup.picture, VecDeque::new()),
-            _ if setup.ffmpeg.is_some() => piped("rgba", setup.ffmpeg.as_deref().unwrap_or_default())?,
+            _ if setup.ffmpeg.is_some() => piped(if deep { "rgba64le" } else { "rgba" }, setup.ffmpeg.as_deref().unwrap_or_default())?,
             Some(nv) => {
-                let files = Arc::new(Mutex::new(Files::new(output()?, cuts.clone(), setup.encoder.codec()?, size, fps, h.start.into(), events.clone())));
+                let files = Arc::new(Mutex::new(Files::new(output()?, cuts.clone(), setup.encoder.codec()?, size, fps, setup.depth, setup.color.clone(), h.start.into(), events.clone())));
                 let f = files.clone();
                 let open = || {
                     let f = f.clone();
-                    Encoder::new(nv, h.width, h.height, fps, &setup.encoder, move |p| f.lock().unwrap_or_else(PoisonError::into_inner).packet(&p))
+                    Encoder::new(nv, h.width, h.height, fps, deep, &setup.color, &setup.encoder, move |p| f.lock().unwrap_or_else(PoisonError::into_inner).packet(&p))
                 };
                 let e = match open() {
                     // The card is full, or has no session left: once more without what this machine keeps for the next job.
@@ -402,7 +426,7 @@ impl Machine {
                 Out::Nvenc(e, files)
             }
             None if setup.fallback_encoder.is_empty() => return Err(Error::new("E_NO_ENCODER", "no NVENC and the setup names no fallback encoder")),
-            None => piped("nv12", &setup.fallback_encoder)?,
+            None => piped(if deep { "p010le" } else { "nv12" }, &setup.fallback_encoder)?,
         };
         let encoder = match out {
             Out::Nvenc(..) => "nvenc",
@@ -410,7 +434,7 @@ impl Machine {
             Out::Stills(..) => "stills",
             Out::Nothing => "none",
         };
-        self.renderer.begin(size, setup.stills || setup.ffmpeg.is_some())?;
+        self.renderer.begin(size, Form { rgba, deep, alpha: setup.alpha, bt2020: setup.color.matrix == 9, table: table.is_some() }, table)?;
         self.pool.begin(cancel.clone());
         self.shelf.begin(setup.raster.clone());
         let Self { renderer, pool, shelf, videos, opt, cuda, .. } = self;
@@ -441,7 +465,7 @@ impl Machine {
             Ok(n) => n,
             Err(e) => {
                 // Pictures of a stopped job must not hold the decoders' buffers.
-                renderer.begin(size, true)?;
+                renderer.begin(size, Form { rgba: true, ..Form::default() }, None)?;
                 return Err(e);
             }
         };

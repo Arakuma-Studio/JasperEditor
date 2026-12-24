@@ -2,7 +2,8 @@
 //   node --import tsx scripts/perf/x100/native-range.ts <project.jasper> <sequenceId> --out <video file | folder>
 //       --raster <jasper-raster> --fonts <copy of the font library folder> [--raster-cache <folder>]
 //       [--browser <chrome-headless-shell> --bundles <folder> --captures <folder>]
-//       (--frames 0,41,53 | --from A --to B) [--stills] [--cuts 120,360] [--scale 0.5] [--preset 4] [--cq 18] [--codec h264] [--encoder '{"bFrames":3}'] > range.bin
+//       (--frames 0,41,53 | --from A --to B) [--stills] [--cuts 120,360] [--scale 0.5] [--preset 4] [--cq 18] [--codec h264] [--encoder '{"bFrames":3}']
+//       [--setup '{"depth":10,"color":{"matrix":9}}'] > range.bin
 //   jasper-render render [--lenient 1] < range.bin
 // Text is drawn by jasper-raster. Compositions are captured by the browser of `--browser` into `--captures <folder>`, from
 // bundles in `--bundles <folder>`; without these, and for what neither can draw, a picture is requested and never given:
@@ -103,7 +104,16 @@ const facts = (id: string): VideoFacts | null => {
 const list = text('--frames')?.split(',').map(Number);
 const start = list ? Math.min(...list) : num('--from', doc.range.start);
 const end = list ? Math.max(...list) + 1 : num('--to', doc.range.end);
-const range = prepareRange(doc, { start, end, facts, bakes, scale: num('--scale', 1) });
+/** What the setup says besides the options below. */
+const setup = JSON.parse(text('--setup') ?? '{}');
+const range = prepareRange(doc, {
+	start,
+	end,
+	facts,
+	bakes,
+	scale: num('--scale', 1),
+	depth: setup.depth > 8 ? 16 : 8,
+});
 
 // Not `writeSync`: a full pipe refuses it, and the captures need the event loop.
 const write = (b: Uint8Array) => void process.stdout.write(Buffer.from(b));
@@ -115,7 +125,7 @@ const media = Object.fromEntries(
 );
 const encoder = {
 	codec: text('--codec') ?? 'h264',
-	preset: num('--preset', 4),
+	...(text('--preset') ? { preset: num('--preset', 4) } : {}),
 	cq: num('--cq', 18),
 	...JSON.parse(text('--encoder') ?? '{}'),
 };
@@ -133,6 +143,7 @@ chunk(16, {
 	encoder,
 	media,
 	raster: { binary, fonts: drawn.fonts, ...(cache ? { cache } : {}) },
+	...setup,
 });
 const [browser, bundles, captures] = [text('--browser'), text('--bundles'), text('--captures')];
 const capture =

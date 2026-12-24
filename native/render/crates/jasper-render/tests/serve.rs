@@ -110,6 +110,16 @@ fn jobs_mixed_on_one_pipe() {
     let (kind, r, pictures) = until(5);
     assert_eq!((kind, pictures.len()), (68, 1), "{r}");
     assert_eq!(pictures[0].len(), 16 + 64 * 64 * 4);
+    // A full disk is named, whoever writes.
+    #[cfg(target_os = "linux")]
+    {
+        let raw = json!({ "output": dir.join("full.yuv"), "ffmpeg": ["-c:v", "rawvideo", "-f", "rawvideo"] }).to_string();
+        std::os::unix::fs::symlink("/dev/full", dir.join("full.yuv.part")).unwrap();
+        input.write_all(&message(7, 16, raw.as_bytes())).unwrap();
+        scene(7).iter().for_each(|m| input.write_all(m).unwrap());
+        let (kind, r, _) = until(7);
+        assert_eq!((kind, &r["code"], &r["retryable"]), (69, &json!("E_DISK_FULL"), &json!(false)), "{r}");
+    }
     drop(input);
     assert!(child.wait().unwrap().success());
     std::fs::remove_dir_all(&dir).unwrap();
