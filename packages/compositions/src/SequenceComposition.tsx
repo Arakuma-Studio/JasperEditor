@@ -1188,13 +1188,14 @@ export function VideoTracks({
 /**
  * Renders: the browser lost a GPU context (fx host or colour stage) — its GPU process crashed or ran out of memory.
  * The frame cannot be drawn; the render fails at once with WEBGL_CONTEXT_LOST naming the frame (retryable: a new render
- * gets a new GPU process), before any layer reports the missing GPU as an effect it cannot draw.
+ * gets a new GPU process), before any layer reports the missing GPU as an effect it cannot draw. Asking for the status
+ * makes a WebGL context, which held up the page of a preview that needs none.
  */
 function RenderGpuGuard({ offset }: { offset: number }) {
 	const fx = useFxStatus();
 	const color = useColorStageStatus();
 	const frame = useCurrentFrame() + offset;
-	if ((fx === 'lost' || color === 'lost') && getRemotionEnvironment().isRendering)
+	if (fx === 'lost' || color === 'lost')
 		cancelRender(
 			new Error(
 				`WEBGL_CONTEXT_LOST: the render browser lost its GPU context at sequence frame ${frame} (its GPU process crashed or ran out of memory); export again`,
@@ -1366,7 +1367,7 @@ export function SequenceComposition({ doc: raw, options }: SequenceCompositionPr
 								<NestTracksContext.Provider value={VideoTracks}>
 									<AbsoluteFill ref={root} style={{ overflow: 'hidden', isolation: 'isolate' }}>
 										{/* First child: it reports a lost GPU context before the layers that need it. */}
-										<RenderGpuGuard offset={offset} />
+										{getRemotionEnvironment().isRendering ? <RenderGpuGuard offset={offset} /> : null}
 										{/* color-mgmt: the monitor shows the working signal through the display transform. */}
 										<DisplayStage
 											working={doc.settings.color}

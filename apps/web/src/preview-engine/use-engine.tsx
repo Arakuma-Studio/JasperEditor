@@ -1,6 +1,6 @@
 // The preview engine of a monitor: its life, the document it draws and what it leaves to the browser's layers.
 import { displayLutOf, type RenderDoc } from '@jasper/compositions';
-import { PreviewEngine, type PreviewState, type Refused, videoFactsOf } from '@jasper/preview';
+import { type PreviewEngine, type PreviewState, type Refused, videoFactsOf } from '@jasper/preview';
 import type { MediaAsset } from '@jasper/project';
 import type { MediaRuntime } from '@jasper/session';
 import { useStoreSelector } from '@jasper/session/react';
@@ -8,15 +8,8 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalS
 import { showsProgram } from './current.ts';
 import type { EngineFollower } from './follower.ts';
 import { previewEnginePossible, previewEngineSetting } from './settings.ts';
+import { openEngine } from './spare.ts';
 import { useCapturedPages } from './use-pages.ts';
-
-const open = (cache?: number) =>
-	new PreviewEngine({
-		...(cache ? { cache } : {}),
-		worker: () => new Worker(new URL('@jasper/preview/worker', import.meta.url), { type: 'module' }),
-		origin: window.location.origin,
-		log: (m) => console.warn(`[preview] ${m}`),
-	});
 
 const NOTHING: readonly Refused[] = [];
 const none = () => () => undefined;
@@ -51,7 +44,7 @@ export function usePreviewEngine(input: Input): EnginePicture {
 	const wanted = enabled && !!doc;
 	useEffect(() => {
 		if (!wanted) return;
-		const e = open(aside);
+		const e = openEngine(aside);
 		setEngine(e);
 		follower.connect(e);
 		const leave = aside ? null : showsProgram(e);
