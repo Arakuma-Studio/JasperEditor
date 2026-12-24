@@ -23,6 +23,12 @@ these pictures; the native renderer reads them directly.
 download. Without it the browser of the Remotion renders is used: every frame is captured with a screenshot, and equal
 pictures are still stored once. The WebGL back end is the one the engine's probe found.
 
+Text is hinted as the full Chrome does with fontconfig's defaults (`--font-render-hinting=slight`). The captured frames of a
+real card were then the bytes of Remotion's own render in the full Chrome of the same back end (CPU: 4 of 4 frames; GPU: 3
+of 4, the fourth differed in 2 pixels). GPU and CPU rasterisation themselves differ at edges and thin lines. Masters of
+composition clips used to be drawn on the CPU; they are drawn on the GPU now where the probe found one, as the Program
+monitor and the baked layers are.
+
 ## Clock
 
 The page lives in virtual time (`Emulation.setVirtualTimePolicy`). Its tasks run only while it is given time; the shortest
@@ -126,6 +132,8 @@ read; announced bytes never change. Several messages about one key add up.
 
 - `OffthreadVideo` in a Remotion bundle needs the proxy of Remotion's renderer. Such a page fails here and is rendered by
   Remotion, as is any other page that cannot be captured; the job's log says so. Baked layers with media are not tried.
+- Masters are still ProRes 4444 for the ffmpeg path: up to four encoders write a part each. For a still card that costs as
+  much as the capture. The native renderer needs no master.
 - Previews of Remotion compositions without a master are still rendered by Remotion.
 - `bakeFrames` captures at the size of the page. Half-size requests are refused.
 - Chrome has no raw picture output: a changed 1080p frame costs its PNG encoder 20–60 ms. Lanes divide it, nothing here
