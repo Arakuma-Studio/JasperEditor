@@ -8,7 +8,8 @@ export {
 	type RasterPicture,
 	type RasterRefused,
 	rasterPicture,
+	rectAround,
 	scenesOf,
 } from './payload.ts';
-export * from './scene.ts';
 export { RasterRefusal } from './refusal.ts';
+export * from './scene.ts';

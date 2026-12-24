@@ -7,8 +7,6 @@ import { z } from 'zod';
 export type RefusedPicture = { refused: { code: string; detail: string } };
 export type DrawItem = {
 	key?: string;
-	/** The picture is known to need an installed font: its stored copy carries the font set in its name. */
-	system?: boolean;
 	width: number;
 	height: number;
 	x: number;
@@ -20,7 +18,6 @@ export type DrawnItem = {
 	width: number;
 	height: number;
 	source: 'drawn' | 'disk';
-	systemFonts: boolean;
 	pixels: Buffer;
 };
 /** The file of every font name in the scenes. */
@@ -36,7 +33,6 @@ const ReplySchema = z.object({
 	width: z.number().int().positive().optional(),
 	height: z.number().int().positive().optional(),
 	source: z.enum(['drawn', 'disk']).optional(),
-	systemFonts: z.boolean().optional(),
 	cacheError: z.string().optional(),
 	measured: z.unknown().optional(),
 	refused: z.object({ code: z.string(), detail: z.string() }).optional(),
@@ -108,7 +104,6 @@ export class RasterProcess {
 					width: reply.width ?? 0,
 					height: reply.height ?? 0,
 					source: reply.source ?? 'drawn',
-					systemFonts: !!reply.systemFonts,
 					pixels: body,
 				});
 			},

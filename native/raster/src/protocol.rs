@@ -3,14 +3,14 @@
 //
 // Requests: {id, op, urgent?, …}
 //   draw     {pictures: [Picture + {key?}], cache?: dir, pixels?: bool}   one reply per picture: {id, i, width, height,
-//            source: "drawn"|"disk", systemFonts?} and the pixels as the body (none with `pixels: false`: a prefetch)
+//            source: "drawn"|"disk"} and the pixels as the body (none with `pixels: false`: a prefetch)
 //   measure  {items: [{scene, pieces?}]}                                 one reply per item: {id, i, measured}
 // `fonts` (both): the file of every font name in the scenes.
 //   cancel   {cancel: id}                                                what has not started is dropped
 // A reply may instead carry {id, i, refused: {code, detail}}. After the last one: {id, done: true}.
-use crate::{cache, fonts, measure, picture, scene::FontFiles, Refusal, RASTER_VERSION};
+use crate::{cache, measure, picture, scene::FontFiles, Refusal, RASTER_VERSION};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::{HashSet, VecDeque},
     io::{self, Read, Write},
@@ -33,9 +33,9 @@ struct Request {
     #[serde(default)]
     urgent: bool,
     #[serde(default)]
-    pictures: Vec<Value>,
+    pictures: Vec<Box<RawValue>>,
     #[serde(default)]
-    items: Vec<Value>,
+    items: Vec<Box<RawValue>>,
     #[serde(default)]
     fonts: FontFiles,
     #[serde(default)]
@@ -57,9 +57,10 @@ struct Batch {
     left: AtomicUsize,
 }
 
+/// Read by the thread that does it: one unreadable item spoils no other.
 enum Work {
-    Draw(Value),
-    Measure(Value),
+    Draw(Box<RawValue>),
+    Measure(Box<RawValue>),
 }
 struct Job {
     batch: Arc<Batch>,
@@ -131,8 +132,14 @@ impl Shared {
     }
 }
 
-fn parse<T: serde::de::DeserializeOwned>(v: &Value) -> Result<T, Refusal> {
-    T::deserialize(v).map_err(|e| Refusal::new("invalid-request", e.to_string()))
+#[derive(Deserialize)]
+struct Named {
+    #[serde(default)]
+    key: Option<String>,
+}
+
+fn parse<T: serde::de::DeserializeOwned>(v: &RawValue) -> Result<T, Refusal> {
+    serde_json::from_str(v.get()).map_err(|e| Refusal::new("invalid-request", e.to_string()))
 }
 
 fn run(job: &Job) -> Result<(Value, Vec<u8>), Refusal> {
@@ -144,13 +151,11 @@ fn run(job: &Job) -> Result<(Value, Vec<u8>), Refusal> {
             Ok((json!({ "measured": m }), vec![]))
         }
         Work::Draw(v) => {
-            let key = v.get("key").and_then(Value::as_str).filter(|k| cache::valid_key(k));
-            let store = job.batch.cache.as_deref().zip(key);
+            let name = parse::<Named>(v)?.key.filter(|k| cache::valid_key(k));
+            let store = job.batch.cache.as_deref().zip(name.as_deref());
             let pixels = |p: Vec<u8>| if job.batch.pixels { p } else { vec![] };
             if let Some((dir, key)) = store {
-                let print = v.get("system").and_then(Value::as_bool).unwrap_or(false);
-                let name = if print { cache::system_key(key, fonts::system_fingerprint()) } else { key.to_string() };
-                if let Some(s) = cache::read(dir, &name) {
+                if let Some(s) = cache::read(dir, key) {
                     return Ok((json!({"width": s.width, "height": s.height, "source": "disk"}), pixels(s.pixels)));
                 }
             }
@@ -158,14 +163,9 @@ fn run(job: &Job) -> Result<(Value, Vec<u8>), Refusal> {
             p.scene.locate(&job.batch.fonts)?;
             let d = picture::draw(&p)?;
             let mut head = json!({"width": p.width, "height": p.height, "source": "drawn"});
-            if d.system_fonts {
-                head["systemFonts"] = json!(true);
-            }
             if let Some((dir, key)) = store {
-                let name =
-                    if d.system_fonts { cache::system_key(key, fonts::system_fingerprint()) } else { key.to_string() };
                 // A full disk only costs the reuse.
-                if let Err(e) = cache::write(dir, &name, p.width, p.height, &d.pixels) {
+                if let Err(e) = cache::write(dir, key, p.width, p.height, &d.pixels, d.system_fonts) {
                     head["cacheError"] = json!(e.to_string());
                 }
             }

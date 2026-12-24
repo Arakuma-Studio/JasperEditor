@@ -96,6 +96,7 @@ function seed(appdir: string) {
 		lut: put(p('cache', 'luts', `${'c'.repeat(64)}.cube`), 2000),
 		warp: put(p('cache', 'warp', `${'d'.repeat(40)}.mov`), 3000),
 		layer: put(p('cache', 'layers', 'e'.repeat(40), 'still.png')),
+		picture: put(p('cache', 'raster', 'ab', `ab${'7'.repeat(30)}.jrp`), 1500),
 		mg: put(p('mg', 'f'.repeat(40), 'master.mov'), 4000),
 		poster2: put(p('mg', 'posters', '1'.repeat(64), 'Intro@0.png')),
 		exportOut: put(p('renders', 'job_0000000000000001', 'output.mp4'), 6000),
@@ -183,6 +184,7 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 		expect(kind('exports')).toMatchObject({ entries: 1, bytes: 6000, maxAgeDays: 7, defaultMaxAgeDays: 7 });
 		expect(kind('stills').maxAgeDays).toBe(1);
 		expect(kind('layers').maxAgeDays).toBe(14);
+		expect(kind('raster')).toMatchObject({ entries: 1, bytes: 1500 });
 		expect(kind('luts').maxAgeDays).toBe(30);
 		expect(u.automaticBudget).toBe(true);
 		expect(u.maxTotalBytes).toBeGreaterThan(0);

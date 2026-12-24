@@ -11,8 +11,8 @@ import {
 	type ShapePaint,
 	vectorRenderPlan,
 } from '@jasper/project';
-import type { DrawNode, DrawScene, InkScene, Rgba } from './scene.ts';
 import { RasterRefusal } from './refusal.ts';
+import type { DrawNode, DrawScene, InkScene, Rgba } from './scene.ts';
 import { rgba, tidy } from './style.ts';
 
 export type ShapePayload = { kind: 'shape'; shape: ShapeData; box: { width: number; height: number } };
@@ -136,7 +136,10 @@ function nested(plan: readonly PlanPrimitive[], dx: number, dy: number): DrawNod
 export function shapeAt(p: ShapePayload, time: number, scale: number): DrawScene {
 	const { shape, box } = p;
 	if (shape.type !== 'vector') return { type: 'draw', nodes: simple(evaluateShape(shape, time, box)) };
-	const plan = vectorRenderPlan(evaluateVectorShape(shape.contents, time), Math.min(8, Math.max(0.25, scale)));
+	const plan = vectorRenderPlan(
+		evaluateVectorShape(shape.contents, time),
+		Math.min(8, Math.max(0.25, scale)),
+	);
 	if (!planIsCssExact(plan)) throw new RasterRefusal('blend-mode', 'a blend mode browsers do not have');
 	return { type: 'draw', nodes: nested(plan, box.width / 2, box.height / 2) };
 }

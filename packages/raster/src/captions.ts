@@ -1,10 +1,10 @@
 // Caption clips (`packages/compositions/src/layers/CaptionsLayer.tsx`): the page of the current frame, line by line, with
 // the spoken words in the highlight colour. One picture per page and set of lit words.
 import type { CaptionPageWord, RenderCaptionSource, TextStyle } from '@jasper/project';
-import { type FaceList, faceFor, FontTable } from './fonts.ts';
-import type { BlockScene, TextScene } from './scene.ts';
+import { type FaceList, FontTable, faceFor } from './fonts.ts';
 import { RasterRefusal } from './refusal.ts';
-import { rgba, StyleTable, styleScene, tidy } from './style.ts';
+import type { BlockScene, TextScene } from './scene.ts';
+import { rgba, styleScene, tidy } from './style.ts';
 
 type Style = RenderCaptionSource['style'];
 
