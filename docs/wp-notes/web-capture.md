@@ -181,6 +181,8 @@ within 1/255; a layer with an H.264 file, one with a still and one with text thr
 - Chrome 159 also breaks the renders Remotion does with the installed Chrome: an effect on text fails there with "Cannot read
   properties of undefined (reading 'toString')" in Remotion 4.0.499's `defaultOnPaint` (measured with shell 159; Chrome 156
   works). The pinned browser keeps captures working; the compositions or Remotion need a fix for the rest.
+- Remotion takes no browser switches: what it still renders is drawn on the GPU where there is one, so it depends on the order
+  of drawing, and its edges differ from a captured master's by up to 6/255 (measured on one text layer).
 - Remotion still renders: stills of layers and sheets of them, Program stills, bakes at another size than the page's,
   exports on the Remotion path, previews of compositions without a master, and every page that fails here (the job's log
   says why).
