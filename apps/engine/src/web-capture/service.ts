@@ -56,6 +56,8 @@ export type CaptureOptions = {
 	signal?: AbortSignal;
 	/** Pages at once at most (a job's CPU slots); the engine's own bound applies too. */
 	lanes?: number;
+	/** Nobody waits for it: its browsers run at the lowest CPU priority. */
+	idle?: boolean;
 	onProgress?(done: number, total: number): void;
 	/** A wanted frame can be read from the file `path`: the frames of the store first, then each one captured. */
 	onFrame?(frame: number, picture: StoredPicture, path: string): void;
@@ -104,6 +106,7 @@ const MAX_ENCODERS = 4;
 const FRAMES_PER_ENCODER = 60;
 const LANE_BYTES = 400 * 1024 * 1024;
 const PAGE_TIMEOUT_MS = 60_000;
+export const IDLE_NICE = 19;
 
 const cancelled = () => new JobError('JOB_CANCELLED', 'Cancelled');
 
@@ -228,6 +231,7 @@ export class WebCaptureService {
 		o: {
 			encoders?: number;
 			signal?: AbortSignal;
+			nice?: number;
 			trackChild?(c: ChildProcess): void;
 			onFrames?(done: number): void;
 		} = {},
@@ -349,7 +353,11 @@ export class WebCaptureService {
 		if (o.signal?.aborted) throw cancelled();
 		const served = await serve(req);
 		const task = new CaptureTask(store, served.program, missing, !browser.controlled, o, {
-			acquire: () => this.pool.acquire({ key: JSON.stringify(browser), launch: () => launchShell(browser) }),
+			acquire: () =>
+				this.pool.acquire({
+					key: JSON.stringify([browser, !!o.idle]),
+					launch: () => launchShell(browser, o.idle ? IDLE_NICE : 0),
+				}),
 			pack: (png) => this.workers().pack(png, req.width, req.height),
 			timeoutMs: this.o.timeoutMs ?? PAGE_TIMEOUT_MS,
 		});

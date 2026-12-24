@@ -6,7 +6,7 @@
 // encoder (third_party/inspector_protocol) emits is read; anything else is a protocol error, which ends the connection.
 import { type ChildProcess, spawn } from 'node:child_process';
 import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { setPriority, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 
@@ -236,13 +236,15 @@ export class CdpBrowser {
 	}
 
 	/** Starts `executable`; its profile is a temporary directory removed when it ends. */
-	static async launch(executable: string, args: readonly string[]): Promise<CdpBrowser> {
+	static async launch(executable: string, args: readonly string[], nice = 0): Promise<CdpBrowser> {
 		const profile = await mkdtemp(join(tmpdir(), 'jasper-web-capture-'));
 		const child = spawn(executable, [...args, `--user-data-dir=${profile}`, '--remote-debugging-pipe=cbor'], {
 			stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'],
 		});
 		const browser = new CdpBrowser(child, profile);
 		try {
+			// (its own children start later and inherit it)
+			if (nice && child.pid !== undefined) setPriority(child.pid, nice);
 			await browser.send('Target.setDiscoverTargets', { discover: false });
 			return browser;
 		} catch (e) {

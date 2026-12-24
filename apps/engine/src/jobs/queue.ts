@@ -54,6 +54,7 @@ type Entry = {
 	settled: Promise<void> | null;
 	/** Interrupted artifact job already re-queued after a restart. */
 	requeued: boolean;
+	transient: boolean;
 };
 
 type JobQueueOptions = {
@@ -250,6 +251,7 @@ export class JobQueue {
 		};
 		const minSlots = Math.max(0, Math.min(job.cpuSlots, spec.minSlots ?? job.cpuSlots));
 		const entry = this.makeEntry(job, spec.input, minSlots);
+		entry.transient = !!spec.transient;
 		this.addEntry(entry);
 		if (job.dedupeKey) this.dedupe.set(job.dedupeKey, job.id);
 		this.journal(entry);
@@ -357,6 +359,14 @@ export class JobQueue {
 			(j.state === 'failed' && j.error?.retryable !== false);
 		if (!ok) throw new JobError('JOB_NOT_RETRYABLE', `Job ${id} is ${j.state} and cannot be retried`);
 		return this.submit({ ...this.specOf(j), input: e.input });
+	}
+
+	/** A job somebody waits for (not of the background lane) is queued or running, here or in another scheduler. */
+	get foreground(): boolean {
+		const waitedFor = (j: EngineJob) => j.priority !== 'background' && !TERMINAL_JOB_STATES.has(j.state);
+		for (const e of this.entries.values()) if (waitedFor(e.job)) return true;
+		for (const src of this.external) if (src.list().some(waitedFor)) return true;
+		return false;
 	}
 
 	/** Slots currently granted to running jobs. */
@@ -582,6 +592,10 @@ export class JobQueue {
 			b.publish('job.updated', snap, e.job.projectId);
 			b.publish('job.finished', snap, e.job.projectId);
 		}
+		if (e.transient && state === 'cancelled') {
+			this.entries.delete(e.job.id);
+			this.unindexEntry(e);
+		}
 		const waiters = e.waiters.splice(0);
 		for (const w of waiters) w(structuredClone(e.job));
 		this.pump();
@@ -589,7 +603,7 @@ export class JobQueue {
 
 	private journal(e: Entry): void {
 		const path = this.opts.journalPath;
-		if (!path) return;
+		if (!path || e.transient) return;
 		try {
 			mkdirSync(dirname(path), { recursive: true });
 			appendFileSync(path, `${JSON.stringify(this.record(e))}\n`);
@@ -672,6 +686,7 @@ export class JobQueue {
 		try {
 			mkdirSync(dirname(path), { recursive: true });
 			const lines = [...this.entries.values()]
+				.filter((e) => !e.transient)
 				.sort((a, b) => a.seq - b.seq)
 				.map((e) => JSON.stringify(this.record(e)));
 			writeFileSync(path, lines.length ? `${lines.join('\n')}\n` : '');
@@ -731,6 +746,7 @@ export class JobQueue {
 			waiters: [],
 			settled: null,
 			requeued: false,
+			transient: false,
 		};
 	}
 

@@ -22,6 +22,8 @@ export type JobSubmit = {
 	input?: unknown;
 	/** Initial stage text. */
 	stage?: string;
+	/** Not in the journal, and forgotten once cancelled: work the engine gives itself and takes back at will. */
+	transient?: boolean;
 };
 
 export type ProgressExtra = { stage?: string; speed?: number; etaSec?: number };
