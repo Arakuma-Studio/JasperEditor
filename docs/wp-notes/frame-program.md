@@ -36,6 +36,10 @@ and numbers of `three-d/advanced.ts` and `three-d/hdr.ts` from here.
 
 `PlanOptions.preview` lets the "Draft 3D" setting count. An export must not set it.
 
+`PlanOptions.transparent` leaves the background of the sequence out, like `transparentBackground` of the composition: blend
+modes, adjustment layers and stencils work on nothing, and the output keeps the alpha of the stack, premultiplied. The
+executor has to be told as well, or it shows the picture over black. The scenes `alpha-*` compare it with Remotion.
+
 ## Version 2: draw lists
 
 A stream says version 2 only when a document uses the Advanced 3D renderer; every other stream has the bytes of version 1.

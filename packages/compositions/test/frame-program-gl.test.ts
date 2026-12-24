@@ -46,6 +46,8 @@ const SKIA = Tolerance.BROWSER;
 const JUMPS: Tolerance = { minPsnr: 36, maxAbs: 255, p99: 6 };
 /** Scenes that differ more than a shader would: Chrome resamples a reduced DOM layer with Skia's filter. */
 const LOOSER: Readonly<Record<string, Tolerance>> = {
+	// Chrome blurs an adjustment layer with Skia's approximation of the Gaussian.
+	'alpha-blends-adjusted': SKIA,
 	'blend-css-1': SKIA,
 	'blend-css-2': JUMPS,
 	'blend-saturation': SKIA,
@@ -77,15 +79,15 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	async function draw(range: FrameRange, pictures: Pictures): Promise<Rgba8[]> {
+	async function draw(range: FrameRange, pictures: Pictures, alpha: boolean): Promise<Rgba8[]> {
 		const bytes = Buffer.from(encodeRange(range)).toString('base64');
 		const { width, height } = range.header;
-		const out = await page.evaluate(([b, p]) => runFrames(b, p), [bytes, pictures] as const);
+		const out = await page.evaluate(([b, p, a]) => runFrames(b, p, a), [bytes, pictures, alpha] as const);
 		return out.map((px) => ({ width, height, data: new Uint8Array(Buffer.from(px, 'base64')) }));
 	}
 
 	/** A frame of a scene's commands; `without` = what it needs and has no producer for in this test. */
-	type More = { depth?: 8 | 16; handle?: Partial<MediaHandle>; movie?: Buffer };
+	type More = { depth?: 8 | 16; handle?: Partial<MediaHandle>; movie?: Buffer; transparent?: boolean };
 	function planned(commands: Scene['commands'], start: number, count = 1, scale = 1, more: More = {}) {
 		const files = new Map<string, string>();
 		const asset = (kind: 'image' | 'video', file: string, w: number, h: number) =>
@@ -110,7 +112,14 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 				resolveFont: () => 'x',
 			},
 		);
-		const range = planRange(doc, { start, end: start + count, scale, bakes: noBakes, depth: more.depth });
+		const range = planRange(doc, {
+			start,
+			end: start + count,
+			scale,
+			bakes: noBakes,
+			depth: more.depth,
+			transparent: more.transparent,
+		});
 		const pictures: Pictures = {};
 		for (const { source, index } of range.frames.flatMap((f) => f.sources)) {
 			const s = range.tables.sources[source]!;
@@ -128,7 +137,7 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 		const record = range.frames[0]!;
 		const without = record.unsupported.map((u) => u.feature);
 		if (without.length) return { without };
-		const [image] = await draw(range, pictures);
+		const [image] = await draw(range, pictures, !!more.transparent);
 		return { without, image: image!, passes: record.passes.length };
 	}
 
@@ -137,10 +146,13 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 		it.runIf(!scene.options?.isPreview && (HAS_FFMPEG || !MOVIE.has(scene.name)))(
 			`${scene.name}: ${scene.covers}`,
 			async () => {
-				const { without, image } = await frameOf(scene.commands, scene.frame);
+				const transparent = !!scene.options?.transparentBackground;
+				const { without, image } = await frameOf(scene.commands, scene.frame, 1, { transparent });
 				expect([...new Set(without)]).toEqual(BAKED[scene.name] ?? []);
 				if (!image) return;
-				const golden = decodePng(readFileSync(join(here, 'goldens/scenes', `${scene.name}.png`)));
+				const golden = premultiplied(
+					decodePng(readFileSync(join(here, 'goldens/scenes', `${scene.name}.png`))),
+				);
 				const d = diffImages(image, golden);
 				const t = LOOSER[scene.name] ?? Tolerance.GL;
 				expect(Tolerance.accepts(t, d), `${formatDiff(d)} (needs ${Tolerance.format(t)})`).toBe(true);
@@ -262,6 +274,13 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 		]);
 	});
 });
+
+function premultiplied(p: Rgba8): Rgba8 {
+	const out = rgba8(p.width, p.height, p.data.slice());
+	for (let i = 0; i < out.data.length; i++)
+		if (i % 4 !== 3) out.data[i] = Math.round((out.data[i]! * out.data[i | 3]!) / 255);
+	return out;
+}
 
 /** Each pixel the mean of four. */
 function halved(p: Rgba8): Rgba8 {
