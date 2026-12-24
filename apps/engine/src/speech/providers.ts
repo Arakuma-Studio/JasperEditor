@@ -138,6 +138,9 @@ export function planDevices(opts: {
 	return { encoder: gpu.id, decoder, calibrate, unavailableReason: null };
 }
 
+/** `code` of a run that found no room on the GPU (`SpeechJobSpec.planAgain`). */
+export const GPU_FULL = 'SPEECH_GPU_FULL';
+
 /** Spans that decode side by side when the card has room for them. */
 const MAX_BATCH = 8;
 

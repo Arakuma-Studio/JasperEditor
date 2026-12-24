@@ -15,7 +15,7 @@ import {
 	VOICE_ANALYSIS_VERSION,
 	VOICE_CLASSES,
 } from '@jasper/project/cleanup-worker';
-import { CUDA_STATUS, type ProviderId, shortReason } from '../../tools/ort.ts';
+import { CUDA_STATUS, outOfMemory, type ProviderId, shortReason } from '../../tools/ort.ts';
 import { restrictInputs } from '../../tools/protocols.ts';
 import { type Chunk, mergedChunks, mergeZones, shiftedChunks, vadChunks } from '../core/chunks.ts';
 import { DEFAULT_DIARIZE, diarize } from '../core/diarize.ts';
@@ -45,6 +45,7 @@ import {
 	VAD_FRAME,
 	voicedFraction,
 } from '../core/vad.ts';
+import { GPU_FULL } from '../providers.ts';
 import { CancelledError, decodeToInput, inputFromSamples, type SpeechInput } from './audio.ts';
 import { ParakeetModel } from './parakeet.ts';
 import { SpanCache } from './span-cache.ts';
@@ -87,6 +88,8 @@ export type SpeechJobSpec = {
 	files?: ModelFiles;
 	/** The same model's weights for a GPU encoder (half precision); on the CPU, `modelDir` and `files`. */
 	gpu?: { modelDir: string; files?: ModelFiles };
+	/** A GPU without room ends the run with `GPU_FULL`, so that the engine plans it again; else the CPU goes on. */
+	planAgain?: boolean;
 	/** File of the decoded chunks of earlier jobs (`span-cache.ts`). */
 	cache?: string;
 	/** Whisper: chunks decoded side by side on a GPU (default 8). */
@@ -425,6 +428,7 @@ type ModelSpec = {
 	device?: SpeechDevicePlan;
 	files?: ModelFiles;
 	gpu?: { modelDir: string; files?: ModelFiles };
+	planAgain?: boolean;
 };
 
 /** The model of the last job of a worker that waits for the next one (`cli.ts --keep`), with its sessions open. */
@@ -489,6 +493,11 @@ export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>
 		// a calibration needs both decoders
 		const warm = (await opts.kept?.take(p.calibrate ? '' : key(p))) as M | null | undefined;
 		let model = warm ?? (await open(half || spec));
+		const refused = model.fallbacks.find((f) => outOfMemory(f.reason));
+		if (spec.planAgain && refused) {
+			await model.release();
+			throw new SpeechRefusal(GPU_FULL, refused.reason);
+		}
 		const reloaded = half && model.fallbacks.length > 0;
 		if (reloaded) {
 			// a part that fell back to the CPU is several times slower there with half-precision weights
@@ -530,6 +539,7 @@ export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>
 	} catch (e) {
 		if (!retryable(e) || !used.length) throw e;
 		opts.onLog?.(`GPU attempt ${n} failed: ${full(e)}`);
+		if (spec.planAgain && outOfMemory(e)) throw new SpeechRefusal(GPU_FULL, shortReason(e));
 		let failure: unknown = e;
 		// a CUDA library failure (cuDNN, cuBLAS… — seen under GPU contention) may be transient: once more on the GPU
 		let done = false;

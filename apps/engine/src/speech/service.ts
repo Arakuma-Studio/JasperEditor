@@ -70,6 +70,7 @@ import {
 	type DevicePlan,
 	deviceLabel,
 	estimateRtf,
+	GPU_FULL,
 	gpuBatch,
 	gpuCandidates,
 	gpuNeedMb,
@@ -981,7 +982,9 @@ export class SpeechService {
 		const scratch = await ctx.scratchDir();
 		const { accuracy, beamSize, request } = await this.decodingOf(options, entry);
 		ctx.progress(0, { stage: 'Choosing the processor' });
-		const { plan, env, gpuName, weights, needMb, hint } = await this.devicePlan(entry, request, beamSize);
+		const first = await this.devicePlan(entry, request, beamSize);
+		const { plan, env, gpuName, weights, needMb } = first;
+		let { hint } = first;
 		const threads = Math.max(1, Math.min(ctx.slots, this.threads()));
 		if (hint) ctx.log(hint);
 		const { device: _, ...asked } = options;
@@ -1093,6 +1096,7 @@ export class SpeechService {
 			device: { encoder: plan.encoder, decoder: plan.decoder, calibrate: plan.calibrate },
 			...filesOf(entry),
 			...weights,
+			planAgain: true,
 			scratch,
 			cache: join(this.cacheDir, 'chunks.tsv'),
 			...(durationSec ? { durationSec } : {}),
@@ -1115,6 +1119,35 @@ export class SpeechService {
 			needMb,
 		};
 		let run = await this.runWorker<SpeechJobOutput>(host, 'transcribe', spec, scratch, span, env, gpuName);
+		if (!run.out && run.code === GPU_FULL && !ctx.signal.aborted) {
+			// another program took the memory meanwhile: once more with what is free now, in a process that starts empty
+			const left = await this.devicePlan(entry, request, beamSize);
+			ctx.log(`The graphics card ran out of memory (${run.error}); running again`);
+			hint = left.hint;
+			if (left.hint) ctx.log(left.hint);
+			if (left.plan.encoder === 'cpu')
+				fallbacks.push({
+					stage: 'job',
+					part: 'both',
+					from: plan.encoder,
+					to: 'cpu',
+					reason: run.error ?? 'out of memory',
+				});
+			const { gpu: _gpu, batch: _batch, planAgain: _again, ...same } = spec;
+			run = await this.runWorker<SpeechJobOutput>(
+				{ ...host, needMb: left.needMb },
+				'transcribe',
+				{
+					...same,
+					device: { encoder: left.plan.encoder, decoder: left.plan.decoder, calibrate: left.plan.calibrate },
+					...left.weights,
+				},
+				scratch,
+				span,
+				left.env,
+				gpuName,
+			);
+		}
 		if (!run.out && run.code === 'SPEECH_LANGUAGE_UNSUPPORTED') {
 			const reason = run.error ?? `the speech is in no language ${entry.name} knows`;
 			const alt = input.modelNamed || swap ? null : await this.alternative(modelId, options);

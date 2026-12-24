@@ -464,6 +464,32 @@ describe('jobs on a fake binding (SG-002, SG-003, SG-011)', () => {
 		).rejects.toThrow('device lost');
 	});
 
+	it('a GPU without room is left to the engine to plan again when it asks for it', async () => {
+		for (const part of ['load', 'run'] as const) {
+			const full = (_: string, p: string) => (p === 'cuda' ? 'Failed to allocate memory' : null);
+			const devices: string[] = [];
+			const f = fakeOrt(part === 'load' ? { createError: full } : { runError: full });
+			await expect(
+				runSpeechJob(
+					{
+						modelDir: fakeModelDir(),
+						modelId: 'fake',
+						input: { f32: '' },
+						language: 'en',
+						device: { encoder: 'cuda', decoder: 'cpu' },
+						planAgain: true,
+					},
+					{
+						ort: f.ort,
+						audio: noiseAudio(3, (t) => t % 1 < 0.6),
+						onDevice: (d) => devices.push(d.encoder),
+					},
+				),
+			).rejects.toMatchObject({ code: 'SPEECH_GPU_FULL' });
+			expect(devices).not.toContain('cpu');
+		}
+	});
+
 	it('a CPU failure is not retried', async () => {
 		const dir = fakeModelDir();
 		let runs = 0;

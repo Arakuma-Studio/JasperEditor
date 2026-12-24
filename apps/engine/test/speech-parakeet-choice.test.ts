@@ -40,6 +40,10 @@ if (spec.engine === 'parakeet' && !spec.language) {
 	emit({ type: 'error', code: 'SPEECH_LANGUAGE_UNSUPPORTED', message: 'The speech is in no language it knows.' });
 	process.exit(4);
 }
+if (spec.planAgain && spec.language === 'pt') {
+	emit({ type: 'error', code: 'SPEECH_GPU_FULL', message: 'out of memory' });
+	process.exit(4);
+}
 emit({ type: 'device', encoder: 'cpu', decoder: 'cpu', attempt: 1 });
 writeFileSync(a, JSON.stringify({
 	modelId: spec.modelId, language: spec.language ?? 'ja', languageProbability: 0.9, task: spec.task ?? 'transcribe',
@@ -196,6 +200,10 @@ describe('Parakeet as the default speech model', () => {
 			const after = await device();
 			expect(after).toMatchObject({ encoder: 'cuda', decoder: 'cuda', halfPrecision: true });
 			expect(after?.hint).toBeUndefined();
+			// a card that another program filled is planned again, not left for the CPU
+			expect((await transcribe({ language: 'pt' })).result).toMatchObject({
+				device: { encoder: 'cuda', fallbacks: [] },
+			});
 			// the same request again is answered from its result
 			expect((await transcribe({ language: 'es' })).result).toMatchObject({ cached: true, device: after });
 		},
