@@ -64,7 +64,7 @@ import { layoutOf, type MixdownResult, type MixSource, renderMixdown } from '../
 import { describeEngine } from '../audio/native/mix.ts';
 import type { UrlSigner } from '../auth/signed-url.ts';
 import type { CacheService } from '../cache/service.ts';
-import { writeHdrBoxes } from '../color/hdr-boxes.ts';
+import { BoxError, writeHdrBoxes } from '../color/hdr-boxes.ts';
 import {
 	colorTagArgs,
 	displayLutFilter,
@@ -176,6 +176,7 @@ import {
 	chunkKey,
 	exportChunks,
 	type SegmentCachePolicy,
+	type SegmentMeta,
 	SegmentStore,
 	segmentCachePolicyFromEnv,
 } from './segment-cache.ts';
@@ -187,6 +188,7 @@ import {
 	type SegmentPlan,
 	segmentPolicyFromEnv,
 } from './segments.ts';
+import { DamagedPieceError, fileChecksum, isQuickTime, joinPieces, readPiece } from './mp4-join.ts';
 import {
 	constantRate,
 	joinTiming,
@@ -2681,6 +2683,12 @@ export class ExportService {
 				);
 		}
 		if (new Set(checks.map((c) => c.hash)).size > 1) return false;
+		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
+		const pieces = parts.map((p) => ({ file: p.file, crc: null }));
+		if (await report.time('join', () => this.joinFiles(planned, pieces, output, sound, ctx))) {
+			for (const p of parts) await rm(p.file, { force: true });
+			return true;
+		}
 		const scratch = await ctx.scratchDir();
 		const list = join(scratch, 'segments.txt');
 		await writeFile(list, `${parts.map((p) => `file '${p.file.replace(/'/g, "'\\''")}'`).join('\n')}\n`);
@@ -2692,7 +2700,6 @@ export class ExportService {
 			...(ext !== 'webm' ? ['-movflags', '+faststart'] : []),
 			...['-f', ext, output],
 		];
-		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
 		ctx.log(`ffmpeg ${commandLine(args)}`);
 		await report.time('join', () => this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild }));
 		for (const p of parts) await rm(p.file, { force: true });
@@ -3760,37 +3767,50 @@ export class ExportService {
 	}
 	private readonly fontHashes = new FileHashCache();
 
-	/** The frame count, decode order and parameter sets of an encoded chunk; refused when its frames are not exact. */
+	/** What an encoded chunk holds; refused when its frames are not exact. */
 	private async inspectSegment(
 		planned: PlannedExport,
 		p: RangeOutput,
 		signal: AbortSignal,
-	): Promise<{ frames: number; parameters: string; reorder: number }> {
+	): Promise<SegmentMeta> {
+		const [piece, crc] = await Promise.all([
+			readPiece(p.file).catch((e) => {
+				if (!(e instanceof BoxError)) throw e;
+				return this.probePiece(p.file, signal);
+			}),
+			fileChecksum(p.file),
+		]);
+		const expected = p.end - p.start;
+		if (
+			piece.times.length !== expected ||
+			!piece.startsWithKey ||
+			!constantRate(piece.times, planned.output.fps)
+		)
+			throw new JobError(
+				'FRAME_COUNT_MISMATCH',
+				`Expected ${expected} frames in frames ${p.start}–${p.end}, starting with a key frame at a constant rate; the segment has ${piece.times.length}`,
+				true,
+				{ expected, actual: piece.times.length },
+			);
+		return { frames: expected, parameters: piece.parameters, reorder: piece.reorder, crc };
+	}
+
+	/** A piece that is not a plain MP4 / MOV (WebM), read by ffprobe. */
+	private async probePiece(file: string, signal: AbortSignal) {
 		const [packets, streams] = await Promise.all([
-			readSourceFrames(this.deps.ff, p.file, signal),
+			readSourceFrames(this.deps.ff, file, signal),
 			this.deps.ff.probeJson(
 				[
 					...['-show_data_hash', 'SHA256', '-select_streams', 'v:0'],
-					...['-show_entries', 'stream=extradata_hash', p.file],
+					...['-show_entries', 'stream=extradata_hash', file],
 				],
 				{ signal },
 			),
 		]);
-		const expected = p.end - p.start;
-		if (
-			packets.times.length !== expected ||
-			packets.gopStarts[0] !== 0 ||
-			!constantRate(packets.times, planned.output.fps)
-		)
-			throw new JobError(
-				'FRAME_COUNT_MISMATCH',
-				`Expected ${expected} frames in frames ${p.start}–${p.end}, starting with a key frame at a constant rate; the segment has ${packets.times.length}`,
-				true,
-				{ expected, actual: packets.times.length },
-			);
+		const { times, reorder, gopStarts } = packets;
 		const parameters =
 			(streams.streams as { extradata_hash?: string }[] | undefined)?.[0]?.extradata_hash ?? '';
-		return { frames: expected, parameters, reorder: packets.reorder };
+		return { times, reorder, parameters, startsWithKey: gopStarts[0] === 0 };
 	}
 
 	/** Chunks of the next export, drawn while the editor is idle. */
@@ -3876,9 +3896,7 @@ export class ExportService {
 		const same = await Promise.all(
 			c.mediaIds.map((id) => (planned.media[id] ? fileMatches(planned.media[id].record) : true)),
 		);
-		return store && same.every(Boolean)
-			? store.commit(c.key, p.file, meta)
-			: { file: p.file, meta: { v: 1, bytes: 1, ...meta } };
+		return store && same.every(Boolean) ? store.commit(c.key, p.file, meta) : { file: p.file, meta };
 	}
 
 	/**
@@ -3895,6 +3913,8 @@ export class ExportService {
 		/** Null = the pieces are not kept (the GPU renderer still draws a long range in several). */
 		policy: SegmentCachePolicy | null,
 		mix?: Promise<MixdownResult | null>,
+		/** Pieces were found damaged and dropped already. */
+		again = false,
 	): Promise<Awaited<ReturnType<ExportService['renderPlanned']>>> {
 		const report = this.report(ctx);
 		const o = planned.output;
@@ -4023,7 +4043,17 @@ export class ExportService {
 			const parts = keyed.map((c) => have.get(c.key)!);
 			if (new Set(parts.map((p) => p.meta.parameters)).size > 1)
 				return await whole('the segments were encoded with different parameter sets');
-			await this.joinChunks(planned, keyed, parts, output, await sound, ctx);
+			try {
+				await this.joinChunks(planned, keyed, parts, output, await sound, ctx);
+			} catch (e) {
+				if (!(e instanceof DamagedPieceError) || !store || again) throw e;
+				const bad = new Set<string>();
+				for (const p of new Set(parts))
+					if ((await fileChecksum(p.file).catch(() => null)) !== p.meta.crc) bad.add(p.file);
+				ctx.log(`segments: ${bad.size} kept pieces are damaged; they are drawn again`);
+				for (const file of bad) await store.drop(file);
+				return await this.renderCached(ctx, req, planned, output, policy, audioP, true);
+			}
 		} finally {
 			for (const dir of own) await rm(dir, { recursive: true, force: true });
 		}
@@ -4120,35 +4150,25 @@ export class ExportService {
 		ctx: JobContext,
 	): Promise<void> {
 		const o = planned.output;
-		const ext = o.encoder!.container;
+		const report = this.report(ctx);
+		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
+		const pieces = parts.map((p) => ({ file: p.file, crc: p.meta.crc }));
+		if (await report.time('join', () => this.joinFiles(planned, pieces, output, sound, ctx))) return;
 		const list = join(await ctx.scratchDir(), 'chunks.txt');
 		const files = parts.map((p) => p.file);
 		await writeFile(list, pieceList(files, chunks, o.fps));
+		const ext = o.encoder!.container;
 		const args = [
 			...['-f', 'concat', '-safe', '0', '-i', list],
 			...(sound ? ['-i', sound] : []),
 			...['-map', '0:v:0'],
 			...(sound ? ['-map', '1:a:0', '-c', 'copy'] : ['-c:v', 'copy', '-an']),
 			...['-bsf:v', joinTiming(Math.max(...parts.map((p) => p.meta.reorder)), o.fps)],
+			...(ext === 'webm' ? [] : ['-movflags', '+faststart']),
+			...['-f', ext, output],
 		];
-		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
-		const mux = (index: readonly string[]) => {
-			const all = [...args, ...index, '-f', ext, output];
-			ctx.log(`ffmpeg ${commandLine(all)}`);
-			return this.deps.ff.run(all, { signal: ctx.signal, onSpawn: ctx.trackChild });
-		};
-		const report = this.report(ctx);
-		await report.time('join', async () => {
-			if (ext === 'webm') return mux([]);
-			// Room for the index in front: `faststart` writes the whole file twice. At most ≈ 44 bytes of index per frame and
-			// 28 per packet of sound; a file that needs more takes the second pass.
-			const seconds = (o.frames * o.fps.den) / o.fps.num;
-			const room = 16_384 + 44 * o.frames + (sound ? Math.ceil(seconds * 100) * 28 : 0);
-			return mux(['-moov_size', String(room)]).catch((e) => {
-				if (ctx.signal.aborted) throw e;
-				return mux(['-movflags', '+faststart']);
-			});
-		});
+		ctx.log(`ffmpeg ${commandLine(args)}`);
+		await report.time('join', () => this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild }));
 		const joined = await report.time('frameCheck', () => readSourceFrames(this.deps.ff, output, ctx.signal));
 		if (joined.times.length !== o.frames || !constantRate(joined.times, o.fps))
 			throw new JobError(
@@ -4157,6 +4177,46 @@ export class ExportService {
 				true,
 				{ expected: o.frames, actual: joined.times.length },
 			);
+	}
+
+	/**
+	 * Joins pieces and sound with this engine's own writer (mp4-join.ts). False = not files it can join: FFmpeg does
+	 * (WebM, sample descriptions that are not the same, a layout it does not read).
+	 */
+	private async joinFiles(
+		planned: PlannedExport,
+		pieces: readonly { file: string; crc: number | null }[],
+		output: string,
+		sound: string | null,
+		ctx: JobContext,
+	): Promise<boolean> {
+		const o = planned.output;
+		const ext = o.encoder?.container ?? 'mp4';
+		if (ext === 'webm') return false;
+		try {
+			// (sample descriptions of sound are not the same in the two: FFmpeg writes them for the container)
+			if (sound && (await isQuickTime(sound)) !== (ext === 'mov')) {
+				const file = join(await ctx.scratchDir(), `copied-sound.${ext}`);
+				const args = ['-i', sound, '-map', '0:a:0', '-c', 'copy', '-f', ext, file];
+				await this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild });
+				sound = file;
+			}
+			const frames = await joinPieces({ pieces, sound, fps: o.fps, output, signal: ctx.signal });
+			if (frames !== o.frames)
+				throw new JobError(
+					'FRAME_COUNT_MISMATCH',
+					`Expected ${o.frames} frames, the pieces have ${frames}`,
+					true,
+					{ expected: o.frames, actual: frames },
+				);
+			return true;
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code === 'ENOSPC')
+				throw new JobError('DISK_FULL', 'The disk is full joining the export', false);
+			if (!(e instanceof BoxError)) throw e;
+			ctx.log(`joining with ffmpeg: ${e.message}`);
+			return false;
+		}
 	}
 
 	/**
