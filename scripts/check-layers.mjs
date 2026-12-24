@@ -117,6 +117,20 @@ const LAYERS = {
 		forbid: [...BROWSER_LAYER, 'react', 'uiLibs', 'tailwind', 'remotion', 'anime'],
 		note: 'pure: no DOM, no Node, no pixels',
 	},
+	// The Program monitor's picture (docs/wp-notes/preview-engine.md): frame programs drawn in a worker with WebGL2.
+	'packages/preview': {
+		name: '@jasper/preview',
+		deps: [
+			'@jasper/api',
+			'@jasper/expressions',
+			'@jasper/frame-program',
+			'@jasper/project',
+			'@jasper/raster',
+		],
+		testDeps: ['@jasper/testkit'],
+		forbid: [...BROWSER_LAYER, 'react', 'uiLibs', 'tailwind', 'remotion', 'anime'],
+		note: 'browser only: worker, WebGL2, WebCodecs; no UI, no Remotion',
+	},
 	'packages/api': {
 		name: '@jasper/api',
 		deps: ['@jasper/project'],
@@ -177,6 +191,7 @@ const LAYERS = {
 			'@jasper/expressions',
 			'@jasper/interchange',
 			'@jasper/mg-templates',
+			'@jasper/preview',
 			'@jasper/project',
 			'@jasper/raster',
 			'@jasper/session',

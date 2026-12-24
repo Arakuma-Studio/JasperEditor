@@ -56,6 +56,11 @@ export type RenderOptions = {
 		video: { start: number; frames: number; url: string }[];
 		audio: { start: number; frames: number; url: string }[];
 	};
+	/**
+	 * preview engine (preview only): frames [start, end) whose picture something else draws over this composition
+	 * (`@jasper/preview`): layers that lie wholly inside are not mounted. Sound plays as ever.
+	 */
+	drawnElsewhere?: readonly { start: number; end: number }[];
 };
 
 export type SequenceCompositionProps = { doc: RenderDoc; options: RenderOptions };

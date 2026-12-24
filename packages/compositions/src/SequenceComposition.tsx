@@ -1312,8 +1312,11 @@ export function SequenceComposition({ doc: raw, options }: SequenceCompositionPr
 	const offset = doc.range.start;
 	// previews: rendered segments play from their files; covered live layers are not mounted.
 	const previewed = useMemo(
-		() => applyPreviews(doc, options.isPreview ? options.previews : undefined),
-		[doc, options.isPreview, options.previews],
+		() =>
+			options.isPreview
+				? applyPreviews(doc, options.previews, options.drawnElsewhere)
+				: applyPreviews(doc, undefined),
+		[doc, options.isPreview, options.previews, options.drawnElsewhere],
 	);
 	const live = previewed.doc;
 	// Audio clips are premounted like media (decoder warm-up) and at least by their lead: the graph's read-ahead plus

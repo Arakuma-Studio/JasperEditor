@@ -289,6 +289,9 @@ importers:
       '@jasper/mg-templates':
         specifier: workspace:*
         version: link:../../packages/mg-templates
+      '@jasper/preview':
+        specifier: workspace:*
+        version: link:../../packages/preview
       '@jasper/project':
         specifier: workspace:*
         version: link:../../packages/project
@@ -574,6 +577,31 @@ importers:
       remotion:
         specifier: 4.0.499
         version: 4.0.499(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
+
+  packages/preview:
+    dependencies:
+      '@jasper/api':
+        specifier: workspace:*
+        version: link:../api
+      '@jasper/expressions':
+        specifier: workspace:*
+        version: link:../expressions
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../frame-program
+      '@jasper/project':
+        specifier: workspace:*
+        version: link:../project
+      '@jasper/raster':
+        specifier: workspace:*
+        version: link:../raster
+      mediabunny:
+        specifier: 1.50.8
+        version: 1.50.8
+    devDependencies:
+      '@jasper/testkit':
+        specifier: workspace:*
+        version: link:../testkit
 
   packages/project:
     dependencies:

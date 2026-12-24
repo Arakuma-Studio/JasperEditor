@@ -79,8 +79,19 @@ type DriverOptions = {
 	 * plays again once the graph has prepared a primed start (`whenPaused`, `afterSeek`), so the audio after the seek
 	 * starts on its first sample (the picture holds that long, as on Play).
 	 */
+	picture?: PictureFollower;
 	audio?(): { whenPaused(): Promise<void>; afterSeek(): Promise<void>; startWaiting?: boolean } | null;
 };
+
+/** Draws the picture beside the Player (the preview engine): told where the Player is. */
+export interface PictureFollower {
+	/** The Player plays and is at `frame` now. */
+	playing(frame: number, rate: number): void;
+	/** The Player stands at `frame`, for as long as it takes. */
+	holding(frame: number): void;
+	/** The playhead moves by itself or by hand. */
+	seeking(frame: number): void;
+}
 
 type DriverMode = 'idle' | 'native' | 'stepping';
 
@@ -140,6 +151,7 @@ export class PlaybackDriver implements PlayerController {
 			for (const [n, cb] of this.events) player.addEventListener(n, cb);
 			const s = this.opts.transport.getState();
 			player.seekTo(s.frame);
+			this.opts.picture?.holding(s.frame);
 			this.lastReported = s.frame;
 			if (s.playing) this.start();
 		}
@@ -158,6 +170,7 @@ export class PlaybackDriver implements PlayerController {
 			this.restart(frame);
 			return;
 		}
+		this.opts.picture?.seeking(frame);
 		this.player?.seekTo(frame);
 	}
 
@@ -176,15 +189,22 @@ export class PlaybackDriver implements PlayerController {
 		}
 		const audio = this.opts.audio?.() ?? null;
 		if (!audio) {
-			if (frame !== undefined) p.seekTo(frame);
+			if (frame !== undefined) {
+				this.opts.picture?.holding(frame);
+				p.seekTo(frame);
+			}
 			return;
 		}
 		if (this.restarting) {
 			// one restart at a time: the latest target wins
-			if (frame !== undefined) this.restarting.frame = frame;
+			if (frame !== undefined) {
+				this.restarting.frame = frame;
+				this.opts.picture?.holding(frame);
+			}
 			return;
 		}
 		this.restarting = { frame: frame ?? null };
+		this.opts.picture?.holding(frame ?? p.getCurrentFrame());
 		this.clearWatchdog();
 		p.pause();
 		const live = () =>
@@ -261,8 +281,10 @@ export class PlaybackDriver implements PlayerController {
 		this.returnTo = null;
 		this.clearWatchdog();
 		this.stopStepping();
+		const was = this.mode;
 		this.mode = 'idle';
 		this.player?.pause();
+		if (was !== 'idle') this.opts.picture?.holding(this.opts.transport.getState().frame);
 	}
 
 	setPlaybackRate(rate: number): void {
@@ -393,6 +415,7 @@ export class PlaybackDriver implements PlayerController {
 		}
 		this.lastReported = frame;
 		t.reportFrame(frame);
+		this.opts.picture?.seeking(frame);
 		if (stop || now - this.lastSeekAt >= 1000 / SEEK_HZ) {
 			this.lastSeekAt = now;
 			this.player?.seekTo(frame);
@@ -423,6 +446,7 @@ export class PlaybackDriver implements PlayerController {
 		}
 		this.lastFrameAt = now;
 		const frame = (e.detail as { frame: number }).frame;
+		if (!this.restarting) this.opts.picture?.playing(frame, this.rate);
 		const t = this.opts.transport;
 		if (this.stopAt !== null && frame >= this.stopAt - 1) {
 			const at = this.returnTo ?? this.stopAt - 1;
@@ -477,6 +501,7 @@ export class PlaybackDriver implements PlayerController {
 	private readonly onWaiting: Listener = () => {
 		if (!this.buffering && this.mode === 'native') this.bufferingSince = performance.now();
 		this.buffering = true;
+		if (this.mode === 'native' && this.player) this.opts.picture?.holding(this.player.getCurrentFrame());
 		this.opts.onBuffering?.(true);
 	};
 	private readonly onResume: Listener = () => {

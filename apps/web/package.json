@@ -24,6 +24,7 @@
     "@jasper/engine-client": "workspace:*",
     "@jasper/expressions": "workspace:*",
     "@jasper/mg-templates": "workspace:*",
+    "@jasper/preview": "workspace:*",
     "@jasper/project": "workspace:*",
     "@jasper/raster": "workspace:*",
     "@jasper/session": "workspace:*",
