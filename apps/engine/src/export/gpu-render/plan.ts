@@ -1,12 +1,10 @@
 // The frame programs of a piece of a sequence as messages for jasper-render (docs/wp-notes/gpu-render.md). Runs on a
 // planning thread: it only gets what the piece draws, measures its texts through the engine's rasteriser, and answers
 // with bytes the engine passes on, or with what no frame program can draw.
-import { readFile } from 'node:fs/promises';
 import { bindSnapshotExpressions, textSelectorExpressionHost } from '@jasper/expressions';
 import {
 	type BakePlanner,
 	type BakeRequest,
-	type PlanAssets,
 	prepareRange,
 	RangeWriter,
 	type Refusal,
@@ -15,19 +13,17 @@ import {
 import {
 	canonicalJson,
 	hash128,
-	isOcioBundle,
-	type Lut,
 	type MediaHandle,
-	OcioConfig,
-	parseLutFile,
 	type RenderSnapshot,
 	type RenderVisualClip,
 } from '@jasper/project';
 import { isDrawnMedia, type Measured, RasterRefusal, rasterPicture, type Scene } from '@jasper/raster';
 import { expandBake, planRaster } from '../../raster/planner.ts';
 import type { FontFiles } from '../../raster/process.ts';
-import type { FrameBake } from '../../web-capture/baked.ts';
+import type { Picture, Refused } from '../../raster/service.ts';
+import type { BakedMessage, FrameBake } from '../../web-capture/baked.ts';
 import type { CaptureRequest } from '../../web-capture/service.ts';
+import { Assets } from './assets.ts';
 import { KIND, message, withJob } from './protocol.ts';
 
 export type PlanRequest = {
@@ -41,7 +37,7 @@ export type PlanRequest = {
 	frames: readonly { start: number; end: number }[] | readonly number[];
 	/** By media id. */
 	facts: Record<string, VideoFacts>;
-	/** Files of LUTs and OCIO configurations, by media id. */
+	/** Files the planner may read itself (colour tables, pictures, models, panoramas), by media id. */
 	assets: Record<string, string>;
 };
 
@@ -76,7 +72,25 @@ export type PlanHost = {
 	fonts(names: string[]): Promise<{ files: FontFiles; ids: Record<string, string> }>;
 	/** The name in scenes of the file of a vector picture; null = it is offline. */
 	drawnFile(media: MediaHandle): Promise<string | null>;
+	/** Frames of animations as the SVGs jasper-raster draws. */
+	plainScenes(scenes: Scene[]): Promise<(Scene | Refused)[]>;
+	/** Pictures of a request only the engine can draw, in a file jasper-render reads. */
+	storedBake(bake: BakeRequest): Promise<BakedMessage | Refused>;
+	/** One picture of a request, premultiplied; null = it cannot be drawn. */
+	bakePicture(o: { bake: BakeRequest; index: number }): Promise<Picture | null>;
+	/** A picture file, or its bytes, as straight RGBA no longer than `side`; null = it cannot be read. */
+	decodePicture(o: { from: string | Uint8Array; side: number }): Promise<Picture | null>;
 };
+
+export const HOST_CALLS = [
+	'measure',
+	'fonts',
+	'drawnFile',
+	'plainScenes',
+	'storedBake',
+	'bakePicture',
+	'decodePicture',
+] as const satisfies readonly (keyof PlanHost)[];
 
 /** Refusals named in an answer. */
 const NAMED = 100;
@@ -127,39 +141,9 @@ function pageOf(clip: RenderVisualClip, fps: { num: number; den: number }): Page
 	};
 }
 
-type ColorAsset = { lut: Lut } | { config: OcioConfig } | null;
-const parsed = new Map<string, Promise<ColorAsset>>();
-function colorAsset(path: string): Promise<ColorAsset> {
-	let p = parsed.get(path);
-	if (!p) {
-		p = readFile(path, 'utf8')
-			.then((text): ColorAsset => {
-				if (!text.trimStart().startsWith('{')) return { lut: parseLutFile(text, null) };
-				const json = JSON.parse(text) as unknown;
-				return isOcioBundle(json) ? { config: OcioConfig.fromBundle(json) } : null;
-			})
-			.catch(() => null);
-		// (engine-store files never change under their name)
-		if (parsed.size > 64) parsed.clear();
-		parsed.set(path, p);
-	}
-	return p;
-}
-
-async function loadAssets(files: Record<string, string>): Promise<PlanAssets> {
-	const got = new Map(
-		await Promise.all(Object.entries(files).map(async ([id, f]) => [id, await colorAsset(f)] as const)),
-	);
-	return {
-		lut: (id) => {
-			const a = got.get(id);
-			return a && 'lut' in a ? a.lut : null;
-		},
-		colorConfig: (id) => {
-			const a = got.get(id);
-			return a && 'config' in a ? a.config : null;
-		},
-	};
+function whole<T>(x: T | Refused): T {
+	if (x && typeof x === 'object' && 'refused' in x) throw new RasterRefusal(x.refused.code, x.refused.detail);
+	return x as T;
 }
 
 export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanResult> {
@@ -168,35 +152,30 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 	const ids: Record<string, string> = {};
 	const fontId = (name: string) => ids[name] ?? null;
 	const measure = measurer(host);
-	const [raster, assets] = await Promise.all([
-		planRaster(snapshot, {
-			picture: (clip, doc) =>
-				rasterPicture(clip, {
-					fonts: doc.fonts,
-					fps: doc.settings.fps,
-					frame: { width: doc.settings.width, height: doc.settings.height },
-					measure,
-					media: async (id) => {
-						const handle = doc.media[id];
-						if (!handle || !isDrawnMedia(handle)) return null;
-						// (jasper-raster draws them with helpers of the engine, which jasper-render does not have)
-						if (handle.lottie || handle.vector?.format === 'pdf')
-							throw new RasterRefusal('unsupported-kind', handle.lottie ? 'Lottie animations' : 'PDF pages');
-						return { handle, file: await host.drawnFile(handle) };
-					},
-					expressions: (id) => (doc.expressions ? textSelectorExpressionHost(doc.expressions, id) : null),
-				}),
-			fonts: {
-				load: async (names) => {
-					const f = await host.fonts([...names]);
-					Object.assign(ids, f.ids);
-					return f.files;
+	const assets = new Assets(req.assets, host);
+	const raster = await planRaster(snapshot, {
+		picture: (clip, doc) =>
+			rasterPicture(clip, {
+				fonts: doc.fonts,
+				fps: doc.settings.fps,
+				frame: { width: doc.settings.width, height: doc.settings.height },
+				measure,
+				media: async (id) => {
+					const handle = doc.media[id];
+					if (!handle || !isDrawnMedia(handle)) return null;
+					return { handle, file: await host.drawnFile(handle) };
 				},
-				id: fontId,
+				expressions: (id) => (doc.expressions ? textSelectorExpressionHost(doc.expressions, id) : null),
+			}),
+		fonts: {
+			load: async (names) => {
+				const f = await host.fonts([...names]);
+				Object.assign(ids, f.ids);
+				return f.files;
 			},
-		}),
-		loadAssets(req.assets),
-	]);
+			id: fontId,
+		},
+	});
 	const bakes: BakePlanner = {
 		...raster,
 		picture(clip) {
@@ -212,18 +191,31 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 		distinct: (payload, frames) =>
 			(payload as { source?: unknown }).source ? frames.map((_, i) => i) : raster.distinct!(payload, frames),
 	};
+	/** What jasper-render draws a request from. What only helpers of the engine read is turned into something it knows. */
+	const scenesOf = async (b: BakeRequest): Promise<Uint8Array> => {
+		const e = expandBake(b, fontId);
+		const types = new Set(e.pictures.map((p) => p.scene.type));
+		if (types.has('pdf')) return message(KIND.stored, whole(await host.storedBake(b)));
+		if (types.has('lottie')) {
+			const plain = await host.plainScenes(e.pictures.map((p) => p.scene));
+			e.pictures = e.pictures.map((p, i) => ({ ...p, scene: whole(plain[i]!) }));
+		}
+		return message(KIND.scenes, { key: b.key, ...e });
+	};
 	const single = typeof req.frames[0] === 'number' ? (req.frames as readonly number[]) : null;
 	const pieces = single
 		? [...new Set(single)].sort((a, b) => a - b).map((n) => ({ start: n, end: n + 1 }))
 		: (req.frames as readonly { start: number; end: number }[]);
-	const range = prepareRange(snapshot, {
-		start: pieces[0]!.start,
-		end: pieces.at(-1)!.end,
-		scale: req.scale,
-		facts: (id) => req.facts[id] ?? null,
-		bakes,
-		assets,
-	});
+	const range = await assets.settled(() =>
+		prepareRange(snapshot, {
+			start: pieces[0]!.start,
+			end: pieces.at(-1)!.end,
+			scale: req.scale,
+			facts: (id) => req.facts[id] ?? null,
+			bakes,
+			assets: assets.forPlanner,
+		}),
+	);
 	const writer = new RangeWriter(range.tables);
 	const head = writer.head(range.header);
 	const out: Uint8Array[] = [];
@@ -238,7 +230,8 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 	for (const { start, end } of pieces) {
 		const mine: Uint8Array[] = [];
 		const before = refusedFrames.length;
-		const records = Array.from({ length: end - start }, (_, i) => range.frame(start + i));
+		const records: ReturnType<typeof range.frame>[] = [];
+		for (let n = start; n < end; n++) records.push(await assets.settled(() => range.frame(n)));
 		for (const f of records) {
 			if (!f.unsupported.length) continue;
 			refusedFrames.push(f.frame);
@@ -253,7 +246,7 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 		for (; told < range.tables.bakes.length; told++) {
 			const b = range.tables.bakes[told]! as BakeRequest;
 			if (b.producer === 'html') pages.push({ bake: b, page: b.payload as PageBake['page'] });
-			else mine.push(message(KIND.scenes, { key: b.key, ...expandBake(b, fontId) }));
+			else mine.push(await scenesOf(b));
 		}
 		for (const f of records) {
 			// (single pictures are written one by one: an equal one is drawn once)

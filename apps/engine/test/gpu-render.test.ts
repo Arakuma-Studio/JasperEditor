@@ -1,6 +1,7 @@
 // Exports and stills through jasper-render (docs/wp-notes/gpu-render.md), on OpenGL in software: the same picture and
 // tags as today's path, a clip it refuses drawn by that path within the same file, a still, and a renderer that dies.
 import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ExportResultSchema } from '@jasper/api';
 import { compareVideos } from '@jasper/testkit/oracle';
@@ -17,6 +18,7 @@ import {
 	ROOT,
 	register,
 	type TestApp,
+	tempAppdir,
 } from './helpers.ts';
 
 const built = resolveNativeBinary('render').path !== null && resolveNativeBinary('raster').path !== null;
@@ -133,6 +135,57 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 			}),
 		]);
 		same(old.file, gpu.file, old.result.frames!, 0.99);
+	});
+
+	it('drawings, pages, animations, and the models, panoramas and letters of a 3D scene', async () => {
+		const dir = tempAppdir();
+		const file = (name: string, bytes: string | Buffer) => {
+			writeFileSync(join(dir, name), bytes);
+			return join(dir, name);
+		};
+		const flat = new DocBuilder('hd-1080p-30');
+		for (const [i, name] of ['imports-logo.svg', 'imports-doc.pdf', 'imports-anim.json'].entries())
+			flat.tx([
+				{
+					type: 'clip.place',
+					source: { mediaId: flat.addMedia(await register(app, fixture(name))) },
+					at: i * 10,
+					tracks: { video: 'V1' },
+					sourceRange: { in: { sourceFrames: 0 }, out: { sourceFrames: 10 } },
+				},
+			]);
+		const deep = new DocBuilder('hd-1080p-30');
+		const obj = file('tri.obj', 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n');
+		const model = deep.addMedia(await register(app, obj));
+		const head = '#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n';
+		const sky = file('sky.hdr', Buffer.concat([Buffer.from(head), Buffer.alloc(4 * 2 * 4, 128)]));
+		const environmentMediaId = deep.addMedia(await register(app, sky));
+		const { refs } = deep.tx([
+			{ type: 'sequence.set3dRenderer', renderer: 'advanced' },
+			{ type: 'clip.place', source: { mediaId: model }, at: 0, tracks: { video: 'V1' } },
+			{ type: 'clip.addText', at: 0, duration: 10, track: 'V2', content: { text: 'GOLD' }, ref: '$t' },
+			{ type: 'clip.set3d', clipIds: ['$t'], enabled: true },
+			{ type: 'clip.addLight', at: 0, duration: 10, lightType: 'environment', environmentMediaId },
+		]);
+		deep.tx([
+			{ type: 'threeD.setGeometry', clipIds: [refs.$t!], extrusionDepth: 40 },
+			{ type: 'threeD.setSurface', clipIds: [refs.$t!], preset: 'gold' },
+		]);
+		const cells = [
+			...[5, 15, 21, 29].map((frame) => ({ document: 0, sequenceId: flat.seqId, frame })),
+			{ document: 1, sequenceId: deep.seqId, frame: 5 },
+		];
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/stills/sheet',
+			headers: JSON_H,
+			payload: { documents: [flat.envelope(), deep.envelope()], cells, width: 640 },
+		});
+		expect(r.statusCode, r.body).toBeLessThan(300);
+		const done = await coreServices(app).queue.wait(r.json().id as string);
+		expect(done.result, JSON.stringify(done.error)).toMatchObject({
+			cells: cells.map(({ frame }, index) => ({ index, frame, renderPath: 'gpu' })),
+		});
 	});
 
 	it('a renderer that dies in the middle of an export is started again', async () => {

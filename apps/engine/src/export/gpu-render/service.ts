@@ -13,6 +13,7 @@ import { JobError } from '../../jobs/types.ts';
 import type { MediaRecord } from '../../media/registry.ts';
 import { clipsOf } from '../../raster/planner.ts';
 import type { RasterService } from '../../raster/service.ts';
+import type { Ffmpeg } from '../../tools/ffmpeg.ts';
 import { resolveNativeBinary } from '../../tools/native-binary.ts';
 import { type BakedMessage, bakeFrames } from '../../web-capture/baked.ts';
 import { WEB_CAPTURE_VERSION, type WebCaptureService } from '../../web-capture/service.ts';
@@ -20,6 +21,7 @@ import type { PlannedExport } from '../planner.ts';
 import { snapshotOfRanges } from '../range-renderer.ts';
 import { type GpuEncoder, type GpuState, gpuEncoder } from './eligible.ts';
 import { FILE_MEDIA, fileSnapshot } from './file-snapshot.ts';
+import { PlanPictures } from './pictures.ts';
 import type { PlanRequest, PlanResult } from './plan.ts';
 import { PlanPool } from './plan-pool.ts';
 import { RenderFailure, type RenderPicture, RenderProcess } from './process.ts';
@@ -48,7 +50,7 @@ type Drawing = Pick<PlannedExport, 'snapshot' | 'media' | 'document'>;
 type Options = {
 	raster: RasterService;
 	webCapture: WebCaptureService;
-	ffmpeg: string | null;
+	ff: Ffmpeg;
 	/** Finished text pictures (raster cache). */
 	rasterCache: string;
 	env: Record<string, string | undefined>;
@@ -69,16 +71,22 @@ export class GpuRenderService {
 	private drawing = 0;
 	private readonly waiting: (() => void)[] = [];
 	private readonly plans: PlanPool;
+	private readonly pictures: PlanPictures;
 	private probe: Promise<GpuState> | null = null;
 	private last: GpuState = { ready: false, reason: 'the GPU renderer has not started yet' };
 	private identity: string | null = null;
 
 	constructor(private readonly o: Options) {
+		this.pictures = new PlanPictures(o.raster, o.ff);
 		this.plans = new PlanPool(
 			{
 				measure: (items) => Promise.all(items.map((i) => o.raster.size(i.scene, i.pieces))),
 				fonts: (names) => o.raster.fontFiles(names),
 				drawnFile: (media) => o.raster.drawnFile(media),
+				plainScenes: (scenes) => o.raster.drawable(scenes),
+				storedBake: (bake) => this.pictures.stored(bake),
+				bakePicture: (of) => this.pictures.one(of),
+				decodePicture: (of) => this.pictures.decode(of),
 			},
 			LANES,
 			o.env,
@@ -108,7 +116,8 @@ export class GpuRenderService {
 		if (render.path === null) return no(render.reason);
 		const raster = this.o.raster.unavailable();
 		if (raster) return no(raster);
-		if (!this.o.ffmpeg) return no('ffmpeg is not available');
+		const { ffmpeg } = this.o.ff.bins;
+		if (!ffmpeg) return no('ffmpeg is not available');
 		try {
 			// Any OpenGL device: for tests, and for machines without NVIDIA once they are measured.
 			const device = this.o.env.JASPER_GPU_RENDER;
@@ -123,7 +132,7 @@ export class GpuRenderService {
 						...['--device', forced ?? 'nvidia', '--workers', String(workers)],
 						...['--memory', this.memory(memory), '--gpu-lanes', String(decoders)],
 					],
-					env: { JASPER_FFMPEG: this.o.ffmpeg! },
+					env: { JASPER_FFMPEG: ffmpeg },
 					...(this.o.log ? { log: this.o.log } : {}),
 				});
 				return this.process;
@@ -506,6 +515,7 @@ export class GpuRenderService {
 
 	close(): void {
 		this.plans.close();
+		this.pictures.close();
 		this.process?.close();
 	}
 }
@@ -564,7 +574,7 @@ function portable(snapshot: RenderSnapshot): RenderSnapshot {
 
 type MediaFacts = {
 	facts: Record<string, VideoFacts>;
-	/** Colour tables and configurations. */
+	/** What the planner may read itself. */
 	assets: Record<string, string>;
 	files: Record<string, string>;
 };
@@ -576,7 +586,7 @@ function factsOf(p: Drawing): MediaFacts {
 		for (const [id, m] of Object.entries(p.media)) {
 			f.files[id] = m.path;
 			const kind = p.document.media[id]?.kind;
-			if (kind === 'lut' || kind === 'color-config') f.assets[id] = m.path;
+			if (kind !== 'video' && kind !== 'audio') f.assets[id] = m.path;
 			const v = videoFacts(m.record);
 			if (v) f.facts[id] = v;
 		}

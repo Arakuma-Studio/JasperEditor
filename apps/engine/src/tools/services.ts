@@ -279,7 +279,7 @@ export async function createCoreServices(
 	const gpu = new GpuRenderService({
 		raster,
 		webCapture,
-		ffmpeg: bins.ffmpeg,
+		ff: ffmpeg,
 		rasterCache: join(paths.cacheDir, 'raster'),
 		env,
 		log: (l) => opts.log?.(`[gpu] ${l}`),
