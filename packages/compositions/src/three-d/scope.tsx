@@ -8,6 +8,7 @@
 // - Where the scope cannot run (no WebGL2 / lost context, no HTML-in-Canvas: a Player in a browser without the flag),
 //   3D layers draw themselves through their 3D homography (CSS matrix3d: no depth sort across layers, no lights,
 //   shadows or depth of field) with a chip saying so; renders fail with WEBGL_UNAVAILABLE / THREE_D_UNSUPPORTED.
+import { memberPlane, sceneLightsAt } from '@jasper/frame-program';
 import {
 	ADVANCED_MAX_LIGHTS,
 	ADVANCED_MAX_SHADOW_TILES,
@@ -21,7 +22,6 @@ import {
 	clipContentTime,
 	dissolveSeed,
 	invertMat3,
-	type LightState,
 	layerMapOf,
 	layerSurfacesAt,
 	layerWorldMatrix,
@@ -38,7 +38,6 @@ import {
 	type RenderSnapshot,
 	type RenderVisualClip,
 	type ResolvedLayerProps,
-	resolveCachedLayerProps,
 	runBottomTracks,
 	runs3d,
 	type SurfaceState,
@@ -229,28 +228,6 @@ export function useScene3DTap(clipId: string, frame: number): LayerTap | null {
 	const run = ctx.runsAt(frame).find((r) => r.members.includes(clipId));
 	if (!run) return null;
 	return ctx.hubOf(run.bottomTrack)?.tap(clipId, frame) ?? null;
-}
-
-/** Lights of the scene at a frame (none in Draft 3D previews). */
-export function sceneLightsAt(
-	doc: Pick<RenderSnapshot, 'settings' | 'scene3d'>,
-	frame: number,
-	draft: boolean,
-): LightState[] {
-	return draft ? [] : lightsAt(doc.scene3d, frame, doc.settings.fps);
-}
-
-/** World matrix and layer → picture map of a run member at a frame. */
-export function memberPlane(
-	clip: RenderVisualClip,
-	frame: number,
-	fps: RenderSnapshot['settings']['fps'],
-	camera: CameraState,
-): { world: number[]; props: ResolvedLayerProps; contentTime: number } {
-	const t = clipContentTime(clip, frame, fps);
-	const props = resolveCachedLayerProps(clip, t);
-	const world = layerWorldMatrix(clip, t, { cameraEye: camera.eye });
-	return { world, props, contentTime: t };
 }
 
 /**

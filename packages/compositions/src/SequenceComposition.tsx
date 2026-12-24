@@ -25,6 +25,7 @@
 // `BlendScope` (fx/composite.tsx): the composite below is captured and the track's layers are composited onto it on
 // the GPU at the frames where such a layer is drawn (its clips and GPU transition stages hand over their pictures).
 
+import { pictureLocalFrame, transitionFallbackFactor, transitionProgressAt } from '@jasper/frame-program';
 import {
 	clipContentTime,
 	clipPictureTime,
@@ -124,8 +125,6 @@ import {
 	type TransitionSideEntry,
 	TransitionSidesContext,
 	TransitionStage,
-	transitionFallbackFactor,
-	transitionProgressAt,
 	transitionRunMode,
 } from './fx/transition.tsx';
 import { AdjustmentScope, cssExactAdjustment, FlatAdjustment } from './layers/AdjustmentScope.tsx';
@@ -453,38 +452,6 @@ const ClipLayer = memo(function ClipLayer({
 		);
 	return view;
 });
-
-/**
- * edit-structure: the clip-local frame whose picture a clip shows at `localFrame` — the held frame of a frame hold
- * (rounded to the frame grid), or the edge frame inside freeze-frame transition handles; else `localFrame`.
- */
-function pictureLocalFrame(
-	clip: Pick<
-		RenderVisualClip,
-		| 'start'
-		| 'duration'
-		| 'sourceIn'
-		| 'speed'
-		| 'frameHold'
-		| 'headHandle'
-		| 'tailHandle'
-		| 'freezeHead'
-		| 'freezeTail'
-	>,
-	localFrame: number,
-	fps: { num: number; den: number },
-): number {
-	if (clip.frameHold) {
-		const step = flicksPerFrame(fps) * clip.speed.rate;
-		const i = Math.round((clip.frameHold.flicks - clip.sourceIn) / step);
-		return clip.speed.reverse ? clip.duration - 1 - i : i;
-	}
-	const firstReal = -(clip.headHandle ?? 0) + (clip.freezeHead ?? 0);
-	if (clip.freezeHead && localFrame < firstReal) return firstReal;
-	const lastReal = clip.duration + (clip.tailHandle ?? 0) - (clip.freezeTail ?? 0) - 1;
-	if (clip.freezeTail && localFrame > lastReal) return lastReal;
-	return localFrame;
-}
 
 /**
  * The video tracks of a render doc, bottom → top, with their background (S01:RND-005): used for the sequence and,

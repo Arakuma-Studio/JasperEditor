@@ -7,15 +7,8 @@
 //   mix(original, effected, coverage) (Premiere's per-effect masks).
 // Mask geometry arrives as resolved masks (normalised layer coordinates) + the layer box in the chain canvas; the
 // prepared/packed data is cached by content key, and the float data texture is uploaded only when it changes.
-import {
-	boxToCanvas,
-	MASK_DATA_WIDTH,
-	MASK_FRAGMENT_SHADER,
-	type MaskPack,
-	packMasks,
-	prepareMasks,
-	type ResolvedMask,
-} from '@jasper/project';
+import { type FxMaskGeometry, packedMasks } from '@jasper/frame-program';
+import { MASK_DATA_WIDTH, MASK_FRAGMENT_SHADER, type MaskPack } from '@jasper/project';
 import { createEffect, type EffectDescriptor } from 'remotion';
 import { blit, compileShader, ensureCanvas, type FxHost, fxHost, texture2d, upload } from './host.ts';
 
@@ -143,41 +136,6 @@ export function runMaskPass(
 	gl.activeTexture(gl.TEXTURE0);
 	if (gl.isContextLost()) throw new Error('WEBGL_UNAVAILABLE: the fx GPU context was lost while drawing');
 	blit(h, out, W, H);
-}
-
-export type FxMaskGeometry = {
-	masks: readonly ResolvedMask[];
-	/** The layer box inside the chain canvas (canvas px). */
-	box: { x: number; y: number; w: number; h: number };
-	/** Canvas px per layer px. */
-	pxScale: number;
-};
-
-const PACK_CACHE_LIMIT = 32;
-const packCache = new Map<string, MaskPack | null>();
-
-/** Identity of a mask geometry on a canvas (the descriptor key and the pack cache key). */
-export function maskGeometryKey(g: FxMaskGeometry, width: number, height: number): string {
-	return `${width}x${height}|${g.box.x},${g.box.y},${g.box.w},${g.box.h}|${g.pxScale}|${JSON.stringify(g.masks)}`;
-}
-
-/** The packed masks of a geometry on a `width × height` canvas (null: no active mask), cached. */
-export function packedMasks(
-	g: FxMaskGeometry,
-	width: number,
-	height: number,
-): { pack: MaskPack | null; key: string } {
-	const key = maskGeometryKey(g, width, height);
-	if (packCache.has(key)) {
-		const v = packCache.get(key)!;
-		packCache.delete(key);
-		packCache.set(key, v);
-		return { pack: v, key };
-	}
-	const pack = packMasks(prepareMasks(g.masks, boxToCanvas(g.box), g.pxScale), width, height);
-	packCache.set(key, pack);
-	while (packCache.size > PACK_CACHE_LIMIT) packCache.delete(packCache.keys().next().value!);
-	return { pack, key };
 }
 
 const ctx2d = (c: HTMLCanvasElement) => {

@@ -253,7 +253,7 @@ engine-client  → api                             (fetch + ReadableStream; runs
 session        → project, api, engine-client, zustand, zod; react only in src/react (the ./react subpath)
 ui             → react, radix-ui, lucide-react, @fontsource; project (labels, timecode helpers)
 motion         → animejs, remotion, project, mg-templates; react as peer   (only compositions imports it)
-compositions   → remotion, @remotion/*, project, mg-templates, motion, audio-dsp, audio-fx, expressions   (NO session, ui, engine-client, tailwind)
+compositions   → remotion, @remotion/*, project, frame-program, mg-templates, motion, audio-dsp, audio-fx, expressions   (NO session, ui, engine-client, tailwind)
 config         → node built-ins
 web            → api, audio-dsp, audio-fx, compositions, engine-client, expressions, mg-templates, project, session, ui (NOT config, motion, apps/*;
                  no Node built-ins except the `node` script src/pwa/generate-icons.mjs; interchange may be used, today only by tests)

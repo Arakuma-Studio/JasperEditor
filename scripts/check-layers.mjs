@@ -141,6 +141,7 @@ const LAYERS = {
 		name: '@jasper/compositions',
 		deps: [
 			'@jasper/project',
+			'@jasper/frame-program',
 			'@jasper/mg-templates',
 			'@jasper/motion',
 			'@jasper/audio-dsp',

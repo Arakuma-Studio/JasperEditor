@@ -1,5 +1,7 @@
 // GPU shader-effect runtime of @jasper/compositions (wave-1 fx framework; specs and planning live in
 // @jasper/project registry/fx, authoring guide docs/wp-notes/fx-shader-framework.md).
+
+export { transitionFallbackFactor, transitionParamsAt, transitionProgressAt } from '@jasper/frame-program';
 export {
 	type FxLutParams,
 	type FxShaderParams,
@@ -40,8 +42,5 @@ export {
 	type TransitionSideEntry,
 	TransitionSidesContext,
 	TransitionStage,
-	transitionFallbackFactor,
-	transitionParamsAt,
-	transitionProgressAt,
 	transitionRunMode,
 } from './transition.tsx';
