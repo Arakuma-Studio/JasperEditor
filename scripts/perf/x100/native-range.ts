@@ -139,10 +139,10 @@ const capture =
 		: null;
 /** What to capture for a requested picture; null = not a page. */
 const pageOf = (clip: RenderVisualClip | undefined): Omit<CaptureRequest, 'spans'> | null => {
-	const c = clip?.source.composition;
+	const c = clip && 'composition' in clip.source ? clip.source.composition : null;
 	if (!c?.bundle || !c.info || !bundles) return null;
 	const dir = join(bundles, c.bundle.hash);
-	const fps = doc.fps.num / doc.fps.den;
+	const fps = range.header.fps.num / range.header.fps.den;
 	return {
 		source: c.bundle.html
 			? { kind: 'html', dir, contentHash: c.bundle.hash, ...c.bundle.html }
@@ -154,7 +154,7 @@ const pageOf = (clip: RenderVisualClip | undefined): Omit<CaptureRequest, 'spans
 					inputProps: c.props,
 				},
 		...c.canvas,
-		fps: doc.fps,
+		fps: range.header.fps,
 		frameCount: Math.max(1, Math.round((c.info.durationInFrames * fps) / c.info.fps)),
 	};
 };
