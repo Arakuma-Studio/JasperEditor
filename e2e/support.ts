@@ -360,6 +360,16 @@ export async function expectNotCoveredByToasts(page: Page, target: Locator): Pro
 	}
 }
 
+/**
+ * Turns the GPU preview engine off, as Program's settings menu does: the browser then draws text and captions as elements
+ * a test can measure, which the engine's canvas has none of.
+ */
+export async function drawInBrowser(page: Page): Promise<void> {
+	await page.evaluate(() => localStorage.setItem('jasper.preview-engine.v1', 'off'));
+	await page.reload();
+	await expect(page.getByTestId('program-player-wrapper')).toBeVisible({ timeout: 30_000 });
+}
+
 export async function exportViaUi(
 	page: Page,
 	request: APIRequestContext,
@@ -379,7 +389,10 @@ export async function exportViaUi(
 	await page.getByTestId('export-engine').selectOption(opts.engine);
 	await page.getByTestId('export-filename').fill(opts.fileName);
 	const planPath = page.getByTestId('plan-path');
-	await expect(planPath).toContainText(opts.expectPath, { timeout: 30_000 });
+	// (with an NVIDIA card `auto` draws nearly everything there; `expectPath` is the path of a machine without one)
+	const path =
+		opts.engine === 'auto' ? new RegExp(`GPU renderer|${opts.expectPath.source}`, 'i') : opts.expectPath;
+	await expect(planPath).toContainText(path, { timeout: 30_000 });
 	const before = new Set(
 		JobListResponseSchema.parse(await (await request.get('/api/jobs')).json()).jobs.map((j) => j.id),
 	);

@@ -98,8 +98,8 @@ test('the export writes 10-bit PQ ProRes with HDR tags and mastering metadata', 
 	await page.getByTestId('export-bit-depth').selectOption('auto');
 	await page.getByTestId('export-maxcll').fill('203');
 	await page.getByTestId('export-filename').fill('pq.mov');
-	// Linear-light blending is drawn by the GPU compositor: the native path refuses it.
-	await expect(page.getByTestId('plan-path')).toContainText(/remotion/i, { timeout: 30_000 });
+	// Linear-light blending is drawn by a GPU compositor: the native path refuses it.
+	await expect(page.getByTestId('plan-path')).toContainText(/remotion|GPU renderer/i, { timeout: 30_000 });
 	const before = new Set(
 		((await (await request.get('/api/jobs')).json()).jobs as { id: string }[]).map((j) => j.id),
 	);

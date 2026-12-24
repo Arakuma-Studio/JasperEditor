@@ -75,15 +75,37 @@ async function typeTool(fx = 0.5, fy = 0.5): Promise<void> {
 	await expect(input()).toBeFocused();
 }
 
-/** The screen centre of the drawn text of a clip. */
+/** The screen centre of the text of a clip, which stays where its Position puts it. */
 async function textCentre(id: string): Promise<{ x: number; y: number }> {
-	const b = await page
-		.getByTestId('program-player-wrapper')
-		.locator(`[data-clip-id="${id}"]`)
-		.first()
-		.boundingBox();
-	if (!b) throw new Error('not drawn');
-	return { x: b.x + b.width / 2, y: b.y + b.height / 2 };
+	const clip = (await clips(page)).find((c) => c.id === id) as unknown as {
+		transform: { position: { value: [number, number] } };
+	};
+	const [x, y] = clip.transform.position.value;
+	const picture = (await page.getByTestId('program-player-wrapper').boundingBox())!;
+	return { x: picture.x + (picture.width * x) / 1920, y: picture.y + (picture.height * y) / 1080 };
+}
+
+/** Mean absolute RGB difference of two PNG screenshots over a box (screen px, relative to the shot). */
+function boxDifference(a: Buffer, b: Buffer, box: { x: number; y: number; w: number; h: number }): number {
+	const crop = (png: Buffer) =>
+		execFileSync(
+			process.env.JASPER_FFMPEG ?? 'ffmpeg',
+			[
+				...['-v', 'error', '-i', 'pipe:0'],
+				...[
+					'-vf',
+					`crop=${Math.round(box.w)}:${Math.round(box.h)}:${Math.round(box.x)}:${Math.round(box.y)}`,
+				],
+				...['-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
+			],
+			{ input: png, maxBuffer: 64 << 20 },
+		);
+	const pa = crop(a);
+	const pb = crop(b);
+	expect(pa.length).toBe(pb.length);
+	let sum = 0;
+	for (let i = 0; i < pa.length; i++) sum += Math.abs(pa[i]! - pb[i]!);
+	return sum / pa.length;
 }
 
 const textClips = async () => (await clips(page)).filter((c) => c.kind === 'text');
@@ -208,6 +230,9 @@ test('double-click edits text under a look: the caret shows and the look draws w
 	const id = tx.refs.$t!;
 	const at = await textCentre(id);
 	await shot('look-before');
+	await query(page, 'playhead.set', { frame: 400 });
+	const empty = await viewport().screenshot({ animations: 'disabled' });
+	await query(page, 'playhead.set', { frame: 0 });
 	await page.mouse.dblclick(at.x, at.y);
 	await expect(input()).toBeFocused();
 	await expect(input()).toHaveAttribute('data-mode', 'ghost');
@@ -216,15 +241,17 @@ test('double-click edits text under a look: the caret shows and the look draws w
 	await page.keyboard.type('S!');
 	await expect(input()).toHaveAttribute('data-value', 'LOOKS!');
 	// The look draws the edit through the transient document, before anything is committed.
+	const vp = (await viewport().boundingBox())!;
+	const line = (await input().boundingBox())!;
+	const typed = {
+		x: line.x - vp.x + line.width * 0.7,
+		y: line.y - vp.y,
+		w: line.width * 0.25,
+		h: line.height,
+	};
 	await expect
-		.poll(async () =>
-			page
-				.getByTestId('program-player-wrapper')
-				.locator(`[data-clip-id="${id}"]`)
-				.first()
-				.evaluate((el) => el.getBoundingClientRect().width),
-		)
-		.toBeGreaterThan((await input().boundingBox())!.width * 0.5);
+		.poll(async () => boxDifference(empty, await viewport().screenshot({ animations: 'disabled' }), typed))
+		.toBeGreaterThan(10);
 	// The caret follows the text: after the last letter, across the height of the line.
 	await expect
 		.poll(async () => {
@@ -268,42 +295,16 @@ test('a word selected in place gets its own style, in the same undo step', async
 	await shot('run-under-look');
 });
 
-/** Mean absolute RGB difference of two PNG screenshots over a box (screen px, relative to the shot). */
-function boxDifference(a: Buffer, b: Buffer, box: { x: number; y: number; w: number; h: number }): number {
-	const crop = (png: Buffer) =>
-		execFileSync(
-			process.env.JASPER_FFMPEG ?? 'ffmpeg',
-			[
-				...['-v', 'error', '-i', 'pipe:0'],
-				...[
-					'-vf',
-					`crop=${Math.round(box.w)}:${Math.round(box.h)}:${Math.round(box.x)}:${Math.round(box.y)}`,
-				],
-				...['-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
-			],
-			{ input: png, maxBuffer: 64 << 20 },
-		);
-	const pa = crop(a);
-	const pb = crop(b);
-	expect(pa.length).toBe(pb.length);
-	let sum = 0;
-	for (let i = 0; i < pa.length; i++) sum += Math.abs(pa[i]! - pb[i]!);
-	return sum / pa.length;
-}
-
 test('the run toolbar gives the selected letters their own finish, drawn in Program, in one undo step', async () => {
 	const [c] = await textClips();
 	const id = c!.id;
 	const before = await viewport().screenshot({ animations: 'disabled' });
 	const vp = (await viewport().boundingBox())!;
-	const drawn = (await page
-		.getByTestId('program-player-wrapper')
-		.locator(`[data-clip-id="${id}"]`)
-		.first()
-		.boundingBox())!;
 	const labels = (await appliedLabels(page)).length;
-	await page.mouse.dblclick(drawn.x + drawn.width / 2, drawn.y + drawn.height / 2);
+	const at = await textCentre(id);
+	await page.mouse.dblclick(at.x, at.y);
 	await expect(input()).toBeFocused();
+	const drawn = (await input().boundingBox())!;
 	// "LOOKS!" with "LO" styled by the previous test: select "KS!" across however many nodes the runs made.
 	await input().evaluate((el) => {
 		const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);

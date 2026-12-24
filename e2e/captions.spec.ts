@@ -5,6 +5,7 @@ import { expect, type Page, test } from '@playwright/test';
 import {
 	clips,
 	createProject,
+	drawInBrowser,
 	enableAgentBridge,
 	ffprobe,
 	focusTimeline,
@@ -129,6 +130,7 @@ test('Text ▸ Captions: edit text, search and replace, add a caption at the pla
 });
 
 test('the Program monitor draws the caption under the playhead', async () => {
+	await drawInBrowser(page);
 	await query(page, 'playhead.set', { frame: 30 });
 	await expect(
 		page.locator('[data-caption-page]').filter({ hasText: 'Hello from the captions panel' }).first(),
