@@ -68,7 +68,7 @@ export type PassShape = {
 	blend: 'replace' | 'over' | 'add' | 'max' | 'min';
 	samplers: SamplerDef[];
 	uniforms: UniformDef[];
-	/** What asked for the pass, for errors and profiles: `<clip id>/<effect id>#<pass>`, `composite`, … */
+	/** What asked for the pass, for errors and profiles: `<effect id>#<pass>`, `composite`, … */
 	label: string;
 };
 
