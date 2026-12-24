@@ -53,6 +53,7 @@ protocol fixture; no remote host or SSH credentials are needed.
 | Property | `fast-check` in the model (`packages/project/test/fuzz.test.ts`: invariants under random command sequences; `FUZZ=1` = 10,000 runs), interchange round trips, caption formats, time maths | |
 | Robustness / fuzz | `*/test/fuzz.test.ts`, `packages/interchange/test/*.test.ts` | §4: every parser and loader |
 | GL (WebGL2) | `packages/compositions/test/*-gl.test.ts` | headless Chrome on ANGLE/SwiftShader; `FX_GL=0` skips; output checks described in §3 |
+| Frame programs | `packages/frame-program/test`, `packages/compositions/test/frame-program-gl.test.ts` | the golden scenes through a WebGL2 executor against the same PNGs, joined against separate passes, half size against full; `packages/frame-program/scripts/catalogue-programs.ts` lists every program for a native driver |
 | Golden frames | `packages/compositions/test/golden-scenes.e2e.test.ts`, fingerprints in `fx-gl` / `transition-gl`, `fx-motion-blur-gl` | §2 |
 | Oracle | engine export, loudness, probe tests | §5 |
 | Remotion renders | `*.e2e.test.ts` with `REMOTION_E2E=1` | bundling ≈ 15–40 s; needs ffmpeg and a Chrome |
