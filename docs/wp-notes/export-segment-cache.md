@@ -17,9 +17,9 @@ rest; a cancelled or failed export keeps the chunks it finished.
    exports the compositions bundle, browser and GL). Not in the key: the position in the sequence, the export's length,
    its sound.
 3. **Rendering.** `RangeRenderer.renderRanges(ctx, planned, ranges, done)` draws the missing chunks, each into a file of
-   its own that starts with a key frame. Today it is the native composite (`runNative` in piece mode: neighbouring
-   missing chunks share the segment scheduler, memory budget and GPU fallback of any export). Another renderer
-   implements the same interface; its `id` keeps its chunks apart.
+   its own that starts with a key frame. It is the native composite (`runNative` in piece mode: neighbouring
+   missing chunks share the segment scheduler, memory budget and GPU fallback of any export) or the GPU renderer
+   ([gpu-render.md](gpu-render.md)). Its `id` keeps the chunks of each apart.
 4. **Files.** `<appdir>/cache/export-segments/<key>/{picture.mp4|mov, meta.json}`, written in a `.partial-` directory,
    fsynced, renamed. A chunk is kept only when its packets are exactly its frames on a constant grid, its media files did
    not change meanwhile and nothing degraded it. One with a wrong size or unreadable metadata counts as missing.
