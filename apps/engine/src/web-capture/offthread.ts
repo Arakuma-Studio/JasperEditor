@@ -138,8 +138,25 @@ export class FrameExtractor {
 			transparent: q.transparent === 'true',
 			tone_mapped: q.toneMapped === 'true',
 		});
-		send(res, picture);
+		send(res, untagged(Buffer.from(picture.buffer, picture.byteOffset, picture.byteLength)));
 	}
+}
+
+/**
+ * A PNG without its colour chunks. Remotion's extractor calls the pictures with alpha gamma 2.2, and the browser converts
+ * them: (26, 26, 30) is shown as (19, 19, 24), darker than in the preview, in the native export and in the same footage
+ * without alpha.
+ */
+export function untagged(png: Buffer): Buffer {
+	if (png[0] !== 0x89) return png;
+	const parts = [png.subarray(0, 8)];
+	for (let at = 8; at + 12 <= png.length; ) {
+		const end = at + 12 + png.readUInt32BE(at);
+		if (!/gAMA|cHRM|sRGB|cICP|iCCP/.test(png.toString('latin1', at + 4, at + 8)))
+			parts.push(png.subarray(at, end));
+		at = end;
+	}
+	return Buffer.concat(parts);
 }
 
 function send(res: ServerResponse, picture: Uint8Array): void {

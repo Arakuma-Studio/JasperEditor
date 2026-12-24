@@ -114,6 +114,8 @@ export function shellArgs(o: ShellOptions): string[] {
 		// One renderer per page, frames of other origins in it (as the renders' browser).
 		'--disable-site-isolation-trials',
 		'--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,IntensiveWakeUpThrottling,LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults',
+		// HTML-in-Canvas: effects on text and graphics draw through it (as in the renders' browser).
+		'--enable-features=CanvasDrawElement',
 		'--disk-cache-size=268435456',
 		'--force-color-profile=srgb',
 		// What the full Chrome does with fontconfig's defaults: with it the pictures are those of the renders and of the

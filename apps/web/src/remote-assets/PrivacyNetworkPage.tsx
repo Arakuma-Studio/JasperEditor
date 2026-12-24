@@ -134,7 +134,7 @@ export function PrivacyNetworkPage() {
 				/>
 				<p className="pl-6 text-pr-small text-pr-muted">
 					Compositions and effects made with web technology are drawn by a browser. The first time one is
-					rendered, JasperEditor downloads a small build of Chrome from Google (about 130 MB), checks it and
+					rendered, JasperEditor downloads a small build of Chrome from Google (about 120 MB), checks it and
 					keeps it on this computer. When this is off, or until the download is done, the installed Chrome is
 					used, which is slower.
 				</p>

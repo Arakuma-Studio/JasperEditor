@@ -3112,7 +3112,7 @@
   "composition clips selected — select one to edit its props.",
   "Composition is",
   "Compositions",
-  "Compositions and effects made with web technology are drawn by a browser. The first time one is rendered, JasperEditor downloads a small build of Chrome from Google (about 130 MB), checks it and keeps it on this computer. When this is off, or until the download is done, the installed Chrome is used, which is slower.",
+  "Compositions and effects made with web technology are drawn by a browser. The first time one is rendered, JasperEditor downloads a small build of Chrome from Google (about 120 MB), checks it and keeps it on this computer. When this is off, or until the download is done, the installed Chrome is used, which is slower.",
   "Compound Arithmetic",
   "Compound Blur",
   "Compression Before Clip",

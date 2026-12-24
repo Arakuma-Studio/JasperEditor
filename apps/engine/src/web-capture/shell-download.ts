@@ -15,7 +15,11 @@ import { atomicWriteFile } from '../tools/fs.ts';
 
 export type ShellBuild = DownloadSpec & { version: string };
 
-const VERSION = '159.0.8154.112';
+/**
+ * The version Remotion's renders are tested with (`TESTED_VERSION` of @remotion/renderer): later ones changed
+ * HTML-in-Canvas, which effects on text and graphics draw through (159 fails there).
+ */
+const VERSION = '149.0.7790.0';
 const build = (platform: string, sha256: string, sizeBytes: number): ShellBuild => ({
 	version: VERSION,
 	url: `https://storage.googleapis.com/chrome-for-testing-public/${VERSION}/${platform}/chrome-headless-shell-${platform}.zip`,
@@ -25,13 +29,13 @@ const build = (platform: string, sha256: string, sizeBytes: number): ShellBuild 
 const BUILDS: Record<string, ShellBuild> = {
 	'linux-x64': build(
 		'linux64',
-		'698e182d4e1144476a76e1453057a7cd8b4a5532270ff8813942df620b02a802',
-		131_970_436,
+		'a3b011ab4c726e215cdeb623907a09cfb48f07054a7271fdda555ee2ae4f804d',
+		119_987_220,
 	),
 	'win32-x64': build(
 		'win64',
-		'7ad3b156ffc0c19e6cb6ecb2767c00b4d97496425d1792688e1a98bed58e8ccd',
-		130_120_919,
+		'8a112c0e768907ff382ff994dcde35cdbd0e1f5a3a475da93d3a83e3260e78c2',
+		118_785_025,
 	),
 };
 

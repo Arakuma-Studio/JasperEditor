@@ -1,6 +1,6 @@
 // Frames of ProRes files for captured pages. Remotion's extractor decodes and compresses one picture at a time: 69 ms for
 // a 1080p frame in order, 230 ms and more when several pages read different places. Every ProRes frame stands alone, so
-// FFmpeg reads any stretch of a file with all its threads. The pictures are the extractor's byte for byte
+// FFmpeg reads any stretch of a file with all its threads. The pixels are the extractor's byte for byte
 // (web-capture-frames.e2e.test.ts): its scaler (bilinear, to RGBA for a picture with alpha, to BGR for the others) and
 // its choice of a frame (the nearest one). A file it would treat otherwise, or that has uneven frames, is left to it.
 import type { ChildProcess } from 'node:child_process';
@@ -169,7 +169,7 @@ export class IntraFrames {
 				...['-threads', String(THREADS)],
 				...(start > 0 ? ['-ss', ((start - 0.5) / clip.rate).toFixed(6)] : []),
 				...['-i', file, '-map', '0:v:0', '-frames:v', String(settle.length), '-fps_mode', 'passthrough'],
-				// (a PNG with colour tags is converted by the browser; the extractor's has none)
+				// (no colour tags: see `untagged` in offthread.ts)
 				...[
 					'-vf',
 					`scale=flags=bilinear,format=${alpha ? 'rgba' : 'bgr24'},setparams=color_primaries=unknown:color_trc=unknown`,
