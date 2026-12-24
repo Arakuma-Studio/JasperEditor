@@ -131,8 +131,8 @@ test('returning from Export preserves the paused animated title without another 
 }, testInfo) => {
 	test.setTimeout(600_000);
 	await seek(8);
+	await expect.poll(async () => mean(await programLuma())).toBeGreaterThan(0.5);
 	const before = await programLuma();
-	expect(mean(before)).toBeGreaterThan(0.5);
 	await testInfo.attach('before-export', {
 		body: await page.getByTestId('program-player-wrapper').screenshot(),
 		contentType: 'image/png',
@@ -143,13 +143,12 @@ test('returning from Export preserves the paused animated title without another 
 		expectPath: /native|hybrid|remotion/i,
 		outDir: OUT_DIR,
 	});
-	const after = await programLuma();
+	await expect.poll(programLuma).toEqual(before);
 	await testInfo.attach('after-export', {
 		body: await page.getByTestId('program-player-wrapper').screenshot(),
 		contentType: 'image/png',
 	});
 	await testInfo.attach('exported-title', { path: out.file, contentType: 'video/mp4' });
-	expect(after).toEqual(before);
 });
 
 test('RTL typewriter keeps the caret and neutral punctuation on the visual left', async () => {

@@ -690,15 +690,19 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 					</WithGestureDoc>
 				)}
 				{/* M2 overlays registered by feature packages (tracker, corner pin handles; ARCHITECTURE §19.10). */}
-				<ProgramOverlayLayers
-					overlays={mcView ? [] : overlays}
-					session={session}
-					doc={doc}
-					view={view}
-					viewport={viewport}
-					transport={transport}
-					monitor={monitor}
-				/>
+				<WithGestureDoc of={gesturePicture} doc={doc}>
+					{(d) => (
+						<ProgramOverlayLayers
+							overlays={mcView ? [] : overlays}
+							session={session}
+							doc={d}
+							view={view}
+							viewport={viewport}
+							transport={transport}
+							monitor={monitor}
+						/>
+					)}
+				</WithGestureDoc>
 				{/* edit-ux: rulers and guides; the comparison view; the Trim Monitor replaces the picture in trim mode. */}
 				{seqId && !trimVisible && !mcView ? (
 					<GuidesOverlay sequenceId={seqId} view={view} viewport={viewport} frame={frameSize} />

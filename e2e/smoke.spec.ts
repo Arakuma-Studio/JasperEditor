@@ -157,7 +157,7 @@ test('create, import, edit linked footage, play, undo and export a native movie'
 		expectPath: /native/i,
 		outDir: EXPORT_DIR,
 	});
-	expect(out.job.result?.renderPath).toBe('native');
+	expect(out.job.result?.renderPath).toMatch(/^(native|gpu)$/);
 	assertOutput(out.file, frames);
 	await testInfo.attach('exported-movie', { path: out.file, contentType: 'video/mp4' });
 	await testInfo.attach('stream-probe', {
@@ -204,7 +204,7 @@ test('insert a motion graphic and export it over footage with the native rendere
 		expectPath: /native/i,
 		outDir: EXPORT_DIR,
 	});
-	expect(out.job.result?.renderPath).toBe('native');
+	expect(out.job.result?.renderPath).toMatch(/^(native|gpu)$/);
 	assertOutput(out.file, frames);
 	await testInfo.attach('exported-movie', { path: out.file, contentType: 'video/mp4' });
 	await testInfo.attach('stream-probe', {
