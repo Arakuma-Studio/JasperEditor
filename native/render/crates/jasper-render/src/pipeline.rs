@@ -42,7 +42,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_rgba: 24, stock_least: 18, memory: 0 }, batch: 8, window: 384, device: None, lenient: false, discard: false, memory: 8 << 30 }
+        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_rgba: 24, stock_least: 18, memory: 0 }, batch: 8, window: 384, device: None, lenient: false, discard: false, memory: 4 << 30 }
     }
 }
 
@@ -484,7 +484,10 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
         let mut list = Vec::with_capacity(batch);
         match rx.recv() {
             Ok(p) => list.push(p?),
-            Err(_) => return Ok(count),
+            Err(_) => {
+                r.wait_idle();
+                return Ok(count);
+            }
         }
         while list.len() < batch {
             match rx.try_recv() {
@@ -532,10 +535,7 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
                     count += 1;
                 }
             }
-            Out::Nothing => {
-                r.wait_idle();
-                count += n as u64;
-            }
+            Out::Nothing => count += n as u64,
             Out::Ffmpeg(w, buf, _) => {
                 for i in 0..n {
                     let t = Instant::now();

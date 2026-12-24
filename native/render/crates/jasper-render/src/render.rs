@@ -28,6 +28,9 @@ out vec4 o;
 void main() { o = vec4(texelFetch(u_rgb, ivec2(gl_FragCoord.xy), 0).rgb, 1.0); }
 ";
 
+/// Frames after which a still picture that was not used is forgotten.
+const UNUSED: u64 = 1200;
+
 #[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct Timing {
     /// Seconds the render thread spent waiting for decoded frames, copying them in, drawing, copying out, and
@@ -461,6 +464,10 @@ impl Renderer {
             }
             _ => return Err(Error::new("E_INTERNAL", "a source without its picture")),
         };
+        // Text of an export is seldom needed again.
+        for k in self.statics.iter().filter(|s| s.1.used + UNUSED < clock).map(|s| *s.0).collect::<Vec<_>>() {
+            self.forget(k);
+        }
         self.static_bytes += bytes;
         self.statics.insert((source, index), Static { tex, target, bytes, used: clock });
         while self.static_bytes > self.static_limit {

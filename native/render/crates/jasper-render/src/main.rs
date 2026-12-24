@@ -12,6 +12,7 @@ const USAGE: &str = "usage:
   jasper-render compile < programs.jsonl                  compiles {id, fragment, vertex} lines, reports failures
   jasper-render convert rgba|nv12 <w> <h> < raw > raw   converts one picture to that layout
   jasper-render bench decode <sessions> <frames> <file>...
+  jasper-render bench pictures <frames> <file> > raw      what NVDEC gives
   jasper-render bench encode <sessions> <frames> <pool frames> <file> <settings json> [out.mp4]";
 
 fn num(s: Option<&String>) -> Result<u32> {
@@ -35,6 +36,10 @@ fn run(a: &[String]) -> Result<serde_json::Value> {
             }
             let fps = bench::decode(&files, num(a.get(3))?, num(a.get(2))? as usize)?;
             Ok(serde_json::json!({ "fps": fps }))
+        }
+        (Some("bench"), Some("pictures")) => {
+            bench::pictures(Path::new(a.get(3).ok_or_else(usage)?), num(a.get(2))?)?;
+            std::process::exit(0);
         }
         (Some("bench"), Some("encode")) => {
             let set: nvenc::Settings = serde_json::from_str(a.get(6).ok_or_else(usage)?).map_err(|e| Error::new("E_JOB_INVALID", e.to_string()))?;
