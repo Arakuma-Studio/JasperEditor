@@ -697,61 +697,66 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 	// M2 (S11:LBK-002, wp-m2-layer-bake): layers an extension pre-renders with a graphics engine (DOM layers baked
 	// through Remotion) — listed as graphics groups; the native path is then `hybrid`.
 	const baked: { clipId: string; engine: 'remotion'; frames: number; still?: boolean }[] = [];
-	for (const reason of nestBlockers(snapshot))
-		blockers.push({ path: 'native', reason: reason.reason, itemId: reason.clipId });
-	// color-mgmt: linear-light compositing (Blend using 1.0 gamma / Linearize Working Space) is drawn by the GPU
-	// compositor; the native compositor blends encoded values, so it is refused (the Remotion path renders it).
-	for (const where of linearBlendSequences(snapshot))
-		blockers.push({
-			path: 'native',
-			reason: `${where ? `nested sequence of clip "${where}": ` : ''}Blend using 1.0 gamma composites in linear light on the GPU compositor (the native compositor blends encoded values)`,
-		});
-	for (const c of visual) {
-		for (const reason of nativeBlockers(c, deps.capabilities, deps.extensions ?? [], deps.effects))
-			blockers.push({ itemId: c.clipId, path: 'native', reason });
-		// An effect canvas larger than the kernel draws (blend/adjust.ts).
-		if (isKernelAdjustment(c) && kernelAdjustmentRefusals(c).length === 0) {
-			const pad = adjustmentPlanRefusal(c, snapshot.settings.fps);
-			if (pad) blockers.push({ itemId: c.clipId, path: 'native', reason: pad });
-		}
-		const bakeEngine = (deps.extensions ?? []).map((e) => e.bakes?.(c) ?? null).find((x) => x !== null);
-		if (bakeEngine)
-			baked.push({
-				clipId: c.clipId,
-				engine: bakeEngine,
-				frames: c.duration + (c.headHandle ?? 0) + (c.tailHandle ?? 0),
-				...(bakeRecipeOf(c) === 'still' ? { still: true } : {}),
-			});
-		else if (c.kind === 'motion-graphic' && !isAnimeTemplate(c)) mgClips.push(c.clipId);
-		// Alpha WebM needs the libvpx decoder on the native path (Remotion decodes it in the browser).
-		const dec = 'mediaId' in c.source ? alphaDecoder(media[c.source.mediaId]?.record.probe) : null;
-		if (dec && deps.capabilities.decoders && !deps.capabilities.decoders.includes(dec))
+	/** What the native path does with every layer: its blockers. Not asked for an export the GPU renderer makes. */
+	const classifyNative = (): RenderPlan['blockers'] => {
+		const blockers: RenderPlan['blockers'] = [];
+		for (const reason of nestBlockers(snapshot))
+			blockers.push({ path: 'native', reason: reason.reason, itemId: reason.clipId });
+		// color-mgmt: linear-light compositing (Blend using 1.0 gamma / Linearize Working Space) is drawn by the GPU
+		// compositor; the native compositor blends encoded values, so it is refused (the Remotion path renders it).
+		for (const where of linearBlendSequences(snapshot))
 			blockers.push({
-				itemId: c.clipId,
 				path: 'native',
-				reason: `${c.kind} clip "${c.name}" has an alpha channel that needs the ${dec} decoder, which this ffmpeg build lacks`,
+				reason: `${where ? `nested sequence of clip "${where}": ` : ''}Blend using 1.0 gamma composites in linear light on the GPU compositor (the native compositor blends encoded values)`,
 			});
-	}
-	// Transition framework: GPU transitions are shader stages of the compositions; the native builder renders only the
-	// built-in ramps (cross dissolve, dip to black). wave1c: an extension that pre-renders the span (A + B + stage,
-	// layer-bake) keeps the export native (`hybrid`): only the span is rendered by Remotion. Without one, the export
-	// goes through Remotion.
-	for (const track of allVideoTracks(snapshot))
-		for (const t of track.transitions ?? []) {
-			const engine = (deps.extensions ?? [])
-				.map((e) => e.bakesTransition?.(t, track.trackId) ?? null)
-				.find((x) => x !== null);
-			if (engine) {
-				baked.push({ clipId: t.id, engine, frames: t.duration });
-				continue;
+		for (const c of visual) {
+			for (const reason of nativeBlockers(c, deps.capabilities, deps.extensions ?? [], deps.effects))
+				blockers.push({ itemId: c.clipId, path: 'native', reason });
+			// An effect canvas larger than the kernel draws (blend/adjust.ts).
+			if (isKernelAdjustment(c) && kernelAdjustmentRefusals(c).length === 0) {
+				const pad = adjustmentPlanRefusal(c, snapshot.settings.fps);
+				if (pad) blockers.push({ itemId: c.clipId, path: 'native', reason: pad });
 			}
-			const spec = transitionSpec(t.effectId);
-			blockers.push({
-				itemId: t.id,
-				path: 'native',
-				reason: `transition "${spec?.label ?? t.effectId}" is a GPU transition and no span renderer is available (rendered by the Remotion path)`,
-			});
+			const bakeEngine = (deps.extensions ?? []).map((e) => e.bakes?.(c) ?? null).find((x) => x !== null);
+			if (bakeEngine)
+				baked.push({
+					clipId: c.clipId,
+					engine: bakeEngine,
+					frames: c.duration + (c.headHandle ?? 0) + (c.tailHandle ?? 0),
+					...(bakeRecipeOf(c) === 'still' ? { still: true } : {}),
+				});
+			else if (c.kind === 'motion-graphic' && !isAnimeTemplate(c)) mgClips.push(c.clipId);
+			// Alpha WebM needs the libvpx decoder on the native path (Remotion decodes it in the browser).
+			const dec = 'mediaId' in c.source ? alphaDecoder(media[c.source.mediaId]?.record.probe) : null;
+			if (dec && deps.capabilities.decoders && !deps.capabilities.decoders.includes(dec))
+				blockers.push({
+					itemId: c.clipId,
+					path: 'native',
+					reason: `${c.kind} clip "${c.name}" has an alpha channel that needs the ${dec} decoder, which this ffmpeg build lacks`,
+				});
 		}
+		// Transition framework: GPU transitions are shader stages of the compositions; the native builder renders only the
+		// built-in ramps (cross dissolve, dip to black). wave1c: an extension that pre-renders the span (A + B + stage,
+		// layer-bake) keeps the export native (`hybrid`): only the span is rendered by Remotion. Without one, the export
+		// goes through Remotion.
+		for (const track of allVideoTracks(snapshot))
+			for (const t of track.transitions ?? []) {
+				const engine = (deps.extensions ?? [])
+					.map((e) => e.bakesTransition?.(t, track.trackId) ?? null)
+					.find((x) => x !== null);
+				if (engine) {
+					baked.push({ clipId: t.id, engine, frames: t.duration });
+					continue;
+				}
+				const spec = transitionSpec(t.effectId);
+				blockers.push({
+					itemId: t.id,
+					path: 'native',
+					reason: `transition "${spec?.label ?? t.effectId}" is a GPU transition and no span renderer is available (rendered by the Remotion path)`,
+				});
+			}
+		return blockers;
+	};
 	// audio-mix: every path's audio is the offline mixer's (clip levels, pan, buses, sends, automation, 5.1,
 	// normalisation), so audio never blocks a path — except effects the mixer cannot run, which block them all.
 	const unrenderable = unrenderableAudioEffects(snapshot);
@@ -990,6 +995,7 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 			blockers: [{ path: 'gpu', reason: gpuWhy }],
 		});
 	if (gpu) blockers.length = 0;
+	else blockers.unshift(...classifyNative());
 	if (blockers.length === 0 && !gpu && !video?.alpha && settings.engine !== 'remotion') {
 		const budget = deps.memoryBudget ?? compositeMemoryBudget();
 		const profile = compositeProfile(snapshot);
