@@ -17,7 +17,7 @@ import {
 } from '@jasper/project/cleanup-worker';
 import { CUDA_STATUS, type ProviderId, shortReason } from '../../tools/ort.ts';
 import { restrictInputs } from '../../tools/protocols.ts';
-import { type Chunk, mergeZones, shiftedChunks, vadChunks } from '../core/chunks.ts';
+import { type Chunk, mergedChunks, mergeZones, shiftedChunks, vadChunks } from '../core/chunks.ts';
 import { DEFAULT_DIARIZE, diarize } from '../core/diarize.ts';
 import {
 	GAP_MAX_SPANS,
@@ -807,8 +807,9 @@ type ChunkOptions = WhisperOptions & { singlePass?: boolean };
 
 /**
  * `chunking: "vad"` (`core/chunks.ts`): decodes the chunks of `mask` (within `range`, frames; default all) each alone
- * without the previous text (the language detected on the first chunk when not given), then the shifted chunks, and
- * takes the shifted pass's words in each merge zone where it has at least as many (with its segments there).
+ * without the previous text (the language detected on the first chunk when not given), then the shifted chunks that a
+ * merge zone reads, and takes the shifted pass's words in each merge zone where it has at least as many (with its
+ * segments there).
  * `opts.singlePass` (Parakeet, which writes restarts and drops no words at a pause) leaves the shifted pass out.
  * Progress `onProgress(0…1)`.
  */
@@ -821,7 +822,7 @@ async function transcribeChunked(
 	range?: Chunk,
 ): Promise<{ result: WhisperResult; report: ChunkedReport }> {
 	const first = vadChunks(mask, range);
-	const shifted = opts.singlePass ? [] : shiftedChunks(mask, first, range);
+	const shifted = opts.singlePass ? [] : mergedChunks(first, shiftedChunks(mask, first, range));
 	const total = first.length + shifted.length;
 	let language = opts.language ?? null;
 	const results: WhisperResult[] = [];
