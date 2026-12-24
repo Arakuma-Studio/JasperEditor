@@ -399,7 +399,11 @@ export class WebCaptureService {
 		if (o.signal?.aborted) throw cancelled();
 		if (unsaved) throw new JobError('E_IO', `The captured frames were not written: ${unsaved.message}`, true);
 		o.log?.(
-			`web-capture: ${missing.length} frame(s) of ${req.width}x${req.height} in ${Math.round(performance.now() - t0)} ms: ${task.pictures} picture(s) taken, ${store.index.pictures.length} distinct in the store${task.every ? ', every frame captured' : ''}`,
+			`web-capture: ${missing.length} frame(s) of ${req.width}x${req.height} in ${Math.round(performance.now() - t0)} ms: ${task.pictures} picture(s) taken, ${store.index.pictures.length} distinct in the store${task.every ? ', every frame captured' : ''}; lane time: ${Object.entries(
+				task.spent,
+			)
+				.map(([k, v]) => `${k} ${Math.round(v)} ms`)
+				.join(', ')}`,
 		);
 		return result(task.pictures, task.every);
 	}
@@ -523,6 +527,8 @@ class CaptureTask {
 	/** Time the lanes spent on their frames, and the last page load. */
 	private busyMs = 0;
 	private loadMs = 0;
+	/** Where the lanes' time went (added up over them): page loads, seeks, pictures, waiting for the packers. */
+	readonly spent = { load: 0, seek: 0, picture: 0, pack: 0 };
 	/** Pictures Chrome made. */
 	pictures = 0;
 
@@ -597,12 +603,18 @@ class CaptureTask {
 		const pictures: Promise<number>[] = [];
 		const frames: Promise<void>[] = [];
 		const shoot = async (p: PageDriver) => {
+			const t = performance.now();
 			const png = await p.capture();
+			this.spent.picture += performance.now() - t;
 			this.pictures++;
 			const digest = createHash('sha256').update(png).digest('hex').slice(0, 32);
 			const number = this.keep(digest, png);
 			pictures.push(number);
-			if (pictures.length > PICTURES_PER_LANE) await pictures.shift();
+			if (pictures.length > PICTURES_PER_LANE) {
+				const t = performance.now();
+				await pictures.shift();
+				this.spent.pack += performance.now() - t;
+			}
 			return { digest, number };
 		};
 		const again = (list: number[]) => {
@@ -640,9 +652,11 @@ class CaptureTask {
 					const loading = performance.now();
 					page = await PageDriver.open(browser, this.program, { timeoutMs: this.ports.timeoutMs });
 					this.loadMs = performance.now() - loading;
+					this.spent.load += this.loadMs;
 				}
 				const t = performance.now();
 				const changed = await page.seek(frame);
+				this.spent.seek += performance.now() - t;
 				if (changed || this.every || !last) {
 					last = await shoot(page);
 					unseen = [];
