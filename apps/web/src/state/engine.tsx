@@ -229,7 +229,10 @@ export function useJobs(opts: { projectId?: string; activeOnly?: boolean } = {})
 			if (opts.projectId && job.projectId !== opts.projectId) return;
 			setJobs((m) => {
 				const next = new Map(m);
-				if (opts.activeOnly && TERMINAL_JOB_STATES.has(job.state)) next.delete(job.id);
+				// (idle work that gave way comes back as another job)
+				const gaveWay =
+					job.state === 'cancelled' && job.priority === 'background' && job.origin.type === 'system';
+				if (gaveWay || (opts.activeOnly && TERMINAL_JOB_STATES.has(job.state))) next.delete(job.id);
 				else next.set(job.id, job);
 				return next;
 			});

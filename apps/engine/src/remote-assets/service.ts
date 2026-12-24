@@ -132,6 +132,7 @@ export class RemoteAssetService {
 	private readonly indexes = new Map<string, EmojiIndex>();
 	private pendingItems: RemoteAssetFetch[] = [];
 	private flushTimer: ReturnType<typeof setTimeout> | null = null;
+	private flushing: Promise<void> = Promise.resolve();
 
 	constructor(private readonly o: RemoteAssetServiceOptions) {
 		this.settings = new NetworkSettingsStore(o.settingsPath);
@@ -780,28 +781,26 @@ export class RemoteAssetService {
 	private fetched(item: RemoteAssetFetch): void {
 		this.pendingItems.push(item);
 		if (this.flushTimer) return;
-		this.flushTimer = setTimeout(() => {
-			this.flushTimer = null;
-			const items = this.pendingItems.splice(0);
-			void (async () => {
-				let pending = false;
-				for (const i of items)
-					pending = (await this.settings.recordFetch(i, this.o.now?.() ?? new Date())) || pending;
-				this.o.onChanged?.({ reason: 'fetched', notice: pending, items });
-			})().catch(() => undefined);
-		}, 200);
+		this.flushTimer = setTimeout(() => void this.flush().catch(() => undefined), 200);
 		this.flushTimer.unref?.();
 	}
 
 	/** Waits for batched notice writes (tests, shutdown). */
-	async flush(): Promise<void> {
-		if (!this.flushTimer) return;
-		clearTimeout(this.flushTimer);
-		this.flushTimer = null;
-		const items = this.pendingItems.splice(0);
-		let pending = false;
-		for (const i of items)
-			pending = (await this.settings.recordFetch(i, this.o.now?.() ?? new Date())) || pending;
-		this.o.onChanged?.({ reason: 'fetched', notice: pending, items });
+	flush(): Promise<void> {
+		if (this.flushTimer) {
+			clearTimeout(this.flushTimer);
+			this.flushTimer = null;
+			const items = this.pendingItems.splice(0);
+			// A batch whose timer has run may still be writing: a flush ends after it too.
+			this.flushing = this.flushing
+				.catch(() => undefined)
+				.then(async () => {
+					let pending = false;
+					for (const i of items)
+						pending = (await this.settings.recordFetch(i, this.o.now?.() ?? new Date())) || pending;
+					this.o.onChanged?.({ reason: 'fetched', notice: pending, items });
+				});
+		}
+		return this.flushing;
 	}
 }

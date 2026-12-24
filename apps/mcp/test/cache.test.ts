@@ -36,6 +36,7 @@ const USAGE: CacheUsage = {
 	other: [],
 	settings: {
 		autoClean: true,
+		idleRendering: true,
 		maxTotalBytes: null,
 		maxAgeDays: 30,
 		kinds: {},

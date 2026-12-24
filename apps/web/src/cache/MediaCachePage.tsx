@@ -22,6 +22,7 @@ const GB = 1024 ** 3;
 
 type KindForm = { maxGb: string; days: string };
 type Form = {
+	idleRendering: boolean;
 	autoClean: boolean;
 	ageOn: boolean;
 	days: string;
@@ -50,6 +51,7 @@ function toForm(s: CacheSettings): Form {
 		};
 	}
 	return {
+		idleRendering: s.idleRendering,
 		autoClean: s.autoClean,
 		ageOn: s.maxAgeDays !== null,
 		days: s.maxAgeDays === null ? '30' : num(s.maxAgeDays),
@@ -103,6 +105,7 @@ function fromForm(f: Form, prev: CacheSettings): { settings: CacheSettings } | {
 	if (f.logsMb.trim() && logsMb === null) return { error: 'The log size limit is MB above 0 (empty = none)' };
 	return {
 		settings: {
+			idleRendering: f.idleRendering,
 			autoClean: f.autoClean,
 			maxAgeDays,
 			maxTotalBytes,
@@ -705,7 +708,17 @@ export function MediaCachePreferencesPage() {
 				</div>
 			</PrefGroup>
 
-			<PrefGroup title="Automatic Cleaning" testId="cache-settings">
+			<PrefGroup title="Automatic Rendering and Cleaning" testId="cache-settings">
+				<PrefRow label="Render in advance">
+					<Checkbox
+						checked={form?.idleRendering ?? true}
+						disabled={settingsDisabled}
+						onCheckedChange={(c) => patch({ idleRendering: c })}
+						label="While the editor is open and idle, so that exports start with renders ready"
+						aria-label="Render in advance"
+						data-testid="cache-idle-rendering"
+					/>
+				</PrefRow>
 				<PrefRow label="Clean automatically">
 					<Checkbox
 						checked={form?.autoClean ?? true}

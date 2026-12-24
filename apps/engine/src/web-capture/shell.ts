@@ -136,8 +136,8 @@ export function shellArgs(o: ShellOptions): string[] {
 
 export type CaptureBrowser = { cdp: CdpBrowser; options: ShellOptions; product: string };
 
-export async function launchShell(o: ShellOptions): Promise<CaptureBrowser> {
-	const cdp = await CdpBrowser.launch(o.executable, shellArgs(o));
+export async function launchShell(o: ShellOptions, nice = 0): Promise<CaptureBrowser> {
+	const cdp = await CdpBrowser.launch(o.executable, shellArgs(o), nice);
 	try {
 		const v: CdpObject = await cdp.send('Browser.getVersion');
 		return { cdp, options: o, product: String(v.product ?? '') };

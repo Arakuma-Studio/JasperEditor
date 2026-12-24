@@ -28,7 +28,7 @@ import {
 	type MgBundleInfo,
 	type MgCompositionInfo,
 } from '@jasper/project';
-import type { JobContext } from '../jobs/types.ts';
+import type { JobContext, JobSubmit } from '../jobs/types.ts';
 import { JobError } from '../jobs/types.ts';
 import type { MediaRecord } from '../media/registry.ts';
 import { hideSourceMapReferences, withRenderErrorSource } from '../remotion/bundle-source-map.ts';
@@ -37,7 +37,7 @@ import { Ffmpeg } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, readJsonOrNull } from '../tools/fs.ts';
 import { binaryNames } from '../tools/lgpl.ts';
 import type { CoreServices } from '../tools/services.ts';
-import type { CaptureRequest, FrameSpan } from '../web-capture/service.ts';
+import { type CaptureRequest, type FrameSpan, IDLE_NICE } from '../web-capture/service.ts';
 import { hashBundleDir, listBundleFiles } from './hash.ts';
 import {
 	HTML_MAX_BYTES,
@@ -1086,6 +1086,14 @@ export class MgBundleService {
 		req: MgPrerenderRequest,
 		meta: { projectId?: string; parentId?: string; origin?: EngineJob['origin']; concurrency?: number } = {},
 	): EngineJob {
+		return this.core.queue.submit(this.prerenderJob(req, meta));
+	}
+
+	/** The job of `prerender`, not submitted. */
+	prerenderJob(
+		req: MgPrerenderRequest,
+		meta: { projectId?: string; parentId?: string; origin?: EngineJob['origin']; concurrency?: number } = {},
+	): JobSubmit {
 		const r = this.record(req.mediaKey);
 		if (!r) throw new MgBundleError('NOT_FOUND', `Unknown bundle ${req.mediaKey}`, 404);
 		const comp = r.mgBundle!.compositions.find((c) => c.id === req.compositionId);
@@ -1098,7 +1106,7 @@ export class MgBundleService {
 		this.requireReady();
 		const renderKey = prerenderKey(req, r.mgBundle!.bundleHash);
 		const child = !!meta.parentId;
-		return this.core.queue.submit({
+		return {
 			kind: 'mg-prerender',
 			title: `${req.quality === 'master' ? 'Render composition' : 'Preview composition'} – ${req.compositionId}`,
 			priority: req.quality === 'preview' ? 'interactive' : 'user',
@@ -1114,7 +1122,7 @@ export class MgBundleService {
 				...(meta.concurrency ? { concurrency: meta.concurrency } : {}),
 			} satisfies PrerenderJobInput,
 			stage: 'Queued',
-		});
+		};
 	}
 
 	/** The capture of `req`'s composition at `req`'s size and rate; the composition's own frames `spans` are wanted. */
@@ -1161,6 +1169,7 @@ export class MgBundleService {
 		out: string,
 	): Promise<boolean> {
 		const { concurrency } = ctx.input as PrerenderJobInput;
+		const idle = ctx.job.priority === 'background';
 		const span = { start: req.startFrame, end: req.startFrame + req.durationFrames };
 		const wanted = await this.captureRequestOf(req, [span]);
 		if (!wanted || span.end > wanted.frameCount) return false;
@@ -1169,12 +1178,14 @@ export class MgBundleService {
 			const { dir } = await this.core.webCapture.capture(wanted, {
 				signal: ctx.signal,
 				lanes,
+				idle,
 				log: (l) => ctx.log(l),
 				onProgress: (n, total) =>
 					ctx.progress((n / total) * 0.7, { stage: `Capturing frames ${n}/${total}` }),
 			});
 			await this.core.webCapture.encode(ff, dir, span, req.fps, out, {
 				encoders: lanes,
+				...(idle ? { nice: IDLE_NICE } : {}),
 				signal: ctx.signal,
 				trackChild: ctx.trackChild,
 				onFrames: (n) =>

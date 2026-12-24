@@ -16,6 +16,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest, RouteGenericInterfa
 import type { AgentService } from '../agent/service.ts';
 import { allowedHosts, isLoopbackHost, MG_SANDBOX_PREFIX, mgSandboxScope } from '../context.ts';
 import { mgHostCsp } from '../mg-bundles/csp.ts';
+import { compositionIdleSource } from '../mg-bundles/idle.ts';
 import { mgNativeExtension } from '../mg-bundles/native-ext.ts';
 import { MgBundleError } from '../mg-bundles/project.ts';
 import { scaffoldProject } from '../mg-bundles/scaffold.ts';
@@ -69,6 +70,7 @@ export default async function mgBundleRoutes(app: FastifyInstance): Promise<void
 	app.jasper.services[MG_BUNDLES_SERVICE_KEY] = svc;
 	svc.registerRunners();
 	core.registerNativeExtension(mgNativeExtension(svc));
+	core.idle.register(compositionIdleSource(svc));
 	core.registerCapabilityProvider(() => ({ features: { mgBundles: svc.capability() } }));
 	app.addHook('onReady', async () => {
 		await svc.start();

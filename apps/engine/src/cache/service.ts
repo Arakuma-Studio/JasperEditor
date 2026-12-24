@@ -132,6 +132,8 @@ type CacheServiceOptions = {
 	exposePaths?: boolean;
 	/** Automatic passes (start-up, hourly, after renders). Default on; configurable through JASPER_CACHE_AUTO_GC. */
 	autoTimers?: boolean;
+	/** The settings were saved. */
+	onSettings?(): void;
 	log?(msg: string): void;
 };
 
@@ -434,6 +436,7 @@ export class CacheService {
 		// The location changes only through a move (CA-021).
 		const saved = await this.settingsStore.put({ ...next, location: (await this.settings()).location });
 		if (saved.autoClean) void this.clean('auto').catch(() => undefined);
+		this.o.onSettings?.();
 		return saved;
 	}
 
