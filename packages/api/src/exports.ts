@@ -1,4 +1,4 @@
-import { DELIVERY_TARGET_IDS, OUTPUT_SPACE_IDS } from '@jasper/project';
+import { DELIVERY_TARGET_IDS, OUTPUT_SPACE_IDS, type Sequence } from '@jasper/project';
 import { z } from 'zod';
 import { EncoderChoiceSchema, VideoCodecSchema } from './capabilities.ts';
 import { RationalSchema } from './common.ts';
@@ -250,6 +250,41 @@ export const ExportSettingsSchema = z.object({
 	smartRender: z.boolean().optional(),
 });
 export type ExportSettings = z.infer<typeof ExportSettingsSchema>;
+
+/** What the Export dialog writes until the user picks something else. */
+export const DIALOG_EXPORT = {
+	crf: 18,
+	audioKbps: 256,
+	surroundKbps: 384,
+	encoderSpeed: 'balanced',
+} as const;
+
+/** The Export dialog's settings for a sequence never exported: H.264 and AAC at the sequence's size and rate. */
+export function firstExportSettings({ id, settings: s }: Pick<Sequence, 'id' | 'settings'>): ExportSettings {
+	const channels = s.masterLayout === '5.1' ? 6 : 2;
+	return {
+		sequenceId: id,
+		range: { type: 'entire' },
+		container: 'mp4',
+		video: {
+			codec: 'h264',
+			width: s.width,
+			height: s.height,
+			frameRate: { num: s.frameRate.num, den: s.frameRate.den },
+			scaling: 'fit',
+			quality: { mode: 'crf', value: DIALOG_EXPORT.crf },
+			encoderSpeed: DIALOG_EXPORT.encoderSpeed,
+		},
+		audio: {
+			codec: 'aac',
+			sampleRate: s.audioSampleRate as 44100 | 48000 | 96000,
+			channels,
+			bitrateKbps: channels === 6 ? DIALOG_EXPORT.surroundKbps : DIALOG_EXPORT.audioKbps,
+		},
+		engine: 'auto',
+		destination: { type: 'download' },
+	};
+}
 
 /** Render plan (S04:RP-010) plus the plan id and document revision it was computed for (RP-011). */
 /**

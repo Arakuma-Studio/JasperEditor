@@ -4,7 +4,12 @@
 import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { type ExportSettings, ExportSettingsSchema, type ExportStartRequest } from '@jasper/api';
+import {
+	type ExportSettings,
+	ExportSettingsSchema,
+	type ExportStartRequest,
+	firstExportSettings,
+} from '@jasper/api';
 import { mixFingerprint, type ProjectDocument, type Sequence, sequenceDuration } from '@jasper/project';
 import { z } from 'zod';
 import type { IdleProject, IdleSource } from '../idle/service.ts';
@@ -15,16 +20,6 @@ import type { PlannedExport } from './planner.ts';
 const LastSoundSchema = z.object({ sequenceId: z.string(), settings: ExportSettingsSchema });
 type LastSound = { sequenceId: string; settings: ExportSettings };
 type SoundRequest = LastSound & { document: ProjectDocument; revision: number };
-
-/** The export dialog's sound (web `AUDIO_KBPS`), for a project never exported. */
-const defaultSettings = (sequenceId: string): ExportSettings => ({
-	sequenceId,
-	range: { type: 'entire' },
-	container: 'm4a',
-	audio: { codec: 'aac', sampleRate: 48_000, channels: 2, bitrateKbps: 256 },
-	engine: 'auto',
-	destination: { type: 'download' },
-});
 
 /** Before the export's picture (100 and up): it is short, and every edit of the sound changes some of it. */
 const ORDER = 50;
@@ -86,7 +81,7 @@ export class SoundAhead {
 			);
 			const seq = id === undefined ? undefined : (document.sequences[id] as Sequence);
 			if (!id || !seq || !hasSound(seq)) return [];
-			const last = had?.sequenceId === id ? had : { sequenceId: id, settings: defaultSettings(id) };
+			const last = had?.sequenceId === id ? had : { sequenceId: id, settings: firstExportSettings(seq) };
 			// (planning the export takes longer than this, on the thread that answers the editor: only when it is made)
 			const range = [seq.inPoint, seq.outPoint, sequenceDuration(seq)];
 			const inputs = [last, mixFingerprint(document, id), seq.master.loudness, range];

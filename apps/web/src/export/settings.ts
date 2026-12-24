@@ -2,6 +2,7 @@
 // ranges, per-sequence remembered choices (S05:EX-014), plan-path names (S04:EX-005) and size estimates
 // (S05:EX-023).
 import {
+	DIALOG_EXPORT,
 	type EncoderChoice,
 	type EncodingCapabilities,
 	type ExportSettings,
@@ -29,8 +30,7 @@ import {
 } from '@jasper/project';
 
 export const MATCH_SEQUENCE_PRESET = { id: 'match-sequence-h264', label: 'Match Sequence – H.264' } as const;
-const DEFAULT_CRF = 18;
-const AUDIO_KBPS = 256;
+const { crf: DEFAULT_CRF, audioKbps: AUDIO_KBPS } = DIALOG_EXPORT;
 
 export type ExportEngineChoice = ExportSettings['engine'];
 export type ExportRangeChoice = 'entire' | 'in-out';

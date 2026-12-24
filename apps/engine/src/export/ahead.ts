@@ -1,11 +1,12 @@
 // Chunks of the next export drawn in advance (docs/wp-notes/gpu-render.md, idle-work.md): while the editor is idle, the
 // pieces of the project's last export that its edits changed are rendered into the segment cache with the same
-// settings. The next export then only joins.
+// settings; of a project never exported, the sequence on screen as the Export dialog would. The next export then only
+// joins.
 import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { type ExportSettings, ExportSettingsSchema } from '@jasper/api';
-import type { ProjectDocument } from '@jasper/project';
+import { type ExportSettings, ExportSettingsSchema, firstExportSettings } from '@jasper/api';
+import { type ProjectDocument, sequenceDuration } from '@jasper/project';
 import { z } from 'zod';
 import type { IdleProject, IdleSource, IdleTask } from '../idle/service.ts';
 import { type JobContext, JobError } from '../jobs/types.ts';
@@ -36,6 +37,13 @@ type AheadOptions = {
 	draw(ctx: JobContext, planned: PlannedExport, chunk: KeyedChunk): Promise<void>;
 };
 
+/** The first export of the sequence on screen; null = the dialog would refuse it, or no sequence is known. */
+function first(document: ProjectDocument, id: string | undefined): LastExport | null {
+	const seq = id && Object.hasOwn(document.sequences, id) ? document.sequences[id] : undefined;
+	if (!seq || seq.settings.width % 2 || seq.settings.height % 2 || !sequenceDuration(seq)) return null;
+	return { sequenceId: seq.id, settings: firstExportSettings(seq) };
+}
+
 export class ExportAhead {
 	/** The offered chunks of each project. */
 	private readonly offered = new Map<string, Map<string, { planned: PlannedExport; chunk: KeyedChunk }>>();
@@ -54,9 +62,10 @@ export class ExportAhead {
 		await atomicWriteFile(this.fileOf(projectId), JSON.stringify({ sequenceId, settings: kept }));
 	}
 
-	private async last(projectId: string): Promise<LastExport | null> {
+	private async last(projectId: string, document: ProjectDocument): Promise<LastExport | null> {
 		try {
-			return LastExportSchema.parse(JSON.parse(await readFile(this.fileOf(projectId), 'utf8')));
+			const last = LastExportSchema.parse(JSON.parse(await readFile(this.fileOf(projectId), 'utf8')));
+			return Object.hasOwn(document.sequences, last.sequenceId) ? last : null;
 		} catch {
 			return null; // (never exported, or by another version)
 		}
@@ -66,14 +75,14 @@ export class ExportAhead {
 		name: 'export chunks',
 		plan: async ({ projectId, document, revision, sequenceId, frame }: IdleProject) => {
 			this.offered.delete(projectId);
-			const last = await this.last(projectId);
-			if (!last || !document.sequences[last.sequenceId]) return [];
-			const found = await this.o.missing({ ...last, document, revision });
+			const next = (await this.last(projectId, document)) ?? first(document, sequenceId);
+			if (!next) return [];
+			const found = await this.o.missing({ ...next, document, revision });
 			if (!found) return [];
 			const { planned, chunks } = found;
 			this.offered.set(projectId, new Map(chunks.map((chunk) => [chunk.key, { planned, chunk }])));
 			const { num, den } = planned.snapshot.settings.fps;
-			const at = sequenceId === last.sequenceId ? (frame ?? 0) : 0;
+			const at = sequenceId === next.sequenceId ? (frame ?? 0) : 0;
 			return chunks.map((c): IdleTask => {
 				const away = at < c.start ? c.start - at : Math.max(0, at - c.end + 1);
 				return {

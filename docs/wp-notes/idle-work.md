@@ -32,7 +32,8 @@ Switches: Preferences ▸ Media Cache ▸ Render in advance (`idleRendering` in 
   playhead first, with 2 CPU slots. The capture browsers and encoders run at nice 19, in browsers of their own (a process
   cannot get its priority back). Compositions inside nested sequences are not made in advance. Without a playhead event
   the engine does not know the sequence on screen and nothing is made.
-- `export/ahead.ts` (export chunks): the pieces of the project's last export that its edits changed
+- `export/ahead.ts` (export chunks): the pieces of the project's last export that its edits changed; of a project never
+  exported, all of the sequence on screen with the settings the Export dialog opens with (`firstExportSettings`)
   ([gpu-render.md](gpu-render.md)); only with the GPU renderer.
 - `export/sound-ahead.ts` and `sound-design/ahead.ts` (the next export's sound, the next Sound Check:
   [audio-native.md](audio-native.md) "Made in advance"): orders 50 and 60; for the sequence on screen, or the first one.

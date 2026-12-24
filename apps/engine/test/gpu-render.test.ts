@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ExportResultSchema } from '@jasper/api';
+import { ExportResultSchema, firstExportSettings } from '@jasper/api';
 import { compareVideos } from '@jasper/testkit/oracle';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
 import { resolveNativeBinary } from '../src/tools/native-binary.ts';
@@ -294,6 +294,26 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		}
 		expect(await ask()).toEqual([]);
 		expect((await run(d, 'auto')).result.reusedFrames).toBe(100);
+	});
+
+	it('the first export of a project is drawn in advance too, as the dialog asks for it', async () => {
+		const d = await doc();
+		d.tx([{ type: 'clip.addSolid', at: 0, duration: 50, track: 'V3', color: [0.7, 0.2, 0.1, 0.5] }]);
+		const { exports, queue } = coreServices(app);
+		const project = { projectId: 'prj_NEVEREXPORTED001', document: d.doc, revision: d.revision };
+		const { signal } = new AbortController();
+		expect(await exports.ahead.source.plan(project, signal)).toEqual([]); // (no sequence on screen)
+		for (const t of await exports.ahead.source.plan({ ...project, sequenceId: d.seqId, frame: 0 }, signal))
+			await queue.wait(queue.submit({ ...t.job, priority: 'background' }).id);
+		const settings = firstExportSettings(d.doc.sequences[d.seqId]!);
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/exports',
+			headers: JSON_H,
+			payload: { envelope: d.envelope(), sequenceId: d.seqId, settings },
+		});
+		const done = await queue.wait(r.json().id as string);
+		expect(done.result, JSON.stringify(done.error)).toMatchObject({ renderPath: 'gpu', reusedFrames: 100 });
 	});
 
 	it('draws a still with text', async () => {
