@@ -74,6 +74,6 @@ worker (`engine.view`): they share its decoded frames. The Source monitor has a 
   the export's.
 - The export and the preview execute the same programs but not the same decoder or scaler of the graphics card: they are
   held to the parity limits of `scripts/perf/x100/compare.ts`, not to equal bytes.
-- Tried for scrubbing over web compositions and not kept, as six alternating runs showed no gain: the newest requests
-  first, the nearest captured picture meanwhile, and compiling the programs of later clips when idle.
+- Tried for scrubbing over web compositions and not kept, as results with and without them overlapped: the newest
+  requests first, the nearest captured picture meanwhile, and compiling the programs of later clips when idle.
 - Every monitor pixel passes through the browser's GPU process: other work of the graphics card shows as late frames.
