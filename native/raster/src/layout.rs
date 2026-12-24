@@ -11,6 +11,7 @@ use skia_safe::{
     },
     Color, Font, FontHinting, FontStyle, GlyphId, Point, Rect,
 };
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// Blink's LayoutUnit: 1/64 px.
@@ -51,13 +52,14 @@ pub fn style_fonts(paths: &[String], s: &Style) -> Result<StyleFonts, Refusal> {
         .iter()
         .map(|&i| fonts::face(&paths[i], s.weight, s.size, &s.axes))
         .collect::<Result<Vec<_>, _>>()?;
-    let mut font = Font::new(faces[0].typeface.clone(), s.size);
+    let size = s.strut.unwrap_or(s.size);
+    let mut font = Font::new(faces[0].typeface.clone(), size);
     dress(&mut font);
     let (_, m) = font.metrics();
     // A half rounds up, also where the arithmetic lands a hair below it.
     let ascent = (-m.ascent + 1e-3).round();
     let descent = (m.descent + 1e-3).round();
-    let line = unit(s.line_height * s.size);
+    let line = unit(s.line_height * size);
     let above = ascent + ((line - (ascent + descent)) / 2.0).floor();
     Ok(StyleFonts { faces, metrics: Metrics { ascent, descent, above, below: line - above } })
 }
@@ -104,7 +106,8 @@ pub struct Layout {
     pub cells: Vec<Option<Cell>>,
     pub width: f32,
     pub height: f32,
-    pub system_fonts: bool,
+    /// Fonts of this computer that stand in for missing letters (`fonts::installed`).
+    pub installed: BTreeSet<String>,
     pub metrics: Vec<Metrics>,
 }
 
@@ -146,7 +149,7 @@ pub fn text_style(s: &Style, faces: &[Face]) -> TextStyle {
     let mut names: Vec<&str> = faces.iter().map(|f| f.alias.as_str()).collect();
     // Neighbours with other spacing or features are shaped apart, as in a browser. Skia only parts them when their list of
     // fonts differs: this name is no font.
-    let apart = format!("~{} {:?}", s.spacing, s.features);
+    let apart = format!("~{} {} {:?}", s.spacing, s.raised, s.features);
     names.push(&apart);
     t.set_font_families(&names).set_font_size(s.size).set_letter_spacing(s.spacing).set_color(Color::BLACK);
     // Only an installed font that stands in for a missing letter is chosen by it: the document's faces have one each.
@@ -207,7 +210,7 @@ pub fn layout(scene: &TextScene, pieces: &[Vec<Range<usize>>]) -> Result<Layout,
         cells: vec![],
         width: 0.0,
         height: 0.0,
-        system_fonts: false,
+        installed: BTreeSet::new(),
         metrics: style_fonts.iter().map(|f| f.metrics).collect(),
     };
     for (index, block) in scene.blocks.iter().enumerate() {
@@ -288,7 +291,6 @@ impl Flow<'_> {
         let text = block.text.as_str();
         let spans = self.spans();
         let system = spans.iter().any(|(r, s)| needs_system(&text[r.clone()], &self.fonts[*s].faces));
-        self.out.system_fonts |= system;
         let mut faces: Vec<Face> = self.fonts[block.style].faces.clone();
         for (_, s) in &spans {
             faces.extend(self.fonts[*s].faces.iter().cloned());
@@ -590,6 +592,7 @@ impl Flow<'_> {
         for mut r in runs {
             r.line = line;
             r.pos.iter_mut().for_each(|q| q.offset((dx, baseline)));
+            fonts::note(&mut self.out.installed, &r, &self.fonts[r.style].faces);
             self.out.runs.push(r);
         }
         if let Some(rows) = rows {

@@ -1,5 +1,6 @@
 // Typefaces from font files. A document names exact files, so nothing is matched or synthesised here: the bytes are read
 // (WOFF and WOFF2 are unpacked), the variation axes are set, and every worker thread shares the result.
+use crate::layout::GlyphRun;
 use crate::Refusal;
 use sha2::{Digest, Sha256};
 use skia_safe::{
@@ -9,7 +10,7 @@ use skia_safe::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Mutex, OnceLock},
 };
 
@@ -137,19 +138,48 @@ fn system() -> FontMgr {
     SYSTEM.with(|s| s.borrow_mut().get_or_insert_with(FontMgr::new).clone())
 }
 
-/// Names the set of installed fonts. Pictures drawn with one of them are only valid while it stays the same.
-pub fn system_fingerprint() -> &'static str {
-    static PRINT: OnceLock<String> = OnceLock::new();
-    PRINT.get_or_init(|| {
-        let mut names: Vec<String> = system().family_names().collect();
-        names.sort();
-        let mut h = Sha256::new();
-        for n in names {
-            h.update(n.as_bytes());
-            h.update([0]);
-        }
-        hex(&h.finalize()[..8])
+/// The name a font of this computer has in scenes and keys: what a person calls it, then what is in it. The `head` table
+/// holds a checksum of the whole file, so another version of the font has another name.
+fn installed(t: &Typeface) -> String {
+    thread_local! { static NAMES: RefCell<HashMap<u32, String>> = RefCell::default(); }
+    NAMES.with(|n| {
+        n.borrow_mut()
+            .entry(t.unique_id())
+            .or_insert_with(|| {
+                let style = t.font_style();
+                let mut h = Sha256::new();
+                h.update(t.post_script_name().unwrap_or_default());
+                h.update(format!("{style:?} {}", t.count_glyphs()));
+                if let Some(head) = t.copy_table_data(u32::from_be_bytes(*b"head")) {
+                    h.update(head.as_bytes());
+                }
+                let bold = if *style.weight() >= 600 { " Bold" } else { "" };
+                format!("{}{bold}#{}", t.family_name(), hex(&h.finalize()[..6]))
+            })
+            .clone()
     })
+}
+
+/// A character that no font has. It is drawn as an empty box, here; another computer may have a font for it.
+pub const NO_FONT: &str = "#none";
+
+/// Remembers the font of a run when it is not one of the document's.
+pub fn note(list: &mut BTreeSet<String>, r: &GlyphRun, faces: &[Face]) {
+    let t = r.font.typeface();
+    if !faces.iter().any(|f| f.typeface.unique_id() == t.unique_id()) {
+        list.insert(installed(&t));
+    }
+    if r.glyphs.contains(&0) {
+        list.insert(NO_FONT.into());
+    }
+}
+
+/// A picture may only use the installed fonts its scene names: its key would not tell it from another computer's.
+pub fn agree(used: &BTreeSet<String>, named: &[String]) -> Result<(), Refusal> {
+    match used.iter().find(|f| !named.contains(f)) {
+        None => Ok(()),
+        Some(f) => Err(Refusal::new("installed-font", f.clone())),
+    }
 }
 
 thread_local! { static COLLECTIONS: RefCell<HashMap<(Vec<String>, bool), FontCollection>> = RefCell::new(HashMap::new()); }

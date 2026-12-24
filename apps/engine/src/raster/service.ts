@@ -1,12 +1,14 @@
 // Pictures of text, captions and shapes without a browser (docs/wp-notes/raster.md): plans what clips need, draws it with
 // jasper-raster, and keeps it in memory and on disk under names that only depend on what the pictures show.
 import { availableParallelism } from 'node:os';
+import { textSelectorExpressionHost } from '@jasper/expressions';
 import type { BakePlanner, BakeRequest } from '@jasper/frame-program';
 import type { RenderSnapshot, RenderVisualClip } from '@jasper/project';
 import {
 	type Box4,
 	type Measured,
 	type MeasureScene,
+	payloadFonts,
 	type RasterFrame,
 	type RasterPayload,
 	type RasterPicture,
@@ -35,6 +37,8 @@ export type Expanded = { pictures: { key: string; scene: Scene }[]; at: number[]
 export type RasterPlanner = BakePlanner & {
 	/** What the rasteriser does not draw, by clip: another producer has to. */
 	refused: ReadonlyMap<string, RasterRefused>;
+	/** Fonts of this computer that draw letters the document's fonts lack, by clip: elsewhere they look different. */
+	installed: ReadonlyMap<string, readonly string[]>;
 	/** Files of every font the pictures use. */
 	fonts: FontFiles;
 };
@@ -168,15 +172,24 @@ export class RasterService {
 	/** What a clip needs drawn, or why the rasteriser cannot. */
 	picture(
 		clip: RenderVisualClip,
-		doc: Pick<RenderSnapshot, 'fonts' | 'settings'>,
+		doc: Pick<RenderSnapshot, 'fonts' | 'settings' | 'expressions'>,
 	): Promise<RasterPicture | RasterRefused> {
-		return rasterPicture(clip, { fonts: doc.fonts, fps: doc.settings.fps, measure: this.measure });
+		const { fps, width, height } = doc.settings;
+		return rasterPicture(clip, {
+			fonts: doc.fonts,
+			fps,
+			frame: { width, height },
+			measure: this.measure,
+			// Null until the engine is loaded, which binding a snapshot's expressions does.
+			expressions: (id) => (doc.expressions ? textSelectorExpressionHost(doc.expressions, id) : null),
+		});
 	}
 
 	/** Measures the texts, captions and shapes of a snapshot. The planner answers at once from then on. */
 	async planner(doc: RenderSnapshot): Promise<RasterPlanner> {
 		const found = new Map<RenderVisualClip, RasterPicture | RasterRefused>();
 		const refused = new Map<string, RasterRefused>();
+		const installed = new Map<string, string[]>();
 		await Promise.all(
 			[...clipsOf(doc)].map(async ({ clip, doc }) => {
 				const s = clip.source;
@@ -184,17 +197,15 @@ export class RasterService {
 				const p = await this.picture(clip, doc);
 				found.set(clip, p);
 				if ('refused' in p) refused.set(clip.clipId, p);
+				else if (p.payload.installed) installed.set(clip.clipId, p.payload.installed);
 			}),
 		);
 		const names = new Set<string>();
-		for (const p of found.values())
-			if ('payload' in p) {
-				const own = p.payload.kind === 'still' ? p.payload.scene : p.payload;
-				if ('fonts' in own) for (const f of own.fonts) names.add(f);
-			}
+		for (const p of found.values()) if ('payload' in p) for (const f of payloadFonts(p.payload)) names.add(f);
 		const fonts = await this.o.fonts.load(names);
 		return {
 			refused,
+			installed,
 			fonts,
 			picture(clip) {
 				const p = found.get(clip);

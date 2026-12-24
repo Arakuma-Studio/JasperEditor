@@ -6,7 +6,8 @@ import { type ChromeOracle, startChromeOracle } from './raster/chrome.ts';
 import { compare, drawCase, startRaster } from './raster/draw.ts';
 
 /** Chrome puts each slanted letter on a whole pixel; the rasteriser puts it where the layout says. */
-const FLOORS: Record<string, number> = { faux: 0.96 };
+/** Chrome draws a turned letter from a reduced texture whose baseline is on whole pixels, up to half a pixel off its own matrix. */
+const FLOORS: Record<string, number> = { 'camera-3d': 0.95 };
 
 describe.runIf(process.env.JASPER_RASTER_ORACLE === '1')('jasper-raster against Chrome', () => {
 	const raster = startRaster();

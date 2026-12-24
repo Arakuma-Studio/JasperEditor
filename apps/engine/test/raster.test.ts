@@ -35,7 +35,15 @@ describe.skipIf(!built)('jasper-raster', () => {
 		...captions,
 		...shapes,
 		...pick(animations, ['slide-up-6', 'blur-6', 'rotate-in-6', 'typewriter-6', 'mask-char']),
-		...pick(animators, ['jitter', 'fly-in-3d', 'bounce-stroked', 'fade-inside', 'scramble']),
+		...pick(animators, [
+			'jitter',
+			'fly-in-3d',
+			'bounce-stroked',
+			'fade-inside',
+			'scramble',
+			'camera-3d',
+			'blended',
+		]),
 	])('$name looks as it did', async (c) => {
 		const { image } = await drawCase(raster, c);
 		// Vector instructions of different processors round differently.

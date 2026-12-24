@@ -31,7 +31,7 @@ export type ChromeOracle = {
 };
 
 /** Room for what a layer draws left of and above its box. */
-const MARGIN = 256;
+const MARGIN = 512;
 const SIZE = { width: 2560, height: 1600 };
 
 export async function startChromeOracle(args: string[] = []): Promise<ChromeOracle> {

@@ -22,6 +22,9 @@ export const clipOf = (c: OracleCase) =>
 		start: 0,
 		sourceIn: 0,
 		speed: { rate: 1, reverse: false },
+		transform: null,
+		opacity: { value: 100, keyframes: [] },
+		masks: [],
 		effects: [],
 		...c.clip,
 	}) as unknown as RenderVisualClip;
@@ -29,7 +32,7 @@ export const clipOf = (c: OracleCase) =>
 export async function pictureOf(raster: RasterService, c: OracleCase): Promise<RasterPicture> {
 	const p = await raster.picture(clipOf(c), {
 		fonts: c.fonts,
-		settings: { fps: FPS } as RenderSnapshot['settings'],
+		settings: { fps: FPS, width: 2560, height: 1600 } as RenderSnapshot['settings'],
 	});
 	if ('refused' in p) throw new Error(`${c.name}: refused ${p.refused} (${p.detail})`);
 	return p;
