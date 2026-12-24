@@ -471,7 +471,7 @@ type EncodeParams = {
 	gop?: number;
 	/** Proxy/realtime tuning (fast presets, no B-frame lookahead). */
 	realtime?: boolean;
-	/** No B-frames (smart-rendering pieces: joined as one raw H.264 stream without timestamps). */
+	/** No B-frames (smart-rendering pieces: the join gives them the decode delay of the copied sources only). */
 	noBFrames?: boolean;
 	threads?: number;
 	/**
@@ -792,7 +792,8 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 		default:
 			video.push(...rate(1.2), '-g', String(gop));
 	}
-	// B-frames can lose frames at joins with copied GOPs. OpenH264 never produces B-frames.
+	// The decode timeline of a smart-render join leaves room for the copied sources' B-frames only (export/smart.ts
+	// `joinTiming`). OpenH264 never produces B-frames.
 	if (p.noBFrames && (enc === 'libx264' || HW_H264.some((h) => h.encoder === enc))) video.push('-bf', '0');
 	if (!filters.includes('hwupload')) video.push('-pix_fmt', pix);
 	if (p.threads && !HW_ALL.some((h) => h.encoder === enc)) video.push('-threads', String(p.threads));

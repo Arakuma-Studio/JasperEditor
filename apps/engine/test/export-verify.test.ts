@@ -290,6 +290,33 @@ describe('verify_export on fixture exports with known defects', () => {
 		expect(failing(r.rows)).toEqual(['av-skew']);
 	});
 
+	it('finds frames shown out of order and a picture that does not start at 0', {
+		timeout: 60_000,
+	}, async () => {
+		const clean = join(dir, 'clean.mp4');
+		const retimed = (name: string, pts: string) => {
+			const out = join(dir, name);
+			const filter = `setts=pts='${pts}':dts=DTS-4*DURATION`;
+			execFileSync(TEST_FFMPEG, ['-v', 'error', '-y', '-i', clean, '-c', 'copy', '-bsf:v', filter, out]);
+			return out;
+		};
+		const decode = async (file: string) => {
+			const r = await verifyExportFile({ ff, file, context: context(), target: null, checks: 'full' });
+			expect(r.verified).toBe(false);
+			return rowsOf(r.rows, 'decode')[0]!;
+		};
+		// frames 11 and 12 trade their times
+		const swapped = 'PTS+DURATION*(eq(N,11)-eq(N,12))';
+		expect(await decode(retimed('swapped.mp4', swapped))).toMatchObject({
+			status: 'fail',
+			message: expect.stringMatching(/ of 90 frames are shown out of order \(the first is frame 12\)/),
+		});
+		expect(await decode(retimed('late.mp4', 'PTS+2*DURATION'))).toMatchObject({
+			status: 'fail',
+			message: expect.stringContaining('starts at 0.066 s'),
+		});
+	});
+
 	it('finds wrong loudness and a true peak over the ceiling', { timeout: 60_000 }, async () => {
 		const quiet = make('quiet.mp4', video(), '0.02*sin(2*PI*440*t)');
 		const q = await verifyExportFile({ ff, file: quiet, context: context(), target: null, checks: 'full' });
