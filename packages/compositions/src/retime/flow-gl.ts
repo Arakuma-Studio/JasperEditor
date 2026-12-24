@@ -8,16 +8,15 @@
 //
 // Pictures are straight RGBA 0…1 (canvases uploaded without premultiplication); the output canvas holds straight RGBA.
 import {
-	FLOW_BLOCK,
-	FLOW_CHOICE_SHARPNESS,
-	FLOW_CONSISTENCY_BASE,
-	FLOW_CONSISTENCY_SLOPE,
-	FLOW_DELTA,
-	FLOW_PHOTO_WEIGHT,
-	FLOW_RADIUS,
-	FLOW_SLOW_BIAS,
-	pyramidLevels,
-} from '@jasper/project';
+	FLOW_FINE_FS,
+	FLOW_HALF_FS,
+	FLOW_LUMA_FS,
+	FLOW_MATCH_FS,
+	FLOW_MEDIAN_FS,
+	flowInterpFs,
+	frameBlendFs,
+} from '@jasper/frame-program';
+import { FLOW_BLOCK, FLOW_RADIUS, pyramidLevels } from '@jasper/project';
 
 type Src = TexImageSource;
 
@@ -25,283 +24,6 @@ const VERT = /* glsl */ `#version 300 es
 void main() {
   vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}`;
-
-const HEAD = /* glsl */ `#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2D;
-`;
-
-const LUMA = `${HEAD}
-uniform sampler2D uA;
-uniform sampler2D uB;
-uniform ivec2 uSrc;
-uniform int uK;
-out vec4 o;
-float L(vec4 p) { return 0.2126 * p.r + 0.7152 * p.g + 0.0722 * p.b + 0.25 * p.a; }
-void main() {
-  ivec2 q = ivec2(gl_FragCoord.xy);
-  float sa = 0.0, sb = 0.0;
-  for (int j = 0; j < 16; j++) {
-    if (j >= uK) break;
-    int yy = min(uSrc.y - 1, q.y * uK + j);
-    for (int i = 0; i < 16; i++) {
-      if (i >= uK) break;
-      int xx = min(uSrc.x - 1, q.x * uK + i);
-      sa += L(texelFetch(uA, ivec2(xx, yy), 0));
-      sb += L(texelFetch(uB, ivec2(xx, yy), 0));
-    }
-  }
-  float inv = 1.0 / float(uK * uK);
-  o = vec4(sa * inv, sb * inv, 0.0, 1.0);
-}`;
-
-const HALF = `${HEAD}
-uniform sampler2D uP;
-uniform ivec2 uSize;
-out vec4 o;
-void main() {
-  ivec2 q = ivec2(gl_FragCoord.xy);
-  int x0 = min(uSize.x - 1, q.x * 2), x1 = min(uSize.x - 1, q.x * 2 + 1);
-  int y0 = min(uSize.y - 1, q.y * 2), y1 = min(uSize.y - 1, q.y * 2 + 1);
-  o = (texelFetch(uP, ivec2(x0, y0), 0) + texelFetch(uP, ivec2(x1, y0), 0)
-     + texelFetch(uP, ivec2(x0, y1), 0) + texelFetch(uP, ivec2(x1, y1), 0)) * 0.25;
-}`;
-
-/** SAD of a block; `dir` 0 = A→B (r = A, g = B), 1 = B→A. */
-const SAD = /* glsl */ `
-uniform sampler2D uLevel;
-uniform ivec2 uLevelSize;
-float sad(int dir, int bx, int by, int bs, int dx, int dy) {
-  float s = 0.0;
-  for (int y = 0; y < 16; y++) {
-    if (y >= bs) break;
-    int ya = clamp(by + y, 0, uLevelSize.y - 1);
-    int yb = clamp(by + y + dy, 0, uLevelSize.y - 1);
-    for (int x = 0; x < 16; x++) {
-      if (x >= bs) break;
-      int xa = clamp(bx + x, 0, uLevelSize.x - 1);
-      int xb = clamp(bx + x + dx, 0, uLevelSize.x - 1);
-      vec2 pa = texelFetch(uLevel, ivec2(xa, ya), 0).rg;
-      vec2 pb = texelFetch(uLevel, ivec2(xb, yb), 0).rg;
-      float a = dir == 0 ? pa.r : pa.g;
-      float b = dir == 0 ? pb.g : pb.r;
-      s += abs(a - b);
-    }
-  }
-  return s;
-}`;
-
-const MATCH = `${HEAD}
-${SAD}
-uniform sampler2D uPrev;
-uniform ivec2 uGrid;
-uniform int uK;
-uniform int uLbs;
-uniform int uR;
-uniform int uTop;
-uniform int uBs;
-out vec4 o;
-ivec2 search(int dir, int c, int rr) {
-  int bx = (c * uBs) / uK;
-  int by = (rr * uBs) / uK;
-  ivec2 seeds[6];
-  int n = 0;
-  seeds[n++] = ivec2(0);
-  if (uTop == 0) {
-    ivec2 nb[5] = ivec2[5](ivec2(0, 0), ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
-    for (int i = 0; i < 5; i++) {
-      ivec2 g = ivec2(c, rr) + nb[i];
-      if (g.x < 0 || g.y < 0 || g.x >= uGrid.x || g.y >= uGrid.y) continue;
-      vec4 pv = texelFetch(uPrev, g, 0);
-      vec2 v = dir == 0 ? pv.xy : pv.zw;
-      seeds[n++] = ivec2(round(v)) * 2;
-    }
-  }
-  // insertion sort (x, then y), like the CPU's lexicographic sort
-  for (int i = 1; i < 6; i++) {
-    if (i >= n) break;
-    ivec2 key = seeds[i];
-    int j = i - 1;
-    while (j >= 0 && (seeds[j].x > key.x || (seeds[j].x == key.x && seeds[j].y > key.y))) {
-      seeds[j + 1] = seeds[j];
-      j--;
-    }
-    seeds[j + 1] = key;
-  }
-  ivec2 best = ivec2(0);
-  float bestE = 3.0e38;
-  for (int s = 0; s < 6; s++) {
-    if (s >= n) break;
-    if (s > 0 && seeds[s] == seeds[s - 1]) continue;
-    for (int dy = -4; dy <= 4; dy++) {
-      if (dy < -uR || dy > uR) continue;
-      for (int dx = -4; dx <= 4; dx++) {
-        if (dx < -uR || dx > uR) continue;
-        ivec2 d = seeds[s] + ivec2(dx, dy);
-        float e = sad(dir, bx, by, uLbs, d.x, d.y) + 1.0e-4 * float(abs(d.x) + abs(d.y));
-        if (e < bestE) { bestE = e; best = d; }
-      }
-    }
-  }
-  return best;
-}
-void main() {
-  ivec2 q = ivec2(gl_FragCoord.xy);
-  o = vec4(vec2(search(0, q.x, q.y)), vec2(search(1, q.x, q.y)));
-}`;
-
-const FINE = `${HEAD}
-${SAD}
-uniform sampler2D uVec;
-uniform int uBs;
-out vec4 o;
-float fit(float em, float e0, float ep) {
-  float den = em - 2.0 * e0 + ep;
-  return den > 1.0e-6 ? clamp((0.5 * (em - ep)) / den, -0.5, 0.5) : 0.0;
-}
-vec2 refine(int dir, ivec2 t, vec2 dv) {
-  int bx = t.x * uBs, by = t.y * uBs;
-  int dx = int(round(dv.x)), dy = int(round(dv.y));
-  float e0 = sad(dir, bx, by, uBs, dx, dy);
-  float sx = fit(sad(dir, bx, by, uBs, dx - 1, dy), e0, sad(dir, bx, by, uBs, dx + 1, dy));
-  float sy = fit(sad(dir, bx, by, uBs, dx, dy - 1), e0, sad(dir, bx, by, uBs, dx, dy + 1));
-  return vec2(float(dx) + sx, float(dy) + sy);
-}
-void main() {
-  ivec2 q = ivec2(gl_FragCoord.xy);
-  vec4 v = texelFetch(uVec, q, 0);
-  o = vec4(refine(0, q, v.xy), refine(1, q, v.zw));
-}`;
-
-const MEDIAN = `${HEAD}
-uniform sampler2D uFine;
-uniform ivec2 uGrid;
-out vec4 o;
-float med(float v[9], int n) {
-  for (int i = 1; i < 9; i++) {
-    if (i >= n) break;
-    float key = v[i];
-    int j = i - 1;
-    while (j >= 0 && v[j] > key) { v[j + 1] = v[j]; j--; }
-    v[j + 1] = key;
-  }
-  return v[n >> 1];
-}
-void main() {
-  ivec2 q = ivec2(gl_FragCoord.xy);
-  float a[9]; float b[9]; float c[9]; float d[9];
-  int n = 0;
-  for (int dr = -1; dr <= 1; dr++)
-    for (int dc = -1; dc <= 1; dc++) {
-      ivec2 g = q + ivec2(dc, dr);
-      if (g.x < 0 || g.y < 0 || g.x >= uGrid.x || g.y >= uGrid.y) continue;
-      vec4 v = texelFetch(uFine, g, 0);
-      a[n] = v.x; b[n] = v.y; c[n] = v.z; d[n] = v.w;
-      n++;
-    }
-  o = vec4(med(a, n), med(b, n), med(c, n), med(d, n));
-}`;
-
-const INTERP = `${HEAD}
-uniform sampler2D uA;
-uniform sampler2D uB;
-uniform sampler2D uFlow;
-uniform ivec2 uSize;
-uniform ivec2 uGrid;
-uniform float uK;
-uniform float uBlock;
-uniform float uW;
-out vec4 o;
-vec4 smp(sampler2D t, vec2 p) {
-  vec2 f = clamp(p - 0.5, vec2(0.0), vec2(uSize - 1));
-  ivec2 i0 = ivec2(floor(f));
-  ivec2 i1 = min(i0 + 1, uSize - 1);
-  vec2 w = f - vec2(i0);
-  vec4 top = mix(texelFetch(t, i0, 0), texelFetch(t, ivec2(i1.x, i0.y), 0), w.x);
-  vec4 bot = mix(texelFetch(t, ivec2(i0.x, i1.y), 0), texelFetch(t, i1, 0), w.x);
-  return mix(top, bot, w.y);
-}
-// Bilinear between tile centres; dir 0 = A→B (xy), 1 = B→A (zw). Analysis px in, full px out.
-vec2 flowAt(int dir, vec2 p) {
-  vec2 a = p / uK;
-  vec2 f = clamp(a / uBlock - 0.5, vec2(0.0), vec2(uGrid - 1));
-  ivec2 i0 = ivec2(floor(f));
-  ivec2 i1 = min(i0 + 1, uGrid - 1);
-  vec2 w = f - vec2(i0);
-  vec4 v00 = texelFetch(uFlow, i0, 0), v10 = texelFetch(uFlow, ivec2(i1.x, i0.y), 0);
-  vec4 v01 = texelFetch(uFlow, ivec2(i0.x, i1.y), 0), v11 = texelFetch(uFlow, i1, 0);
-  vec4 top = v00 + (v10 - v00) * w.x;
-  vec4 bot = v01 + (v11 - v01) * w.x;
-  vec4 v = top + (bot - top) * w.y;
-  return (dir == 0 ? v.xy : v.zw) * uK;
-}
-vec2 tileVec(int dir, ivec2 g) {
-  vec4 v = texelFetch(uFlow, clamp(g, ivec2(0), uGrid - 1), 0);
-  return (dir == 0 ? v.xy : v.zw) * uK;
-}
-float match(vec2 u, vec2 v) {
-  float err = length(u - v);
-  float t0 = ${FLOW_CONSISTENCY_BASE.toFixed(6)} + ${FLOW_CONSISTENCY_SLOPE.toFixed(6)} * length(v);
-  return clamp(2.0 - err / t0, 0.0, 1.0);
-}
-void main() {
-  vec2 p = gl_FragCoord.xy;
-  // flip: texture row 0 is the picture's top (uploaded with UNPACK_FLIP_Y false)
-  p.y = float(uSize.y) - p.y;
-  vec2 cand[10];
-  cand[0] = flowAt(0, p);
-  cand[1] = -flowAt(1, p);
-  vec2 a = p / uK;
-  vec2 f = clamp(a / uBlock - 0.5, vec2(0.0), vec2(uGrid - 1));
-  ivec2 g0 = ivec2(floor(f));
-  cand[2] = tileVec(0, g0); cand[3] = tileVec(0, g0 + ivec2(1, 0));
-  cand[4] = tileVec(0, g0 + ivec2(0, 1)); cand[5] = tileVec(0, g0 + ivec2(1, 1));
-  cand[6] = -tileVec(1, g0); cand[7] = -tileVec(1, g0 + ivec2(1, 0));
-  cand[8] = -tileVec(1, g0 + ivec2(0, 1)); cand[9] = -tileVec(1, g0 + ivec2(1, 1));
-  vec4 cols[10];
-  float scores[10];
-  float best = -3.0e38;
-  for (int h = 0; h < 10; h++) {
-    vec2 v = cand[h];
-    vec2 qa = p - uW * v;
-    vec2 qb = p + (1.0 - uW) * v;
-    float ca = match(flowAt(0, qa), v);
-    float cb = match(-flowAt(1, qb), v);
-    vec4 sa = smp(uA, qa);
-    vec4 sb = smp(uB, qb);
-    float wa = (1.0 - uW) * (ca + ${FLOW_DELTA.toFixed(6)});
-    float wb = uW * (cb + ${FLOW_DELTA.toFixed(6)});
-    cols[h] = (sa * wa + sb * wb) / (wa + wb);
-    vec3 dd = abs(sa.rgb - sb.rgb);
-    float photo = dd.r + dd.g + dd.b;
-    float s = ca + cb - ${FLOW_PHOTO_WEIGHT.toFixed(6)} * photo * ca * cb - ${FLOW_SLOW_BIAS.toFixed(6)} * length(v);
-    scores[h] = s;
-    best = max(best, s);
-  }
-  vec4 acc = vec4(0.0);
-  float sum = 0.0;
-  for (int h = 0; h < 10; h++) {
-    float e = exp(${FLOW_CHOICE_SHARPNESS.toFixed(6)} * (scores[h] - best));
-    sum += e;
-    acc += cols[h] * e;
-  }
-  o = acc / sum;
-}`;
-
-const BLEND = `${HEAD}
-uniform sampler2D uA;
-uniform sampler2D uB;
-uniform ivec2 uSize;
-uniform float uW;
-uniform int uOne;
-out vec4 o;
-void main() {
-  ivec2 q = ivec2(gl_FragCoord.xy);
-  q.y = uSize.y - 1 - q.y;
-  vec4 a = texelFetch(uA, q, 0);
-  o = uOne == 1 ? a : a + (texelFetch(uB, q, 0) - a) * uW;
 }`;
 
 type Target = { tex: WebGLTexture; fb: WebGLFramebuffer; w: number; h: number };
@@ -436,7 +158,7 @@ export class RetimeCompositor {
 		this.sizeCanvas(width, height);
 		this.upload(this.texA, a);
 		if (b) this.upload(this.texB, b);
-		const p = this.prog('blend', BLEND);
+		const p = this.prog('blend', frameBlendFs(false));
 		this.activate(p);
 		this.bindTex(p, 'uA', 0, this.texA);
 		this.bindTex(p, 'uB', 1, b ? this.texB : this.texA);
@@ -473,7 +195,7 @@ export class RetimeCompositor {
 			this.flowKey = key;
 		}
 		const grid = this.grid(analysis);
-		const p = this.prog('interp', INTERP);
+		const p = this.prog('interp', flowInterpFs(false));
 		this.activate(p);
 		this.bindTex(p, 'uA', 0, this.texA);
 		this.bindTex(p, 'uB', 1, this.texB);
@@ -499,7 +221,7 @@ export class RetimeCompositor {
 		const { cols, rows } = this.grid(analysis);
 		// Analysis luma (both frames).
 		const l0 = this.target('lum0', analysis.w, analysis.h, 'rg32f');
-		let p = this.prog('luma', LUMA);
+		let p = this.prog('luma', FLOW_LUMA_FS);
 		this.activate(p);
 		this.bindTex(p, 'uA', 0, this.texA);
 		this.bindTex(p, 'uB', 1, this.texB);
@@ -508,7 +230,7 @@ export class RetimeCompositor {
 		this.draw(l0.fb, l0.w, l0.h);
 		const levels: Target[] = [l0];
 		const nLevels = pyramidLevels(analysis.w, analysis.h);
-		p = this.prog('half', HALF);
+		p = this.prog('half', FLOW_HALF_FS);
 		for (let i = 1; i < nLevels; i++) {
 			const prev = levels[i - 1]!;
 			const t = this.target(
@@ -528,7 +250,7 @@ export class RetimeCompositor {
 		const vecB = this.target('vecB', cols, rows, 'rgba32f');
 		let cur = vecA;
 		let prev = vecB;
-		const pm = this.prog('match', MATCH);
+		const pm = this.prog('match', FLOW_MATCH_FS);
 		const top = nLevels - 1;
 		const ok = analysis.w >= FLOW_BLOCK && analysis.h >= FLOW_BLOCK;
 		for (let level = top; level >= 0; level--) {
@@ -550,7 +272,7 @@ export class RetimeCompositor {
 		const ints = prev;
 		// Sub-pixel parabola at level 0, then the 3×3 median.
 		const fine = this.target('fine', cols, rows, 'rgba32f');
-		const pf = this.prog('fine', FINE);
+		const pf = this.prog('fine', FLOW_FINE_FS);
 		this.activate(pf);
 		this.bindTex(pf, 'uLevel', 0, l0.tex);
 		this.bindTex(pf, 'uVec', 1, ints.tex);
@@ -558,7 +280,7 @@ export class RetimeCompositor {
 		gl.uniform1i(gl.getUniformLocation(pf, 'uBs'), FLOW_BLOCK);
 		this.draw(fine.fb, cols, rows);
 		const flow = this.target('flow', cols, rows, 'rgba32f');
-		const pmed = this.prog('median', MEDIAN);
+		const pmed = this.prog('median', FLOW_MEDIAN_FS);
 		this.activate(pmed);
 		this.bindTex(pmed, 'uFine', 0, fine.tex);
 		gl.uniform2i(gl.getUniformLocation(pmed, 'uGrid'), cols, rows);

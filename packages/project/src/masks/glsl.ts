@@ -5,9 +5,12 @@
 // Modes: 0 = apply (Opacity masks: premultiplied picture × coverage), 1 = mix (an effect limited to its masks:
 // mix(original, effected, coverage)), 2 = coverage (white × coverage, for tests and the matte view).
 // Pixel centres come from gl_FragCoord (exact half-integers): the pass draws into the bottom-left `u_size` of the
-// host canvas, flipped, so canvas px = (x, H − y).
+// host canvas, flipped, so canvas px = (x, H − y); frame programs keep row 0 at the top (`topDown`).
 
-export const MASK_FRAGMENT_SHADER = /* glsl */ `#version 300 es
+export const MASK_FRAGMENT_SHADER = maskFragmentShader(false);
+
+export function maskFragmentShader(topDown: boolean): string {
+	return /* glsl */ `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -141,7 +144,7 @@ float maskCoverage(vec2 p) {
 }
 
 void main() {
-  vec2 p = vec2(gl_FragCoord.x, u_size.y - gl_FragCoord.y);
+  vec2 p = ${topDown ? 'gl_FragCoord.xy' : 'vec2(gl_FragCoord.x, u_size.y - gl_FragCoord.y)'};
   vec2 uv = p / u_size;
   float cov = u_maskCount > 0 ? maskCoverage(p) : 1.0;
   if (u_passMode == 2) {
@@ -157,3 +160,4 @@ void main() {
   fragColor = src * cov;
 }
 `;
+}
