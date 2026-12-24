@@ -5,10 +5,11 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, createWriteStream, readdirSync, readFileSync, statSync } from 'node:fs';
 import {
 	copyFile,
 	type FileHandle,
+	link,
 	mkdir,
 	mkdtemp,
 	open,
@@ -4122,13 +4123,25 @@ export class ExportService {
 			...['-map', '0:v:0'],
 			...(sound ? ['-map', '1:a:0', '-c', 'copy'] : ['-c:v', 'copy', '-an']),
 			...['-bsf:v', joinTiming(Math.max(...parts.map((p) => p.meta.reorder)), o.fps)],
-			...(ext !== 'webm' ? ['-movflags', '+faststart'] : []),
-			...['-f', ext, output],
 		];
 		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
-		ctx.log(`ffmpeg ${commandLine(args)}`);
+		const mux = (index: readonly string[]) => {
+			const all = [...args, ...index, '-f', ext, output];
+			ctx.log(`ffmpeg ${commandLine(all)}`);
+			return this.deps.ff.run(all, { signal: ctx.signal, onSpawn: ctx.trackChild });
+		};
 		const report = this.report(ctx);
-		await report.time('join', () => this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild }));
+		await report.time('join', async () => {
+			if (ext === 'webm') return mux([]);
+			// Room for the index in front: `faststart` writes the whole file twice. At most ≈ 44 bytes of index per frame and
+			// 28 per packet of sound; a file that needs more takes the second pass.
+			const seconds = (o.frames * o.fps.den) / o.fps.num;
+			const room = 16_384 + 44 * o.frames + (sound ? Math.ceil(seconds * 100) * 28 : 0);
+			return mux(['-moov_size', String(room)]).catch((e) => {
+				if (ctx.signal.aborted) throw e;
+				return mux(['-movflags', '+faststart']);
+			});
+		});
 		const joined = await report.time('frameCheck', () => readSourceFrames(this.deps.ff, output, ctx.signal));
 		if (joined.times.length !== o.frames || !constantRate(joined.times, o.fps))
 			throw new JobError(
@@ -5535,8 +5548,19 @@ function withExtension(dest: string, ext: string): string {
 		: dest + ext;
 }
 
+/** Gives the finished file `src` a second name, without copying its bytes: false = the disk cannot (another one…). */
+async function linked(src: string, dest: string): Promise<boolean> {
+	try {
+		await link(src, dest);
+		return true;
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw e;
+		return false;
+	}
+}
+
 /**
- * Copies to `dest`, replacing a file there atomically (start_export `overwrite`): the bytes go to a hidden temporary
+ * Places a finished file at `dest` (a hard link, or a copy where the disk has none), replacing a file there atomically (start_export `overwrite`): the bytes go to a hidden temporary
  * file in the same folder (claimed through `claimed` first, so a cancelled job deletes it), are synced, and the
  * temporary file is renamed over `dest`, then the folder is synced. The old file stays until the new one is complete;
  * a failure or cancel leaves it untouched. `replaced`: a file was there.
@@ -5550,11 +5574,10 @@ export async function copyReplacing(
 	await mkdir(dir, { recursive: true });
 	opts.signal?.throwIfAborted();
 	const tmp = join(dir, `.${basename(dest)}.${randomBytes(6).toString('hex')}.partial`);
-	const out = await open(tmp, 'wx');
 	opts.claimed?.(tmp);
 	try {
-		// the stream closes `out` when it ends (a FileHandle cannot close under an open stream); sync through a new handle
-		await pipeline(createReadStream(src), out.createWriteStream(), { signal: opts.signal });
+		if (!(await linked(src, tmp)))
+			await pipeline(createReadStream(src), createWriteStream(tmp, { flags: 'wx' }), { signal: opts.signal });
 		const fh = await open(tmp, 'r+');
 		try {
 			await fh.sync();
@@ -5570,14 +5593,13 @@ export async function copyReplacing(
 		await fsyncDir(dir);
 		return { path: dest, replaced };
 	} catch (e) {
-		await out.close().catch(() => undefined);
 		await rm(tmp, { force: true }).catch(() => undefined);
 		throw e;
 	}
 }
 
 /**
- * Copies to `dest`, appending " (2)", " (3)"… instead of overwriting (S04:EX-007). The name is claimed with an
+ * Places a finished file at `dest` (a hard link, or a copy where the disk has none), appending " (2)", " (3)"… instead of overwriting (S04:EX-007). The name is claimed with an
  * exclusive create (no race with another export picking the same name) and reported through `claimed` before
  * any byte is written, so a cancelled job can delete it; the copy stops when `signal` aborts (mcp-cli §2).
  */
@@ -5592,21 +5614,22 @@ export async function copyNoOverwrite(
 	for (let i = 1; ; i++) {
 		const candidate = i === 1 ? dest : join(dirname(dest), `${stem} (${i})${ext}`);
 		opts.signal?.throwIfAborted();
-		let out: FileHandle;
+		let out: FileHandle | null;
 		try {
-			out = await open(candidate, 'wx');
+			out = (await linked(src, candidate)) ? null : await open(candidate, 'wx');
 		} catch (e) {
 			if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
 			throw e;
 		}
 		opts.claimed?.(candidate);
 		try {
-			await pipeline(createReadStream(src), out.createWriteStream(), { signal: opts.signal });
+			opts.signal?.throwIfAborted();
+			if (out) await pipeline(createReadStream(src), out.createWriteStream(), { signal: opts.signal });
 		} catch (e) {
 			await rm(candidate, { force: true }).catch(() => undefined);
 			throw e;
 		} finally {
-			await out.close().catch(() => undefined);
+			await out?.close().catch(() => undefined);
 		}
 		return candidate;
 	}

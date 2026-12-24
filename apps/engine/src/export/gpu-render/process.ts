@@ -55,7 +55,6 @@ export class RenderProcess {
 	private running: Promise<Running> | null = null;
 	private child: ChildProcessWithoutNullStreams | null = null;
 	private readonly open = new Map<number, Open>();
-	private nextJob = 1;
 	private closed = false;
 
 	constructor(private readonly o: RenderProcessOptions) {}
@@ -67,12 +66,6 @@ export class RenderProcess {
 	/** Starts the process if needed; what it said about the machine. */
 	async hello(): Promise<Hello> {
 		return (await this.start()).hello;
-	}
-
-	newJob(): number {
-		const id = this.nextJob;
-		this.nextJob = id >= 0xffff_fffe ? 1 : id + 1;
-		return id;
 	}
 
 	/** Runs a job: its setup, then its messages (each with the job's number). Rejects with `RenderFailure`. */
@@ -90,6 +83,7 @@ export class RenderProcess {
 			const settle = <A>(then: (a: A) => void) => {
 				return (a: A) => {
 					this.open.delete(job);
+					if (this.closed) this.retire();
 					signal?.removeEventListener('abort', stop);
 					then(a);
 				};
@@ -210,6 +204,12 @@ export class RenderProcess {
 				);
 			}
 		}
+	}
+
+	/** Takes no more jobs and ends after those it has. */
+	retire(): void {
+		this.closed = true;
+		if (!this.open.size) this.child?.kill();
 	}
 
 	close(): void {

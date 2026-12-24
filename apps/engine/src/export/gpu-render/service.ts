@@ -24,15 +24,21 @@ import { FILE_MEDIA, fileSnapshot } from './file-snapshot.ts';
 import type { PlanRequest, PlanResult } from './plan.ts';
 import { PlanPool } from './plan-pool.ts';
 import { RenderFailure, type RenderPicture, RenderProcess } from './process.ts';
-import { type FileEvent, KIND, message, withJob } from './protocol.ts';
+import { type FileEvent, type Hello, KIND, message, withJob } from './protocol.ts';
 
-/** What is drawn at once: ranges in the process, and those planned while they run. */
-const WORKERS = 2;
-const AHEAD = 1;
-/** Textures of one range worker (MB). With two workers and stills the process then takes up to ≈ 7 GB of the card. */
-const MEMORY_MB = 1536;
-/** Free memory of the card (bytes) under which one worker has to do. */
-const TWO_WORKERS_FREE = 7.5e9;
+/** Runs of an export planned or captured at once. The first `PAGE_LANES` take those with web pages first. */
+const LANES = 4;
+const PAGE_LANES = 2;
+/**
+ * What the process may take of the card: ranges drawn at once, textures of each (MB), hardware decoders of each. It
+ * needs ≈ 1.5 GB more than its textures; `free` = memory of the card (bytes) a tier asks for. Other programs come and
+ * go: when memory runs out the next tier goes on.
+ */
+const TIERS = [
+	{ workers: 2, memory: 1536, decoders: 6, free: 7.5e9 },
+	{ workers: 1, memory: 1024, decoders: 4, free: 3.5e9 },
+	{ workers: 1, memory: 512, decoders: 2, free: 0 },
+];
 /** Longest run of pieces in one job: the encoder and the decoders go on over it. */
 const RUN_SEC = 30;
 
@@ -58,7 +64,11 @@ export const refusalText = (list: readonly { refusals: readonly Refusal[] }[]): 
 
 export class GpuRenderService {
 	private process: RenderProcess | null = null;
-	private workers = WORKERS;
+	private tier = 0;
+	private jobs = 0;
+	/** Jobs in the process, and those waiting for a place in it. */
+	private drawing = 0;
+	private readonly waiting: (() => void)[] = [];
 	private readonly plans: PlanPool;
 	private probe: Promise<GpuState> | null = null;
 	private last: GpuState = { ready: false, reason: 'the GPU renderer has not started yet' };
@@ -70,7 +80,7 @@ export class GpuRenderService {
 				measure: (items) => Promise.all(items.map((i) => o.raster.size(i.scene, i.pieces))),
 				fonts: (names) => o.raster.fontFiles(names),
 			},
-			WORKERS + AHEAD,
+			LANES,
 			o.env,
 		);
 	}
@@ -103,24 +113,22 @@ export class GpuRenderService {
 			// Any OpenGL device: for tests, and for machines without NVIDIA once they are measured.
 			const device = this.o.env.JASPER_GPU_RENDER;
 			const forced = device === 'any' || device === 'software' ? device : null;
-			const start = async (workers: number) => {
+			this.launch = (tier) => {
+				const { workers, memory, decoders } = TIERS[tier]!;
+				this.tier = tier;
+				this.process?.retire();
 				this.process = new RenderProcess({
 					binary: render.path!,
 					args: [
-						...['--device', forced ?? 'nvidia', '--workers', String(workers), '--memory', this.memory()],
-						...['--gpu-lanes', '6'],
+						...['--device', forced ?? 'nvidia', '--workers', String(workers)],
+						...['--memory', this.memory(memory), '--gpu-lanes', String(decoders)],
 					],
 					env: { JASPER_FFMPEG: this.o.ffmpeg! },
 					...(this.o.log ? { log: this.o.log } : {}),
 				});
-				this.workers = workers;
-				return this.process.hello();
+				return this.process;
 			};
-			let h = await start(WORKERS);
-			if (h.gpuMemory && h.gpuMemory.free < TWO_WORKERS_FREE) {
-				this.process!.close();
-				h = await start(1);
-			}
+			const h = await this.fit();
 			if (forced) return { ready: true, h264: null, hevc: null };
 			for (const part of ['cuda', 'glNvidia', 'nvdec', 'nvenc'] as const)
 				if (!h[part].ok) return no(`${part} is not available on this machine`);
@@ -130,9 +138,47 @@ export class GpuRenderService {
 		}
 	}
 
-	private memory(): string {
-		const mb = Number(this.o.env.JASPER_GPU_MEMORY_MB);
-		return String(Number.isFinite(mb) && mb >= 256 ? Math.floor(mb) : MEMORY_MB);
+	private launch: ((tier: number) => RenderProcess) | null = null;
+
+	/** Starts the process with the first tier the free memory of the card allows. */
+	private async fit(): Promise<Hello> {
+		const h = await this.launch!(0).hello();
+		const free = h.gpuMemory?.free ?? Number.POSITIVE_INFINITY;
+		const tier = TIERS.findIndex((t) => free >= t.free);
+		return tier > 0 ? this.launch!(tier).hello() : h;
+	}
+
+	/** The card ran out of memory for `process`: whether another try has better chances. */
+	private lower(process: RenderProcess): boolean {
+		if (process !== this.process) return true; // (another job has seen to it)
+		if (this.tier + 1 >= TIERS.length) return false;
+		this.launch!(this.tier + 1);
+		this.o.log?.(`out of memory: goes on with ${JSON.stringify(TIERS[this.tier])}`);
+		return true;
+	}
+
+	/** Runs `work` when the process has a place for another range. */
+	private async inPlace<T>(work: (process: RenderProcess) => Promise<T>): Promise<T> {
+		while (this.drawing >= TIERS[this.tier]!.workers)
+			await new Promise<void>((resolve) => this.waiting.push(resolve));
+		this.drawing++;
+		try {
+			return await work(this.process!);
+		} finally {
+			this.drawing--;
+			// (all of them look again: the tier may have changed)
+			for (const w of this.waiting.splice(0)) w();
+		}
+	}
+
+	private newJob(): number {
+		this.jobs = this.jobs >= 0xffff_fffe ? 1 : this.jobs + 1;
+		return this.jobs;
+	}
+
+	private memory(mb: number): string {
+		const set = Number(this.o.env.JASPER_GPU_MEMORY_MB);
+		return String(Number.isFinite(set) && set >= 256 ? Math.floor(set) : mb);
 	}
 
 	/** What decides the pixels and the encoded bytes besides the plan and this engine's code. */
@@ -173,8 +219,20 @@ export class GpuRenderService {
 		const scale = output.width / snapshot.settings.width;
 		const again = new Set<number>();
 		let stopped: unknown = null;
-		const lane = async () => {
-			for (let run = queue.shift(); run && !stopped; run = queue.shift()) {
+		if (this.tier && !this.drawing) await this.fit();
+		// Capturing a page takes far longer than drawing: runs with pages start first, beside runs without any.
+		const pages = snapshot.videoTracks
+			.flatMap((t) => t.clips)
+			.filter((c) => 'composition' in c.source)
+			.map((c) => [c.start, c.start + c.duration] as const);
+		const hasPage = (run: readonly Piece[]) =>
+			pages.some(([from, to]) => from < run.at(-1)!.end && to > run[0]!.start);
+		const take = (page: boolean): Piece[] | undefined => {
+			const i = queue.findIndex((r) => hasPage(r) === page);
+			return i < 0 ? queue.shift() : queue.splice(i, 1)[0];
+		};
+		const lane = async (page: boolean) => {
+			for (let run = take(page); run && !stopped; run = take(page)) {
 				const waiting = new Map(run.map((p) => [p.start, p]));
 				const files: Promise<void>[] = [];
 				const since = Date.now();
@@ -233,8 +291,10 @@ export class GpuRenderService {
 					}
 					ctx.log(`gpu: frames ${run[0]!.start}-${run.at(-1)!.end}: ${e.code}: ${e.message}`);
 					const left = [...waiting.values()];
-					// The device or the process failed: once more. The file or the plan: another path.
-					if (e.retryable && left.length && !again.has(left[0]!.start)) {
+					// Less memory than thought: again with less. The device or the process failed: once more. The file or the
+					// plan: another path.
+					if (e instanceof OutOfMemory && e.again && left.length) queue.unshift(left);
+					else if (e.retryable && left.length && !again.has(left[0]!.start)) {
 						again.add(left[0]!.start);
 						queue.unshift(left);
 					} else if (left.length > 1) {
@@ -247,7 +307,7 @@ export class GpuRenderService {
 				}
 			}
 		};
-		await Promise.all(Array.from({ length: Math.min(this.workers + AHEAD, queue.length) }, lane));
+		await Promise.all(Array.from({ length: Math.min(LANES, queue.length) }, (_, i) => lane(i < PAGE_LANES)));
 		if (stopped) throw stopped;
 		return refused.sort((a, b) => a.start - b.start);
 	}
@@ -334,7 +394,7 @@ export class GpuRenderService {
 		const spans = frames.map((f) => (typeof f === 'number' ? { start: f, end: f + 1 } : f));
 		const snapshot = snapshotOfRanges(planned.snapshot, spans);
 		const refusals = unreadable(snapshot, planned.media);
-		const job = this.process!.newJob();
+		const job = this.newJob();
 		if (refusals.length)
 			// (which piece shows it is not worth finding out: a later run is planned without it)
 			return spans.length > 1 && typeof frames[0] !== 'number'
@@ -380,20 +440,28 @@ export class GpuRenderService {
 	): Promise<number> {
 		const stored = await this.capture(plan, planned, signal);
 		const raster = resolveRasterBinary({ env: this.o.env });
-		const report = await this.process!.run(
-			plan.job,
-			{
-				...setup,
-				media: factsOf(planned).files,
-				...(raster.path
-					? { raster: { binary: raster.path, fonts: plan.fonts, cache: this.o.rasterCache } }
-					: {}),
-			},
-			[plan.head, ...stored, plan.data],
-			events,
-			signal,
-		);
-		return report.seconds;
+		const draw = async (process: RenderProcess) => {
+			try {
+				return await process.run(
+					plan.job,
+					{
+						...setup,
+						media: factsOf(planned).files,
+						...(raster.path
+							? { raster: { binary: raster.path, fonts: plan.fonts, cache: this.o.rasterCache } }
+							: {}),
+					},
+					[plan.head, ...stored, plan.data],
+					events,
+					signal,
+				);
+			} catch (e) {
+				if (!(e instanceof RenderFailure) || e.code !== 'E_GPU_MEMORY') throw e;
+				throw new OutOfMemory(e, this.lower(process));
+			}
+		};
+		// (stills have a thread of their own in the process)
+		return (await (setup.stills ? draw(this.process!) : this.inPlace(draw))).seconds;
 	}
 
 	/** The web pages a plan shows, captured: messages that tell where their pictures are. */
@@ -432,6 +500,16 @@ export class GpuRenderService {
 	close(): void {
 		this.plans.close();
 		this.process?.close();
+	}
+}
+
+/** `again`: the process goes on with less memory, so the same work may fit now. */
+class OutOfMemory extends RenderFailure {
+	constructor(
+		e: RenderFailure,
+		readonly again: boolean,
+	) {
+		super(e.code, e.message, true, e.detail);
 	}
 }
 
