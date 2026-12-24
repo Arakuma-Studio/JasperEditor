@@ -458,13 +458,18 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 		}
 		if (!import.meta.env.DEV && !bridge) return;
 		const w = window as Window & {
-			__jasperMonitor?: { session: EditorSession; driver: PlaybackDriver; gestureFrames: GestureFrames };
+			__jasperMonitor?: {
+				session: EditorSession;
+				driver: PlaybackDriver;
+				gestureFrames: GestureFrames;
+				picture: EngineFollower;
+			};
 		};
-		w.__jasperMonitor = { session, driver, gestureFrames: gestureFrames(session.store) };
+		w.__jasperMonitor = { session, driver, gestureFrames: gestureFrames(session.store), picture: follower };
 		return () => {
 			if (w.__jasperMonitor?.session === session) delete w.__jasperMonitor;
 		};
-	}, [session, driver]);
+	}, [session, driver, follower]);
 
 	const setPan = useCallback(
 		(pan: Vec2) =>

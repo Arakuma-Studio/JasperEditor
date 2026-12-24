@@ -1,5 +1,5 @@
 // Entry of the preview worker.
-
+import './worker-globals.ts';
 import type { RenderSnapshot } from '@jasper/project';
 import { Player } from './player.ts';
 import type { FromWorker, ToWorker } from './protocol.ts';

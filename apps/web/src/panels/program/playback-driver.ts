@@ -74,12 +74,12 @@ type DriverOptions = {
 	 * `frameupdate` that jumps past the next frame counts the frames in between).
 	 */
 	onDroppedFrames?(count: number): void;
+	picture?: PictureFollower;
 	/**
 	 * The Program monitor's audio graph (sound-design Phase 6), when it has one: a seek while playing pauses, seeks and
 	 * plays again once the graph has prepared a primed start (`whenPaused`, `afterSeek`), so the audio after the seek
 	 * starts on its first sample (the picture holds that long, as on Play).
 	 */
-	picture?: PictureFollower;
 	audio?(): { whenPaused(): Promise<void>; afterSeek(): Promise<void>; startWaiting?: boolean } | null;
 };
 
