@@ -7,7 +7,7 @@
 // Text is drawn by jasper-raster. Compositions are captured by the browser of `--browser` into `--captures <folder>`, from
 // bundles in `--bundles <folder>`; without these, and for what neither can draw, a picture is requested and never given:
 // the renderer refuses it, or leaves it out with `--lenient 1`.
-import { existsSync, readFileSync, writeSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { FontCatalogService } from '../../../apps/engine/src/fonts/catalog.ts';
 import { FontLibrary } from '../../../apps/engine/src/fonts/library.ts';
@@ -105,9 +105,8 @@ const start = list ? Math.min(...list) : num('--from', doc.range.start);
 const end = list ? Math.max(...list) + 1 : num('--to', doc.range.end);
 const range = prepareRange(doc, { start, end, facts, bakes });
 
-const write = (b: Uint8Array) => {
-	for (let at = 0; at < b.length; ) at += writeSync(1, b, at);
-};
+// Not `writeSync`: a full pipe refuses it, and the captures need the event loop.
+const write = (b: Uint8Array) => void process.stdout.write(Buffer.from(b));
 const media = Object.fromEntries(
 	Object.values(document.media).flatMap((m) => {
 		const l = (m as MediaAsset).locators.find((x) => x.type === 'path' && existsSync(x.path));
