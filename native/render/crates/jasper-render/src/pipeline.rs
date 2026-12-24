@@ -321,6 +321,7 @@ pub struct Machine {
     // The pool's frames live in CUDA memory the renderer may still read: the renderer goes first.
     renderer: Renderer,
     pool: Pool,
+    pool_cfg: Config,
 }
 
 impl Machine {
@@ -328,7 +329,7 @@ impl Machine {
         let cuda = match opt.device {
             None | Some(Device::Cuda(_)) => match Cuda::open(if let Some(Device::Cuda(o)) = opt.device { o } else { 0 }) {
                 Ok(c) => Some(c),
-                Err(e) if opt.device.is_none() => {
+                Err(e) if opt.device.is_none() && e.code == "E_NO_NVIDIA" => {
                     eprintln!("{e}: rendering without NVIDIA");
                     None
                 }
@@ -347,7 +348,14 @@ impl Machine {
         // Two batches of one source can be alive at once; with fewer buffers the renderer would wait for itself.
         let least = 2 * opt.batch.clamp(1, 16) + 2;
         let cfg = Config { stock: opt.pool.stock.max(least), stock_rgba: opt.pool.stock_rgba.max(least), stock_least: least, memory: opt.memory * 3 / 10, gpu_lanes: opt.pool.gpu_lanes.max(1), ..opt.pool };
-        Ok(Self { opt: *opt, nvenc, name, videos: Videos::default(), shelf: Shelf::default(), renderer, pool: Pool::new(nvdec, cfg), cuda })
+        Ok(Self { opt: *opt, nvenc, name, videos: Videos::default(), shelf: Shelf::default(), renderer, pool: Pool::new(nvdec, cfg), pool_cfg: cfg, cuda })
+    }
+
+    /// Gives back what the last job left on the GPU: textures, decoders and their frames.
+    fn make_room(&mut self) -> Result<()> {
+        self.renderer.empty()?;
+        self.pool = Pool::new(self.pool.decoder(), self.pool_cfg);
+        Ok(())
     }
 
     /// Renders one range. After an error the machine can be used again, unless the error says the device failed.
@@ -370,14 +378,26 @@ impl Machine {
             let p = Piped { path: output()?, cuts: cuts.clone(), extension: setup.extension.clone().unwrap_or_else(|| "mp4".into()), size, fps, pixels, encoder: encoder.to_vec(), first: h.start.into(), events: events.clone(), now: None };
             Ok(Out::Ffmpeg(p.open()?, vec![]))
         };
-        let mut out = match &self.nvenc {
+        let nvenc = self.nvenc.clone();
+        let mut out = match &nvenc {
             _ if self.opt.discard => Out::Nothing,
             _ if setup.stills => Out::Stills(setup.output.clone(), setup.picture, VecDeque::new()),
             _ if setup.ffmpeg.is_some() => piped("rgba", setup.ffmpeg.as_deref().unwrap_or_default())?,
             Some(nv) => {
                 let files = Arc::new(Mutex::new(Files::new(output()?, cuts.clone(), setup.encoder.codec()?, size, fps, h.start.into(), events.clone())));
                 let f = files.clone();
-                let e = Encoder::new(nv, h.width, h.height, fps, &setup.encoder, move |p| f.lock().unwrap_or_else(PoisonError::into_inner).packet(&p))?;
+                let open = || {
+                    let f = f.clone();
+                    Encoder::new(nv, h.width, h.height, fps, &setup.encoder, move |p| f.lock().unwrap_or_else(PoisonError::into_inner).packet(&p))
+                };
+                let e = match open() {
+                    // The card is full, or has no session left: once more without what this machine keeps for the next job.
+                    Err(e) if matches!(e.code, "E_GPU_MEMORY" | "E_ENCODER_SESSIONS") => {
+                        self.make_room()?;
+                        open()?
+                    }
+                    r => r?,
+                };
                 files.lock().unwrap_or_else(PoisonError::into_inner).headers.clone_from(&e.headers);
                 Out::Nvenc(e, files)
             }

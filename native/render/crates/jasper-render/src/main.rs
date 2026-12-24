@@ -66,7 +66,7 @@ fn run(a: &[String]) -> Result<serde_json::Value> {
             hello["version"] = env!("CARGO_PKG_VERSION").into();
             let input = &mut std::io::BufReader::with_capacity(1 << 20, std::io::stdin());
             serve::serve(input, Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout())), &options(&rest)?, workers as usize, std::time::Duration::from_secs(idle.into()), &hello)?;
-            std::process::exit(0);
+            serve::quit();
         }
         (Some("probe"), _) => Ok(probe()),
         (Some("compile"), _) => compile(if a.get(1).is_some_and(|d| d == "software") { Device::Software } else { Device::Any }),

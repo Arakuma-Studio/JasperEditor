@@ -166,7 +166,15 @@ impl Context {
 
     pub fn check(&self, what: &str) -> Result<()> {
         // SAFETY: current context.
-        match unsafe { (self.gl.GetError)() } {
+        let first = unsafe { (self.gl.GetError)() };
+        // Errors queue up; the next call must not be blamed for the rest.
+        for _ in 0..8 {
+            // SAFETY: as above.
+            if first == 0 || unsafe { (self.gl.GetError)() } == 0 {
+                break;
+            }
+        }
+        match first {
             0 => Ok(()),
             0x505 => Err(Error::new("E_GPU_MEMORY", format!("{what}: out of GPU memory"))),
             e => Err(Error::new("E_GL", format!("{what}: OpenGL error {e:#x}"))),
