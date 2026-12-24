@@ -33,7 +33,6 @@ const ReplySchema = z.object({
 	width: z.number().int().positive().optional(),
 	height: z.number().int().positive().optional(),
 	source: z.enum(['drawn', 'disk']).optional(),
-	cacheError: z.string().optional(),
 	measured: z.unknown().optional(),
 	refused: z.object({ code: z.string(), detail: z.string() }).optional(),
 });
@@ -99,7 +98,6 @@ export class RasterProcess {
 			},
 			(i, reply, body) => {
 				if (reply.refused) return on(i, { refused: reply.refused });
-				if (reply.cacheError) this.o.log?.(`[raster] a picture was not stored: ${reply.cacheError}`);
 				on(i, {
 					width: reply.width ?? 0,
 					height: reply.height ?? 0,

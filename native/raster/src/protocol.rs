@@ -118,10 +118,16 @@ impl Shared {
                 let done = catch_unwind(AssertUnwindSafe(|| run(&job)))
                     .unwrap_or_else(|_| Err(Refusal::new("internal", "the rasteriser panicked on this picture")));
                 match done {
-                    Ok((mut head, body)) => {
+                    Ok(Answer { mut head, pixels, store }) => {
                         head["id"] = json!(id);
                         head["i"] = json!(i);
-                        self.send(&head, &body);
+                        self.send(&head, if job.batch.pixels { &pixels } else { &[] });
+                        // After the answer: someone may be typing. A full disk only costs the reuse.
+                        if let Some((s, dir)) = store.zip(job.batch.cache.as_deref()) {
+                            if let Err(e) = cache::write(dir, &s.key, s.width, s.height, &pixels, s.system_fonts) {
+                                eprintln!("a picture was not stored: {e}");
+                            }
+                        }
                     }
                     Err(r) => self.send(&json!({"id": id, "i": i, "refused": r}), &[]),
                 }
@@ -144,37 +150,43 @@ fn parse<T: serde::de::DeserializeOwned>(v: &RawValue) -> Result<T, Refusal> {
     serde_json::from_str(v.get()).map_err(|e| Refusal::new("invalid-request", e.to_string()))
 }
 
-fn run(job: &Job) -> Result<(Value, Vec<u8>), Refusal> {
+#[derive(Default)]
+struct Answer {
+    head: Value,
+    pixels: Vec<u8>,
+    /// A new picture to keep on disk.
+    store: Option<Store>,
+}
+struct Store {
+    key: String,
+    width: u32,
+    height: u32,
+    system_fonts: bool,
+}
+
+fn run(job: &Job) -> Result<Answer, Refusal> {
     match &job.work {
         Work::Measure(v) => {
             let mut item: measure::Item = parse(v)?;
             item.scene.locate(&job.batch.fonts)?;
-            let m = measure::measure(&item)?;
-            Ok((json!({ "measured": m }), vec![]))
+            Ok(Answer { head: json!({ "measured": measure::measure(&item)? }), ..Default::default() })
         }
         Work::Draw(v) => {
-            let name = parse::<Named>(v)?.key.filter(|k| cache::valid_key(k));
-            let store = job.batch.cache.as_deref().zip(name.as_deref());
-            let pixels = |p: Vec<u8>| if job.batch.pixels { p } else { vec![] };
-            if let Some((dir, key)) = store {
-                if let Some((width, height)) = (!job.batch.pixels).then(|| cache::stored(dir, key)).flatten() {
-                    return Ok((json!({"width": width, "height": height, "source": "disk"}), vec![]));
+            let head = |width: u32, height: u32, source: &str| json!({"width": width, "height": height, "source": source});
+            let key = parse::<Named>(v)?.key.filter(|k| cache::valid_key(k));
+            if let Some((dir, key)) = job.batch.cache.as_deref().zip(key.as_deref()) {
+                if let Some((w, h)) = (!job.batch.pixels).then(|| cache::stored(dir, key)).flatten() {
+                    return Ok(Answer { head: head(w, h, "disk"), ..Default::default() });
                 }
                 if let Some(s) = cache::read(dir, key) {
-                    return Ok((json!({"width": s.width, "height": s.height, "source": "disk"}), pixels(s.pixels)));
+                    return Ok(Answer { head: head(s.width, s.height, "disk"), pixels: s.pixels, store: None });
                 }
             }
             let mut p: picture::Picture = parse(v)?;
             p.scene.locate(&job.batch.fonts)?;
             let d = picture::draw(&p)?;
-            let mut head = json!({"width": p.width, "height": p.height, "source": "drawn"});
-            if let Some((dir, key)) = store {
-                // A full disk only costs the reuse.
-                if let Err(e) = cache::write(dir, key, p.width, p.height, &d.pixels, d.system_fonts) {
-                    head["cacheError"] = json!(e.to_string());
-                }
-            }
-            Ok((head, pixels(d.pixels)))
+            let store = key.map(|key| Store { key, width: p.width, height: p.height, system_fonts: d.system_fonts });
+            Ok(Answer { head: head(p.width, p.height, "drawn"), pixels: d.pixels, store })
         }
     }
 }
