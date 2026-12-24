@@ -27,7 +27,7 @@ export type Scene = {
 		m: GoldenMedia & { asset(kind: 'image' | 'video', file: string, w: number, h: number): unknown },
 	): Command[];
 	/** Render options other than the export's (e.g. the Program monitor's `isPreview` for the display transform). */
-	options?: { isPreview?: boolean };
+	options?: { isPreview?: boolean; transparentBackground?: boolean };
 	/** Additional compositing/backend checks supplement the separately stored golden PNG. */
 	reference?: {
 		describe: string;
@@ -394,6 +394,91 @@ const COMBINED: Scene[] = [
 			},
 			check: GL_EXACT,
 		},
+	},
+];
+
+/** A background nobody may see in a frame with alpha. */
+const BLUE = cmd({ type: 'sequence.updateSettings', settings: { backgroundColor: [0.2, 0.4, 0.6, 1] } });
+const mode = (clipId: string, blendMode: string) =>
+	cmd({ type: 'clip.update', clipId, patch: { blendMode } });
+const place = (ref: string, x: number, y: number, scale: number) => [
+	set(['clip', ref, 'transform', 'position'], [GW * x, GH * y]),
+	set(['clip', ref, 'transform', 'scale'], scale),
+];
+const TRANSPARENT: Scene[] = [
+	{
+		name: 'alpha-blends-adjusted',
+		covers:
+			'a frame with alpha: Multiply and Color Dodge half over nothing, then an adjustment layer (blur, Invert)',
+		frame: 10,
+		options: { transparentBackground: true },
+		commands: (m) => [
+			BLUE,
+			tracks(3),
+			...tile(m, 'V1', '$a'),
+			...place('$a', 0.35, 0.4, 50),
+			set(['clip', '$a', 'opacity'], 70),
+			...tile(m, 'V2', '$b'),
+			...place('$b', 0.55, 0.55, 45),
+			mode('$b', 'multiply'),
+			...tile(m, 'V3', '$c'),
+			...place('$c', 0.75, 0.4, 30),
+			set(['clip', '$c', 'opacity'], 60),
+			mode('$c', 'color-dodge'),
+			cmd({ type: 'clip.addAdjustment', at: 0, duration: 60, track: 'V4', ref: '$adj' }),
+			...fx('$adj', 'jasper.gaussian-blur', '$g', { radius: 3 }),
+			...fx('$adj', 'jasper.invert', '$i'),
+		],
+	},
+	{
+		name: 'alpha-stencil',
+		covers: 'a frame with alpha: a Stencil Alpha cuts the stack to nothing, a layer over it',
+		frame: 10,
+		options: { transparentBackground: true },
+		commands: (m) => [
+			BLUE,
+			tracks(2),
+			...background(m, 'V1', '$a'),
+			...tile(m, 'V2', '$s'),
+			...place('$s', 0.45, 0.5, 60),
+			set(['clip', '$s', 'opacity'], 80),
+			mode('$s', 'stencil-alpha'),
+			...tile(m, 'V3', '$t'),
+			...place('$t', 0.8, 0.7, 25),
+		],
+	},
+	{
+		name: 'alpha-stencil-bottom',
+		covers: 'a frame with alpha: a Stencil Alpha with nothing below it, a layer over it',
+		frame: 10,
+		options: { transparentBackground: true },
+		commands: (m) => [
+			BLUE,
+			tracks(1),
+			...tile(m, 'V1', '$s'),
+			...place('$s', 0.45, 0.5, 60),
+			mode('$s', 'stencil-alpha'),
+			...tile(m, 'V2', '$t'),
+			...place('$t', 0.7, 0.6, 35),
+		],
+	},
+	{
+		name: 'alpha-three-d',
+		covers: 'a frame with alpha: a turned 3D layer over a faded one',
+		frame: 10,
+		options: { transparentBackground: true },
+		commands: (m) => [
+			BLUE,
+			tracks(1),
+			...tile(m, 'V1', '$a'),
+			...place('$a', 0.375, 0.375, 50),
+			set(['clip', '$a', 'opacity'], 50),
+			...tile(m, 'V2', '$t'),
+			...place('$t', 0.6, 0.6, 50),
+			set(['clip', '$t', 'opacity'], 80),
+			cmd({ type: 'clip.set3d', clipIds: ['$t'], enabled: true }),
+			set(['clip', '$t', 'threeD', 'rotationY'], 35),
+		],
 	},
 ];
 
@@ -775,4 +860,5 @@ export const SCENES: Scene[] = [
 	),
 	// Mixed canvas scopes need flat compositing; verify each with an independent reference before its golden.
 	...COMBINED,
+	...TRANSPARENT,
 ];

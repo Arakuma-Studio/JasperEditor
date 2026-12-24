@@ -42,6 +42,8 @@ export type PlanOptions = {
 	assets?: PlanAssets;
 	/** A preview: Draft 3D of the sequence counts (no lights, shadows or depth of field). */
 	preview?: boolean;
+	/** Nothing behind the picture: the output has the layers' own alpha (the background colour is left out). */
+	transparent?: boolean;
 };
 
 /** What every planner of a range shares. */
