@@ -260,6 +260,20 @@ export async function createCoreServices(
 				env,
 			),
 		onUse: (dir) => cache.touch(dir),
+		frames: {
+			start: () => remotion.startFrameServer(),
+			// Only what the page could fetch from the engine itself: the signature is checked as there.
+			resolve: async (src) => {
+				const own = `${origin()}/`;
+				if (!src.startsWith(own) || !signer.verify(src.slice(own.length - 1))) return null;
+				const [, folder, key, file, ...rest] = new URL(src).pathname.split('/').map(decodeURIComponent);
+				if (folder === 'media' && key && file === undefined) return registry.resolvePath(key);
+				if (folder !== 'mg' || !/^[0-9a-f]{40}$/.test(key ?? '') || file !== 'master.mov' || rest.length)
+					return null;
+				return join(paths.mgDir, key!, file);
+			},
+			...(opts.log ? { log: opts.log } : {}),
+		},
 		...(opts.log ? { log: opts.log } : {}),
 	});
 	const idle: IdleWork = new IdleWork({

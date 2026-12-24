@@ -16,6 +16,8 @@ export function remotionProgram(
 		compositionId: string;
 		inputProps: Record<string, unknown>;
 		fps: number;
+		/** Where the page asks for the frames of videos (offthread.ts); 0 = nowhere. */
+		proxyPort: number;
 		/** Length at `fps`; the composition must give the same one for these props. */
 		durationInFrames: number;
 	},
@@ -25,7 +27,7 @@ export function remotionProgram(
 		Object.assign(window, {
 			remotion_puppeteerTimeout: 60000, remotion_isMainTab: true, remotion_mediaCacheSizeInBytes: null,
 			remotion_initialMemoryAvailable: 4e9, remotion_sampleRate: 48000, remotion_inputProps: ${JSON.stringify(props)},
-			remotion_initialFrame: 0, remotion_attempt: 1, remotion_proxyPort: 0, remotion_audioEnabled: false,
+			remotion_initialFrame: 0, remotion_attempt: 1, remotion_proxyPort: ${p.proxyPort}, remotion_audioEnabled: false,
 			remotion_videoEnabled: true, remotion_logLevel: 'error', remotion_envVariables: '{}',
 			remotion_broadcastChannel: new BroadcastChannel('remotion-video-frame-extraction'),
 		});

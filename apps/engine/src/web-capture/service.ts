@@ -18,6 +18,7 @@ import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { atomicWriteJson } from '../tools/fs.ts';
 import { BrowserGoneError } from './cdp.ts';
 import { PageDriver, PageError, type PageProgram } from './driver.ts';
+import { FrameExtractor, type FrameExtractorOptions } from './offthread.ts';
 import { PicturePacker } from './pack.ts';
 import { type CaptureBrowser, launchShell, type ShellOptions } from './shell.ts';
 import { htmlProgram, remotionProgram } from './sources.ts';
@@ -84,6 +85,8 @@ export type WebCaptureOptions = {
 	/** Pages of all captures together (default: half the cores, at most 8). */
 	maxLanes?: number;
 	timeoutMs?: number;
+	/** Video frames for the pages of Remotion compositions; none = a page with such a video fails. */
+	frames?: FrameExtractorOptions;
 	/** A store is about to be used (cache bookkeeping). */
 	onUse?(dir: string): void;
 	log?(line: string): void;
@@ -127,6 +130,7 @@ export function normaliseSpans(spans: readonly FrameSpan[], frameCount: number):
 export class WebCaptureService {
 	private readonly pool: BrowserPool<CaptureBrowser>;
 	private packer: PicturePacker | null = null;
+	private readonly frames: FrameExtractor | null;
 	/** Captures of a key run one after the other: the second finds the first one's frames. */
 	private readonly busy = new Map<string, Promise<unknown>>();
 	private readonly products = new Map<string, Promise<string>>();
@@ -136,6 +140,7 @@ export class WebCaptureService {
 
 	constructor(private readonly o: WebCaptureOptions) {
 		this.maxLanes = Math.max(1, o.maxLanes ?? Math.min(8, Math.floor(availableParallelism() / 2)));
+		this.frames = o.frames ? new FrameExtractor(o.frames) : null;
 		this.pool = new BrowserPool<CaptureBrowser>({
 			healthy: (b) => b.cdp.send('Browser.getVersion').then(() => true),
 			reset: async (b) => {
@@ -285,7 +290,7 @@ export class WebCaptureService {
 	}
 
 	async stop(): Promise<void> {
-		await Promise.all([this.pool.stop(), this.packer?.close()]);
+		await Promise.all([this.pool.stop(), this.packer?.close(), this.frames?.stop()]);
 	}
 
 	private async key(req: CaptureRequest, browser: ShellOptions): Promise<string> {
@@ -351,7 +356,7 @@ export class WebCaptureService {
 		});
 		if (missing.length === 0) return result(0, !browser.controlled);
 		if (o.signal?.aborted) throw cancelled();
-		const served = await serve(req);
+		const served = await serve(req, (await this.frames?.port()) ?? 0);
 		const task = new CaptureTask(store, served.program, missing, !browser.controlled, o, {
 			acquire: () =>
 				this.pool.acquire({
@@ -460,7 +465,10 @@ function aborted(signal: AbortSignal | undefined): Promise<void> {
 	});
 }
 
-async function serve(req: CaptureRequest): Promise<{ program: PageProgram; close(): Promise<void> }> {
+async function serve(
+	req: CaptureRequest,
+	proxyPort: number,
+): Promise<{ program: PageProgram; close(): Promise<void> }> {
 	const { source, width, height } = req;
 	const fps = req.fps.num / req.fps.den;
 	if (source.kind === 'html') {
@@ -486,6 +494,7 @@ async function serve(req: CaptureRequest): Promise<{ program: PageProgram; close
 		url: served.url,
 		compositionId: source.compositionId,
 		inputProps: source.inputProps,
+		proxyPort,
 		width,
 		height,
 		fps,

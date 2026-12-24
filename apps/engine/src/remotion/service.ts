@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { appendFile, mkdir, rename, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { availableParallelism } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderPagesInOwnWindows, sequenceComposition } from '@jasper/compositions/render-host';
@@ -545,6 +545,25 @@ export class RemotionService {
 			return existsSync(this.env[ENV.BROWSER_EXECUTABLE]!) ? 'ready' : 'needs-browser-download';
 		if (findRemotionHeadlessShell() || SYSTEM_BROWSERS.some((p) => existsSync(p))) return 'ready';
 		return 'needs-browser-download';
+	}
+
+	/** The video-frame extractor of a Remotion render on its own (web-capture/offthread.ts). */
+	async startFrameServer() {
+		const { binariesDirectory = null } = this.binariesOption();
+		const { RenderInternals } = await this.renderer();
+		return RenderInternals.prepareServer({
+			webpackConfigOrServeUrl: await this.renderServeUrl(),
+			port: null,
+			remotionRoot: tmpdir(),
+			offthreadVideoThreads: 4,
+			logLevel: 'error',
+			indent: false,
+			// (its default is half of the free memory; it keeps decoded frames, and every page asks for the next few)
+			offthreadVideoCacheSizeInBytes: 1024 ** 3,
+			binariesDirectory,
+			forceIPv4: true,
+			sampleRate: 48_000,
+		});
 	}
 
 	private renderer(): Promise<RendererModule> {
