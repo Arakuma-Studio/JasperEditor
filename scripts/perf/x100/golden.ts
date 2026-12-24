@@ -4,11 +4,12 @@
 // directory; run it from a checkout of the commit whose picture is the reference.
 //
 //   tsx scripts/perf/x100/golden.ts --appdir <copy> --project <id> [--sequence <id>] --out <dir>
-//       [--frames 60 | --at 0,120,…] [--parallel 4] [--width N] [--no-audio] [--port N]
+//       [--frames 60 | --at 0,120,…] [--range-frames 10] [--parallel 4] [--width N] [--no-audio] [--port N]
 //
-// Writes <out>/frames/f000123.png, <out>/mix.wav, <out>/manifest.json (frames with the features they show, sha256 of the
-// files, the commit) and <out>/ranges.json (the benchmark ranges `run.ts` uses). Frames already there are kept, so an
-// interrupted capture continues. A project's references are private data: keep them out of the repository.
+// Writes <out>/frames/f000123.png (frames picked by feature), <out>/range-frames/ (N frames of each benchmark range, what
+// `run.ts --check` compares exports with), <out>/mix.wav (the mix before loudness normalisation), <out>/ranges.json (the
+// benchmark ranges) and <out>/manifest.json (each frame with the features it shows and its sha256, and the commit of the
+// code that drew it). Frames already there are kept, so an interrupted capture continues. A project's references are private data: keep them out of the repository.
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { cp, rename } from 'node:fs/promises';
@@ -17,12 +18,14 @@ import type { EngineJob, ExportSettings } from '../../../packages/api/src/index.
 import { startEngine } from '../../../apps/engine/src/index.ts';
 import type { JobContext } from '../../../apps/engine/src/jobs/types.ts';
 import { coreServices } from '../../../apps/engine/src/tools/services.ts';
-import { arg, commitOf, flag, ROOT } from './cli.ts';
+import { arg, codeOf, commitOf, flag, ROOT } from './cli.ts';
 import { type Doc, type PickedFrame, pickFrames, pickRanges, sequenceFrames } from './features.ts';
 
 export const frameFile = (frame: number) => `f${String(frame).padStart(6, '0')}.png`;
 export type Manifest = {
+	/** The checkout, and the last commit that changed what renders in it (apps, packages, native). */
 	commit: string;
+	code: string;
 	at: string;
 	projectId: string;
 	sequenceId: string;
@@ -54,7 +57,7 @@ async function main() {
 	const out = arg('out');
 	if (!appdir || !projectId || !out) throw new Error('Usage: golden.ts --appdir <copy> --project <id> --out <dir>');
 	const width = Number(arg('width') ?? 0);
-	mkdirSync(join(out, 'frames'), { recursive: true });
+	for (const d of ['frames', 'range-frames']) mkdirSync(join(out, d), { recursive: true });
 	const engine = await startEngine({ appdir, port: Number(arg('port') ?? 0), logger: false });
 	try {
 		const core = coreServices(engine.app);
@@ -67,13 +70,23 @@ async function main() {
 		const seq = doc.sequences[sequenceId]!;
 		const at = arg('at');
 		const all = pickFrames(seq, Number(arg('frames') ?? 60));
-		const frames: PickedFrame[] = at
-			? at.split(',').map((f) => ({ frame: Number(f), features: [] }))
-			: all;
-		writeFileSync(join(out, 'ranges.json'), `${JSON.stringify(pickRanges(seq, 600), null, '\t')}\n`);
+		const picked: PickedFrame[] = at ? at.split(',').map((f) => ({ frame: Number(f), features: [] })) : all;
+		const ranges = pickRanges(seq, Math.round((10 * seq.settings.frameRate.num) / seq.settings.frameRate.den));
+		writeFileSync(join(out, 'ranges.json'), `${JSON.stringify(ranges, null, '\t')}\n`);
+		const perRange = at ? 0 : Number(arg('range-frames') ?? 10);
+		const frames: (PickedFrame & { file: string })[] = [
+			...picked.map((p) => ({ ...p, file: `frames/${frameFile(p.frame)}` })),
+			...ranges.flatMap((r) =>
+				Array.from({ length: perRange }, (_, i) => {
+					const frame = r.start + Math.floor(((i + 0.5) * (r.end - r.start)) / perRange);
+					return { frame, features: [`range:${r.name}`], file: `range-frames/${frameFile(frame)}` };
+				}),
+			),
+		];
 		const webgl = await core.remotion.probeWebgl();
 		const manifest: Manifest = {
 			commit: commitOf(ROOT),
+			code: codeOf(ROOT),
 			at: new Date().toISOString(),
 			projectId,
 			sequenceId,
@@ -118,15 +131,14 @@ async function main() {
 			return { warnings: exports.takePrepareWarnings(ctx).map((w) => `${w.code}: ${w.message}`) };
 		});
 		const save = () => {
-			manifest.frames.sort((a, b) => a.frame - b.frame);
+			manifest.frames.sort((a, b) => a.file.localeCompare(b.file));
 			writeFileSync(join(out, 'manifest.json.part'), `${JSON.stringify(manifest, null, '\t')}\n`);
 			renameSync(join(out, 'manifest.json.part'), join(out, 'manifest.json'));
 		};
 		const queue = [...frames];
 		const worker = async () => {
 			for (let next = queue.shift(); next; next = queue.shift()) {
-				const file = frameFile(next.frame);
-				const output = join(out, 'frames', file);
+				const output = join(out, next.file);
 				const t0 = performance.now();
 				let warnings: string[] = [];
 				if (!existsSync(output)) {
@@ -148,7 +160,7 @@ async function main() {
 					warnings = (done.result as { warnings: string[] }).warnings;
 				}
 				const ms = Math.round(performance.now() - t0);
-				manifest.frames.push({ ...next, file, sha256: sha(output), ms, ...(warnings.length ? { warnings } : {}) });
+				manifest.frames.push({ ...next, sha256: sha(output), ms, ...(warnings.length ? { warnings } : {}) });
 				save();
 				console.log(`frame ${next.frame} ${ms} ms${warnings.length ? ` ${warnings.join('; ').slice(0, 200)}` : ''}`);
 			}

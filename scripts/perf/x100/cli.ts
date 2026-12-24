@@ -12,8 +12,16 @@ export function arg(name: string): string | undefined {
 }
 export const flag = (name: string) => process.argv.includes(`--${name}`);
 
+const gitIn =
+	(dir: string) =>
+	(...a: string[]) =>
+		spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8' }).stdout.trim();
+
 /** Short commit of a checkout, `+dirty` when its tracked files differ from it. */
 export function commitOf(dir: string): string {
-	const git = (...a: string[]) => spawnSync('git', ['-C', dir, ...a], { encoding: 'utf8' }).stdout.trim();
+	const git = gitIn(dir);
 	return `${git('rev-parse', '--short=9', 'HEAD')}${git('status', '--porcelain', '-uno') ? '+dirty' : ''}`;
 }
+
+/** The last commit that changed the product in a checkout: the same for every commit that only touches the tools. */
+export const codeOf = (dir: string) => gitIn(dir)('log', '-1', '--format=%h', '--abbrev=9', '--', 'apps', 'packages', 'native');
