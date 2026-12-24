@@ -21,8 +21,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 pub const FRAME: usize = 1024;
-/// Frames per piece, and per stretch of the decoded check (8 s at 48 kHz).
-const PIECE: usize = 375;
+/// Frames per piece, and per stretch of the decoded check (4 s at 48 kHz): an edit encodes again the pieces it touches.
+const PIECE: usize = 188;
 const PRE: usize = 24;
 /// Frames a piece runs past its end: room to pick a join.
 const POST: usize = 8;

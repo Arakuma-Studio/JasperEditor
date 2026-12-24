@@ -48,10 +48,13 @@ enum Op {
         to: usize,
         out: String,
     },
-    /// Encodes a delivery pass as AAC in an M4A and measures it decoded.
+    /// Decodes the sources of every clip (those that are not there yet).
+    Decode,
+    /// Encodes the mix, or a delivery pass over it, as AAC in an M4A and measures it decoded.
     #[serde(rename_all = "camelCase")]
     Aac {
-        pass: Pass,
+        #[serde(default)]
+        pass: Option<Pass>,
         codec: Vec<String>,
         out: String,
         /// Hops whose true peak passes this level are listed.
@@ -138,6 +141,14 @@ impl Session {
         Ok(s)
     }
 
+    /// A delivery pass, or the mix.
+    fn signal(&mut self, p: Option<&Pass>) -> Result<Arc<Stream>, String> {
+        match p {
+            Some(p) => self.pass(p),
+            None => self.mix(),
+        }
+    }
+
     fn answer(&mut self, op: Op) -> Result<Value, String> {
         match op {
             Op::Mix { clips } => {
@@ -159,10 +170,7 @@ impl Session {
                 Ok(json!({"hops": self.p.reduction(&s)}))
             }
             Op::Wav { pass, out } => {
-                let s = match pass {
-                    Some(p) => self.pass(&p)?,
-                    None => self.mix()?,
-                };
+                let s = self.signal(pass.as_ref())?;
                 self.p.wav(&s, &out)?;
                 Ok(json!({"loudness": summary(&self.p.summary(&s).0)}))
             }
@@ -175,13 +183,17 @@ impl Session {
                 self.p.stem(&clips, from, to, &out)?;
                 Ok(json!({"decoders": self.p.decoders()}))
             }
+            Op::Decode => {
+                self.p.decode()?;
+                Ok(json!({"decoders": self.p.decoders()}))
+            }
             Op::Aac {
                 pass,
                 codec,
                 out,
                 over_db,
             } => {
-                let s = self.pass(&pass)?;
+                let s = self.signal(pass.as_ref())?;
                 let t = std::time::Instant::now();
                 let e = aac::encode(&self.p, &s, &codec)?;
                 let encode_ms = t.elapsed().as_millis() as u64;

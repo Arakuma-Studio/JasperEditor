@@ -144,7 +144,7 @@ fn joins_are_exact() {
     // (without synthesised noise, which is random in every decode)
     let codec = crate::proc::args(&["-c:a", "aac", "-b:a", "192k", "-aac_pns", "0"]);
     let e = aac::encode(&p, &mix, &codec).unwrap();
-    assert_eq!((e.joins.len(), e.merged), (7, 0));
+    assert_eq!((e.joins.len(), e.merged), (14, 0));
     let whole = aac::decode_all(&p.ff, &e, 0).unwrap();
     let input = p.read(&mix, 0, p.len()).unwrap();
     const F: usize = aac::FRAME;
@@ -210,7 +210,8 @@ fn hostile_jobs() {
         {"kind": "reverb", "lengths": [100.5, 200, 300, 400, 500, 600, 700, 800], "gains": [0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8, 0.8],
             "capacity": 900, "preDelay": 20.0, "preCapacity": 100, "damping": 0.4, "mix": 0.3},
         {"kind": "compressor", "threshold": -20.0, "ratio": 4.0, "knee": 6.0, "attack": 0.9, "release": 0.99, "rms": 0.9, "makeup": 1.0},
-        {"kind": "matrix", "rows": [[0.5, 0.5], [0.5, 0.5]]}]);
+        {"kind": "matrix", "rows": [[0.5, 0.5], [0.5, 0.5]]},
+        {"kind": "gain", "value": 1.0, "ramp": 240, "steps": [[3200, 0.0], [9600, 1.0]]}]);
     let mut with = good.clone();
     let audio =
         json!({"file": 0, "count": 1, "chunk": 0, "per": 30 * SR, "from": 0, "map": [0, 1]});

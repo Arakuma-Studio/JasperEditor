@@ -76,18 +76,35 @@ export function effectLatency(
 	return p.latency();
 }
 
-/** What a clip effect does, as numbers (`AudioKernel`); null when only its processor can say (keyframes, latency). */
+/**
+ * What a clip effect does over `samples` samples (`time`: the content time of each, for keyframes), as numbers
+ * (`AudioKernel`); null when only its processor can say (latency, keyframes on more than a gain).
+ */
 export function effectKernel(
 	effect: EffectInstance,
 	sampleRate: number,
 	channels: number,
+	samples: number,
+	time: (sample: number) => number,
 ): AudioKernel | null {
+	if (Object.values(effect.params).some((p) => expressionBindingOf(p))) return null;
 	const chain = new EffectChain(sampleRate, channels);
 	chain.setEffects([{ ...effect, enabled: true }]);
-	if (chain.animated() || Object.values(effect.params).some((p) => expressionBindingOf(p))) return null;
+	const animated = chain.animated();
+	if (animated) chain.automate(time(0));
 	chain.reset();
 	const p = chain.processors()[0]?.processor;
-	return p && p.latency() === 0 ? (p.kernel?.() ?? null) : null;
+	if (p?.latency() !== 0) return null;
+	if (!animated) return p.kernel?.() ?? null;
+	const gain = p.onlyGain?.();
+	if (!gain) return null;
+	const value = gain.target();
+	const steps: [number, number][] = [];
+	for (let at = CONTROL_BLOCK, last = value; at < samples; at += CONTROL_BLOCK) {
+		chain.automate(time(at));
+		if (gain.target() !== last) steps.push([at, (last = gain.target())]);
+	}
+	return { kind: 'gain', value, ramp: gain.ramp, steps };
 }
 
 let installed = false;

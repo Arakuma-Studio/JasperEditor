@@ -3,16 +3,19 @@
 // rendered alone by the JavaScript mixer (`stems`, a file the job reads); a mix it cannot do at all throws
 // `NativeUnsupported` and goes through the JavaScript mixer whole.
 import { createHash } from 'node:crypto';
+import { join } from 'node:path';
 import { conversionMatrix, type Layout, layoutFromChannels, type Mixdown } from '@jasper/audio-dsp';
 import { type AudioKernel, effectKernel } from '@jasper/audio-fx';
 import {
 	type Animatable,
 	audioProcessorFactory,
 	clampFadeValue,
+	clipClock,
 	expressionBindingOf,
 	flicksPerFrame,
 	formatWidth,
 	isAnimated,
+	MIX_BLOCK,
 	type RenderAudioClip,
 	type RenderSnapshot,
 	type RenderStrip,
@@ -69,6 +72,8 @@ export type NativeJob = {
 	/** What the process reads. */
 	job: Record<string, unknown>;
 	stems: ClipStem[];
+	/** File of the results kept between renders (`keep`). */
+	pack: string | null;
 	/** Clip ids, in the job's order. */
 	clips: string[];
 	channels: number;
@@ -78,6 +83,8 @@ export type NativeJobOptions = {
 	ff: Ffmpeg;
 	/** Folder of the decoded files. */
 	cacheDir: string;
+	/** Keep the results for the next render of this programme, which then only renders what changed. */
+	keep?: boolean;
 	snapshot: RenderSnapshot;
 	media(mediaId: string): MixSource | null;
 	startSample: number;
@@ -297,12 +304,17 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 		if (effects.length > 0 || !audio) {
 			const chain: AudioKernel[] = [];
 			let reason = audio ? '' : 'a generated sound';
-			for (const e of audio ? effects : []) {
-				const k = effectKernel(e, sr, channels);
+			if (!reason && length * channels > MAX_EFFECT_SAMPLES) reason = 'effects on a long clip';
+			// (the clock of the mixer's blocks)
+			const time = (i: number) => {
+				const clock = clipClock(clip, s0 + i - (i % MIX_BLOCK), fps, sr);
+				return clock.time + (i % MIX_BLOCK) * clock.flicksPerSample;
+			};
+			for (const e of reason ? [] : effects) {
+				const k = effectKernel(e, sr, channels, length, time);
 				if (k) chain.push(k);
 				else reason ||= `effect ${e.effectId}`;
 			}
-			if (!reason && length * channels > MAX_EFFECT_SAMPLES) reason = 'effects on a long clip';
 			// named by what the clip plays, whatever its name, place, track and levels
 			const stamp = source && [stampOf(source.media.path), source.media.path, source.stream];
 			const phase = Math.round((s0 - (clip.start * sr * fps.den) / fps.num) * 1e6);
@@ -348,6 +360,7 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 		});
 	}
 	const out = conversionMatrix(masterLayout, outputLayout, o.mixdown ?? 'frontRear');
+	const pack = o.keep ? join(o.cacheDir, hash(['pack', snap.sequenceId, sr, out]), 'mix.pack') : null;
 	return {
 		job: {
 			version: JOB_VERSION,
@@ -360,11 +373,13 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 			out,
 			fold: conversionMatrix('5.1', 'stereo', o.mixdown ?? 'frontRear'),
 			clipFold: conversionMatrix('5.1', 'stereo'),
+			...(pack ? { pack } : {}),
 			files,
 			strips: jobStrips,
 			clips: jobClips,
 		},
 		stems,
+		pack,
 		clips: ids,
 		channels: out.length,
 	};

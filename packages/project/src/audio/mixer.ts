@@ -424,12 +424,7 @@ export class OfflineMixer {
 		const got = await r.read(v.buf, k);
 		for (const ch of v.buf) ch.fill(0, Math.max(0, got), k);
 		if (v.procs.length) {
-			const F = flicksPerFrame(this.fps);
-			const c = v.clip;
-			const frame = (at * this.fps.num) / (this.sampleRate * this.fps.den);
-			const local = frame - c.start;
-			const time = contentAt(c, local, F);
-			const fps = this.flicksPerSample * c.speed.rate * (c.speed.reverse ? -1 : 1);
+			const { time, flicksPerSample: fps } = clipClock(v.clip, at, this.fps, this.sampleRate);
 			for (const p of v.procs)
 				p.process(v.buf, k, { sampleRate: this.sampleRate, time, flicksPerSample: fps });
 		}
@@ -693,6 +688,15 @@ function contentAt(c: RenderAudioClip, local: number, F: number): number {
 	return c.speed.reverse
 		? c.sourceIn + (c.duration - 1 - local) * F * c.speed.rate
 		: c.sourceIn + local * F * c.speed.rate;
+}
+
+/** Content time of a clip at the mix sample `at`, and how far one sample moves it (`AudioBlockContext`). */
+export function clipClock(c: RenderAudioClip, at: number, fps: Rational, sampleRate: number) {
+	const frame = (at * fps.num) / (sampleRate * fps.den);
+	return {
+		time: contentAt(c, frame - c.start, flicksPerFrame(fps)),
+		flicksPerSample: (FLICKS_PER_SECOND / sampleRate) * c.speed.rate * (c.speed.reverse ? -1 : 1),
+	};
 }
 
 function addInto(dst: Float32Array, src: Float32Array, n: number): void {
