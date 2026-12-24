@@ -80,17 +80,17 @@ export class Display {
 	}
 
 	/** A picture's pixels, reduced to at most `max` wide. */
-	read(tex: Tex, max: number): NonNullable<ReadReply> {
+	read(tex: Tex, max: number, lut: ViewOptions['display'] = null): NonNullable<ReadReply> {
 		const { gl, textures } = this.x;
 		const k = Math.min(1, max / tex.w);
 		const width = Math.max(1, Math.round(tex.w * k));
 		const height = Math.max(1, Math.round(tex.h * k));
 		let from = tex;
-		if (k < 1) {
+		if (k < 1 || lut) {
 			from = textures.take(width, height, gl.RGBA8, { target: true });
 			gl.bindFramebuffer(gl.FRAMEBUFFER, from.fbo);
 			gl.viewport(0, 0, width, height);
-			this.pass(tex, null);
+			this.pass(tex, lut);
 		}
 		const px = this.x.read(from);
 		if (from !== tex) textures.give(from);

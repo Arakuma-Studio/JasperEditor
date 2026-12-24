@@ -290,10 +290,21 @@ export class DecodePool {
 		this.on.error(f.url, message);
 	}
 
-	/** Reads the header of a file so that its first picture comes sooner. */
-	warm(url: string): void {
-		const f = this.file(url);
-		if (!f.error) f.open().catch(() => this.on.error(url, f.error ?? ''));
+	private warming = 0;
+
+	/** Reads the headers of files, from the end of the list, so that their first pictures come sooner. */
+	warm(urls: string[]): void {
+		while (this.warming < 2 && urls.length) {
+			const f = this.file(urls.pop()!);
+			if (f.error) continue;
+			this.warming++;
+			f.open()
+				.catch(() => this.on.error(f.url, f.error ?? ''))
+				.finally(() => {
+					this.warming--;
+					this.on.frame();
+				});
+		}
 	}
 
 	onRoom(f: () => void): void {

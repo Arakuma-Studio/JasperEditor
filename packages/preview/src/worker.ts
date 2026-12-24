@@ -69,6 +69,9 @@ function handle(m: ToWorker): void {
 			post({ type: 'read', id: m.id, reply }, reply ? [reply.data.buffer] : []);
 			break;
 		}
+		case 'view':
+			player.setView(m.id, m.view);
+			break;
 		case 'ping':
 			post({ type: 'pong', id: m.id });
 			if (performance.now() - lastStats > 900) {

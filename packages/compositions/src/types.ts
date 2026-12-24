@@ -142,6 +142,8 @@ export type AssetCompositionProps = {
 	name?: string;
 	/** Use the proxy URL when present. */
 	useProxies?: boolean;
+	/** The picture of a video comes from the preview engine: only its sound is played. */
+	drawnElsewhere?: boolean;
 	/** Duration used for stills and unknown durations, in frames (default 5 s). */
 	stillDurationFrames?: number;
 };

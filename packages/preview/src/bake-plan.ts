@@ -52,8 +52,9 @@ export class BakePlans {
 	/** Measures what a new snapshot added, the clips around `frame` first. */
 	async prepare(doc: RenderSnapshot, frame: number): Promise<void> {
 		const round = ++this.round;
+		const { known } = this;
 		const away = ([a, b]: [number, number]) => (frame < a ? a - frame : frame >= b ? frame - b + 1 : 0);
-		const list = [...clipsOf(doc)].filter((c) => !this.known.has(c.clip));
+		const list = [...clipsOf(doc)].filter((c) => !known.has(c.clip));
 		list.sort((a, b) => away(a.span) - away(b.span));
 		// A few at first so that the frame on screen waits for little.
 		for (let i = 0, n = 32; i < list.length && round === this.round; i += n, n = 512) {
@@ -63,8 +64,7 @@ export class BakePlans {
 					part.map(async ({ clip, doc: d }) => {
 						const { fps, width, height } = d.settings;
 						if (isPage(clip)) {
-							await this.pages.load(clip, fps);
-							this.known.set(clip, this.pages.picture(clip, d));
+							known.set(clip, await this.pages.picture(clip, d));
 							return;
 						}
 						// (binding the snapshot's expressions has loaded their engine)
@@ -76,12 +76,12 @@ export class BakePlans {
 							measure: this.measure,
 							expressions: (id) => (host ? host(d.expressions!, id) : null),
 						});
-						this.known.set(clip, 'refused' in p ? { refused: `${p.refused}: ${p.detail}` } : p);
+						known.set(clip, 'refused' in p ? { refused: `${p.refused}: ${p.detail}` } : p);
 					}),
 				);
 			} catch (e) {
 				const detail = String((e as Error)?.message ?? e);
-				for (const { clip } of part) if (!this.known.has(clip)) this.known.set(clip, { refused: detail });
+				for (const { clip } of part) if (!known.has(clip)) known.set(clip, { refused: detail });
 				this.on.error(detail);
 			}
 			this.on.ready();

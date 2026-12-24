@@ -50,9 +50,4 @@ export class EngineFollower implements PictureFollower {
 		this.engine?.seek(frame, moving);
 		if (moving) this.rest = setTimeout(() => this.engine?.seek(this.frame), MOVING_MS);
 	}
-
-	dispose(): void {
-		this.still();
-		this.engine = null;
-	}
 }

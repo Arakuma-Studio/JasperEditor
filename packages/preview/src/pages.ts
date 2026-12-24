@@ -10,7 +10,6 @@ import {
 	type RenderSnapshot,
 	type RenderVisualClip,
 } from '@jasper/project';
-import { NotReady } from './assets.ts';
 import type { Executor } from './gl/executor.ts';
 import type { Tex } from './gl/textures.ts';
 import { type Entry, type Fetch, post, Shelf } from './shelf.ts';
@@ -64,10 +63,14 @@ export class Pages {
 		return p;
 	}
 
-	/** Learns which frames of a clip's page are captured. */
-	async load(clip: RenderVisualClip, fps: Rational): Promise<void> {
+	/** What a clip shows, once the engine has said which frames of its page are captured. */
+	async picture(
+		clip: RenderVisualClip,
+		doc: Pick<RenderSnapshot, 'settings'>,
+	): Promise<BakePicture | { refused: string }> {
+		const { fps } = doc.settings;
 		const p = this.pageOf(clip, fps);
-		if (!p) return;
+		if (!p) return { refused: 'its files are missing' };
 		p.loading ??= post(this.fetcher, '/api/mg-bundles/pictures/index', p.page)
 			.then((r) => r.json() as Promise<MgPictureIndex>)
 			.then(
@@ -79,32 +82,26 @@ export class Pages {
 				},
 			);
 		await p.loading;
+		const frames = p.frames ?? [];
+		const last = frames.length - 1;
+		const at = (content: number) => Math.max(0, Math.min(last, compositionFrameAt(content, fps)));
+		const from = clip.start - (clip.headHandle ?? 0);
+		const to = clip.start + clip.duration + (clip.tailHandle ?? 0);
+		for (let f = from; f < to; f++)
+			if (!(frames[at(clipPictureTime(clip, f, fps))]! >= 0)) return { refused: 'not captured yet' };
+		const { width, height } = p.page;
+		return {
+			producer: 'html',
+			payload: { page: p, pictureAt: (content: number) => frames[at(content)]! } satisfies Payload,
+			rect: [0, 0, width, height],
+			animated: true,
+			scale: 1,
+		};
 	}
 
 	/** More may have been captured: asked again. */
 	refresh(): void {
 		this.pages = new Map();
-	}
-
-	picture(clip: RenderVisualClip, doc: Pick<RenderSnapshot, 'settings'>): BakePicture | { refused: string } {
-		const { fps } = doc.settings;
-		const p = this.pageOf(clip, fps);
-		if (!p) return { refused: 'its files are missing' };
-		if (!p.frames) throw new NotReady(clip.clipId);
-		const last = p.frames.length - 1;
-		const at = (content: number) => Math.max(0, Math.min(last, compositionFrameAt(content, fps)));
-		const from = clip.start - (clip.headHandle ?? 0);
-		const to = clip.start + clip.duration + (clip.tailHandle ?? 0);
-		for (let f = from; f < to; f++)
-			if (!(p.frames[at(clipPictureTime(clip, f, fps))]! >= 0)) return { refused: 'not captured yet' };
-		const { width, height } = p.page;
-		return {
-			producer: 'html',
-			payload: { page: p, pictureAt: (content: number) => p.frames![at(content)]! } satisfies Payload,
-			rect: [0, 0, width, height],
-			animated: true,
-			scale: 1,
-		};
 	}
 
 	key(r: Omit<BakeRequest, 'key' | 'clipId'>): string {

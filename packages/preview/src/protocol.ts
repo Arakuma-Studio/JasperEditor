@@ -60,6 +60,8 @@ export type ToWorker =
 	| { type: 'pause'; frame: number }
 	| { type: 'fonts' }
 	| { type: 'read'; id: number; what: ReadRequest }
+	/** Another picture of the document, kept up to date while the playhead stands still; null = no longer. */
+	| { type: 'view'; id: number; view: ViewRequest | null }
 	| { type: 'ping'; id: number };
 
 export type ReadRequest =
@@ -69,6 +71,11 @@ export type ReadRequest =
 	| { kind: 'layer'; clipId: string; max: number }
 	/** `size` × `size` pixels of the graded picture on screen around a point of the frame: this clip's, else the uppermost. */
 	| { kind: 'sample'; clipId: string | null; x: number; y: number; size: number };
+
+/** A frame, at most `max` wide: the whole picture, or one clip of it alone. */
+export type ViewRequest = { frame: number; clipId: string | null; max: number };
+/** `exact`: in full quality; else a stand-in, another reply follows. `refused`: the page has to draw it. */
+export type ViewReply = { picture: NonNullable<ReadReply>; exact: boolean } | { refused: string };
 
 /** Straight RGBA, rows from the top. */
 export type ReadReply = { width: number; height: number; data: Uint8ClampedArray<ArrayBuffer> } | null;
@@ -83,5 +90,6 @@ export type FromWorker =
 	| { type: 'waiting'; waiting: boolean }
 	| { type: 'stats'; stats: PreviewStats }
 	| { type: 'read'; id: number; reply: ReadReply }
+	| { type: 'view'; id: number; reply: ViewReply }
 	| { type: 'problem'; message: string }
 	| { type: 'pong'; id: number };

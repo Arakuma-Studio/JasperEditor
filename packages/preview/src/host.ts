@@ -11,6 +11,8 @@ import type {
 	Refused,
 	ToWorker,
 	ViewOptions,
+	ViewReply,
+	ViewRequest,
 } from './protocol.ts';
 
 export type PreviewState = {
@@ -65,6 +67,7 @@ export class PreviewEngine {
 	private readonly listeners = new Set<() => void>();
 	private readonly reads = new Map<number, (r: ReadReply) => void>();
 	private readonly shownListeners = new Set<(frame: number, exact: boolean) => void>();
+	private readonly views = new Map<number, { want: ViewRequest; told(r: ViewReply): void }>();
 	private nextRead = 1;
 	private pings = 0;
 	private heard = 0;
@@ -124,6 +127,7 @@ export class PreviewEngine {
 		this.timer = setInterval(() => this.watch(), PING_MS);
 		if (this.current) this.setDoc(this.current);
 		if (this.transport) this.send(this.transport);
+		for (const [id, { want }] of this.views) this.send({ type: 'view', id, view: want });
 	}
 
 	private watch(): void {
@@ -167,6 +171,9 @@ export class PreviewEngine {
 				this.reads.get(m.id)?.(m.reply);
 				this.reads.delete(m.id);
 				break;
+			case 'view':
+				this.views.get(m.id)?.told(m.reply);
+				break;
 			case 'problem':
 				this.o.log?.(m.message);
 		}
@@ -203,6 +210,7 @@ export class PreviewEngine {
 	private fail(reason: string): void {
 		this.stop();
 		this.set({ status: 'failed', reason, waiting: false, refused: [] });
+		for (const v of this.views.values()) v.told({ refused: reason });
 	}
 
 	private send(m: ToWorker): void {
@@ -259,6 +267,25 @@ export class PreviewEngine {
 		});
 	}
 
+	/** The sequence it draws. */
+	get sequenceId(): string | null {
+		return this.current?.doc.sequenceId ?? null;
+	}
+
+	/**
+	 * Another picture of the document, kept up to date while nothing plays: `told` with every new one. The result ends it.
+	 */
+	view(want: ViewRequest, told: (r: ViewReply) => void): () => void {
+		const id = this.nextRead++;
+		this.views.set(id, { want, told });
+		this.send({ type: 'view', id, view: want });
+		if (this.state.status === 'failed') told({ refused: this.state.reason ?? '' });
+		return () => {
+			this.views.delete(id);
+			this.send({ type: 'view', id, view: null });
+		};
+	}
+
 	/** The page draws this frame itself. */
 	refusedAt(frame: number): Refused | null {
 		if (this.state.status === 'failed')
@@ -270,5 +297,6 @@ export class PreviewEngine {
 		this.stop();
 		this.listeners.clear();
 		this.shownListeners.clear();
+		this.views.clear();
 	}
 }

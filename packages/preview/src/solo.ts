@@ -10,22 +10,27 @@ export function clipsAt(doc: RenderSnapshot, frame: number): RenderVisualClip[] 
 }
 
 /**
- * The document with this clip only, opaque and without fades. `placed`: in the frame, where its Motion puts it; else the
- * frame is the clip's own box.
+ * The document with this clip only. `as-is`: as the sequence shows it. `placed`: opaque and without fades, where its
+ * Motion puts it. `whole`: the same, and the frame is the clip's own box.
  */
-export function soloDoc(doc: RenderSnapshot, clip: RenderVisualClip, placed: boolean): RenderSnapshot {
+export type Solo = 'as-is' | 'placed' | 'whole';
+
+export function soloDoc(doc: RenderSnapshot, clip: RenderVisualClip, how: Solo): RenderSnapshot {
 	const { fades: _, ...rest } = clip;
 	const box = clip.intrinsicBox;
-	const c: RenderVisualClip = {
-		...rest,
-		opacity: anim(100),
-		blendMode: 'normal',
-		...(placed ? {} : { transform: defaultTransform(box, box) }),
-	};
+	const c: RenderVisualClip =
+		how === 'as-is'
+			? clip
+			: {
+					...rest,
+					opacity: anim(100),
+					blendMode: 'normal',
+					...(how === 'whole' ? { transform: defaultTransform(box, box) } : {}),
+				};
 	const others = doc.videoTracks.filter((t) => t.trackId !== clip.trackId);
 	return {
 		...doc,
-		...(placed ? {} : { settings: { ...doc.settings, width: box.width, height: box.height } }),
+		...(how === 'whole' ? { settings: { ...doc.settings, width: box.width, height: box.height } } : {}),
 		videoTracks: [{ trackId: clip.trackId, clips: [c] }],
 		// A Track Matte Key still finds its track.
 		matteTracks: [...(doc.matteTracks ?? []), ...others.map(({ trackId, clips }) => ({ trackId, clips }))],

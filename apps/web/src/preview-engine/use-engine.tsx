@@ -10,8 +10,9 @@ import type { EngineFollower } from './follower.ts';
 import { previewEnginePossible, previewEngineSetting } from './settings.ts';
 import { useCapturedPages } from './use-pages.ts';
 
-const open = () =>
+const open = (cache?: number) =>
 	new PreviewEngine({
+		...(cache ? { cache } : {}),
 		worker: () => new Worker(new URL('@jasper/preview/worker', import.meta.url), { type: 'module' }),
 		origin: window.location.origin,
 		log: (m) => console.warn(`[preview] ${m}`),
@@ -39,26 +40,28 @@ type Input = {
 	/** The font catalogue: another object = files may have changed. */
 	fonts: unknown;
 	follower: EngineFollower;
+	/** Not the Program monitor's: bytes of decoded frames to keep. */
+	aside?: number;
 };
 
 export function usePreviewEngine(input: Input): EnginePicture {
-	const { doc, media, runtime, scale, proxies, held, left, fonts, follower } = input;
+	const { doc, media, runtime, scale, proxies, held, left, fonts, follower, aside } = input;
 	const enabled = useStoreSelector(previewEngineSetting, (s) => s.enabled) && previewEnginePossible();
 	const [engine, setEngine] = useState<PreviewEngine | null>(null);
 	const wanted = enabled && !!doc;
 	useEffect(() => {
 		if (!wanted) return;
-		const e = open();
+		const e = open(aside);
 		setEngine(e);
 		follower.connect(e);
-		const leave = showsProgram(e);
+		const leave = aside ? null : showsProgram(e);
 		return () => {
-			leave();
+			leave?.();
 			follower.connect(null);
 			setEngine(null);
 			e.dispose();
 		};
-	}, [wanted, follower]);
+	}, [wanted, follower, aside]);
 	const facts = useMemo(
 		() =>
 			Object.fromEntries(
@@ -113,10 +116,12 @@ export function EngineCanvas({
 	state,
 	width,
 	height,
+	testId = 'program-engine',
 }: {
 	state: PreviewState;
 	width: number;
 	height: number;
+	testId?: string;
 }) {
 	const host = useRef<HTMLDivElement>(null);
 	const { canvas } = state;
@@ -130,7 +135,7 @@ export function EngineCanvas({
 			ref={host}
 			className="pointer-events-none absolute top-0 left-0"
 			style={{ width, height }}
-			data-testid="program-engine"
+			data-testid={testId}
 		/>
 	);
 }

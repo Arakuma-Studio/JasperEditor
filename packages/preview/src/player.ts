@@ -22,10 +22,18 @@ import { Executor, RangeState } from './gl/executor.ts';
 import type { Tex } from './gl/textures.ts';
 import { Pages, showsPage } from './pages.ts';
 import { Drawings, Stills } from './pictures.ts';
-import type { FromWorker, PreviewStats, ReadReply, ReadRequest, ToWorker, ViewOptions } from './protocol.ts';
+import type {
+	FromWorker,
+	PreviewStats,
+	ReadReply,
+	ReadRequest,
+	ToWorker,
+	ViewOptions,
+	ViewRequest,
+} from './protocol.ts';
 import { Refusals, type Verdicts } from './refusals.ts';
 import type { Fetch } from './shelf.ts';
-import { clipsAt, soloDoc } from './solo.ts';
+import { clipsAt, type Solo, soloDoc } from './solo.ts';
 
 const FLICKS_PER_US = 705.6;
 /** Frames decoded ahead while playing, and while standing still. */
@@ -53,6 +61,11 @@ type VideoUse = { file: string; copy: string | null; time: number; pick: Choice 
 
 /** What may stand in for a picture that is not decoded: the same one of a small copy, or one close to it. */
 type StandIn = 'none' | 'copy' | 'near';
+
+/** One clip of the document planned alone. */
+type Alone = { key: string; range: PreparedRange; state: RangeState; record: FrameRecord | null };
+/** Another picture somebody looks at. `sent`: what they have of it. */
+type View = { want: ViewRequest; alone: Alone | null; sent: 'nothing' | 'stand-in' | 'done' };
 
 export type PlayerHost = {
 	fetch: Fetch;
@@ -82,8 +95,8 @@ export class Player {
 	private planned = new Map<number, FrameRecord>();
 	private lastRecord: FrameRecord | null = null;
 	/** The clip read last, planned alone. */
-	private solo: { key: string; range: PreparedRange; state: RangeState; record: FrameRecord | null } | null =
-		null;
+	private solo: Alone | null = null;
+	private readonly views = new Map<number, View>();
 	private media = new Map<string, MediaHandle>();
 	private refusals: Refusals | null = null;
 	private verdicts: Verdicts = new WeakMap();
@@ -95,6 +108,8 @@ export class Player {
 	/** The frame on the canvas; null = it is out of date. */
 	private shown: number | null = null;
 	private exact = false;
+	/** What stood in for pictures of it. */
+	private stood: StandIn = 'none';
 	private wantKey = '';
 	private frameRequest = 0;
 	private waiting = false;
@@ -147,6 +162,8 @@ export class Player {
 	// --- what the page says -----------------------------------------------------------------------------------------
 
 	private round = 0;
+	/** Files whose headers are still to be read, the next one last. */
+	private unopened: string[] = [];
 
 	async setDoc({
 		delta,
@@ -177,12 +194,11 @@ export class Player {
 		walk(doc);
 		this.prepare();
 		const files = new Set<string>();
-		for (const [id, m] of this.media)
-			if (m.kind === 'video') {
-				files.add(this.fileOf(m));
-				if (this.copies[id]) files.add(this.copies[id]);
-			}
+		// (the copies' headers are read first: they are what a jump shows at once)
+		for (const m of this.media.values()) if (m.kind === 'video') files.add(this.fileOf(m));
+		for (const [id, url] of Object.entries(this.copies)) if (this.media.has(id)) files.add(url);
 		this.pool.retain(files);
+		this.unopened = [...files];
 		this.refusals = new Refusals(doc, this.verdicts, held, this.target);
 		for (const s of left) this.refusals.add(s.start, s.end, s.reason);
 		this.tell();
@@ -195,6 +211,7 @@ export class Player {
 		if (this.state) this.x.close(this.state);
 		if (this.solo) this.x.close(this.solo.state);
 		this.solo = null;
+		for (const v of this.views.values()) this.reset(v);
 		this.range = this.rangeOf(this.doc!);
 		this.state = new RangeState(this.range.tables);
 		this.planned = new Map();
@@ -316,9 +333,9 @@ export class Player {
 	}
 
 	/** Why a source will never come: the frame is left to the browser. */
-	private failure(def: SourceDef, use: SourceUse): string | null {
+	private failure(def: SourceDef, use: SourceUse, range = this.range!): string | null {
 		if (def.kind === 'baked') {
-			const b = this.range!.tables.bakes[def.bake]!;
+			const b = range.tables.bakes[def.bake]!;
 			return (showsPage(b) ? this.pages : this.drawings).error(b, use.index);
 		}
 		if (def.kind === 'image') return this.stills.error(this.media.get(def.mediaId)?.url ?? '');
@@ -435,6 +452,8 @@ export class Player {
 		this.counts.workMs = performance.now() - t0;
 		const more = this.ahead(t0);
 		this.frames.tidy();
+		if (!playing && this.exact && this.shown === this.target)
+			for (const [id, v] of this.views) if (v.sent !== 'done') this.look(id, v);
 		this.stills.tidy();
 		this.drawings.tidy();
 		this.pages.tidy();
@@ -465,6 +484,8 @@ export class Player {
 			if (playing) this.showOlder(frame);
 			return;
 		}
+		// (it is there already, and nothing better)
+		if (state === 'close' && standIn === 'copy' && this.shown === frame && this.stood === 'copy') return;
 		this.put(frame, rec, state === 'ready' ? 'none' : standIn, playing);
 	}
 
@@ -504,6 +525,7 @@ export class Player {
 		}
 		this.shown = frame;
 		this.exact = standIn === 'none';
+		this.stood = standIn;
 		this.setWaiting(false);
 		this.host.post({ type: 'shown', frame, exact: this.exact });
 	}
@@ -546,9 +568,10 @@ export class Player {
 		if (!doc || !this.range) return false;
 		const playing = this.clock?.running ?? false;
 		const end = doc.durationFrames;
-		const still = !playing && !this.exact;
+		const there = this.exact && this.shown === this.target;
+		const still = !playing && !there;
 		// The picture on screen first: look ahead only when it is there.
-		const count = still ? 0 : this.moving ? 8 : AHEAD;
+		const count = this.moving ? 8 : still ? 0 : AHEAD;
 		const open = new Map<string, Want>();
 		const wants: Want[] = [];
 		const want = (file: string, { time, pick }: VideoUse, due: number, single: boolean) => {
@@ -561,6 +584,13 @@ export class Player {
 			if (w) wants.push(w);
 			open.set(file, { file, times: [time], pick, due, ...(single ? { single } : {}) });
 		};
+		const soon = ({ file, time, pick }: VideoUse): Want => ({
+			file,
+			times: [time],
+			pick,
+			due: 0,
+			single: true,
+		});
 		let more = false;
 		for (let i = 0; i <= count && this.target + i < end; i++) {
 			const frame = this.target + i;
@@ -587,12 +617,27 @@ export class Player {
 					continue;
 				}
 				const alone = !!v.copy && (this.moving || (playing && this.copyOnly));
-				if (v.copy && (alone || (!this.exact && i < (playing ? AHEAD_COPY : 1))))
+				if (v.copy && (alone || (!there && i < (playing ? AHEAD_COPY : 1))))
 					want(v.copy, v, i, still && !this.moving);
 				// While the playhead is on the move the copy has to do: the original would come too late.
 				if (!alone) want(v.file, v, i, still && !this.moving);
 			}
 		}
+		if (there && !playing)
+			for (const v of this.views.values()) {
+				const p = v.sent === 'done' ? null : this.planView(v);
+				if (!p || typeof p === 'string') continue;
+				for (const use of p.rec.sources) {
+					const def = p.range.tables.sources[use.source]!;
+					const video = this.videoUse(def, use);
+					if (!video) {
+						if (def.kind === 'baked' || def.kind === 'image') this.picture(def, use, 'none', p.range);
+						continue;
+					}
+					if (video.copy) wants.push({ ...soon(video), file: video.copy });
+					wants.push(soon(video));
+				}
+			}
 		wants.push(...open.values());
 		const key = JSON.stringify(wants.map((w) => [w.file, w.times[0], w.times.at(-1), w.single]));
 		if (key !== this.wantKey) {
@@ -608,7 +653,9 @@ export class Player {
 		}
 		if (this.range!.tables.data.reduce((n, d) => n + d.bytes.length, 0) > TABLES) this.prepare();
 		if (more || playing || still) return more;
-		return this.probe(t0);
+		if (this.probe(t0)) return true;
+		this.pool.warm(this.unopened);
+		return false;
 	}
 
 	/** Idle: looks for frames that cannot be drawn before they are reached. */
@@ -643,38 +690,110 @@ export class Player {
 		const clips = clipsAt(doc, shown);
 		const asked = clips.find((c) => c.clipId === what.clipId);
 		if (what.kind === 'layer') {
-			const tex = asked ? this.alone(asked, shown, false) : null;
+			const tex = asked ? this.alone(asked, shown, 'whole') : null;
 			return tex ? this.display.read(tex, what.max) : null;
 		}
 		for (const c of asked ? [asked, ...clips.filter((o) => o !== asked)] : clips) {
-			const tex = this.alone(c, shown, true);
+			const tex = this.alone(c, shown, 'placed');
 			const px = tex ? this.display.block(tex, what, doc.settings) : null;
 			if (px?.data.some((v, i) => i % 4 === 3 && v > 0)) return px;
 		}
 		return null;
 	}
 
-	/** One clip's picture; null while something of it is missing. */
-	private alone(clip: RenderVisualClip, frame: number, placed: boolean): Tex | null {
-		const key = `${clip.clipId} ${placed}`;
-		if (this.solo?.key !== key) {
-			if (this.solo) this.x.close(this.solo.state);
-			const range = this.rangeOf(soloDoc(this.doc!, clip, placed), true);
-			this.solo = { key, range, state: new RangeState(range.tables), record: null };
-		}
-		const { solo } = this;
+	private prepareAlone(clip: RenderVisualClip, how: Solo): Alone {
+		// What only a look at pixels asks for keeps its own opacity; a view stands on the background like the frame.
+		const range = this.rangeOf(soloDoc(this.doc!, clip, how), how !== 'as-is');
+		return { key: `${clip.clipId} ${how}`, range, state: new RangeState(range.tables), record: null };
+	}
+
+	/** The plan of a clip alone; null = something is not measured yet. */
+	private planAlone(a: Alone, frame: number): FrameRecord | null {
 		try {
-			const rec = solo.range.frame(frame);
-			if (!rec.same) solo.record = rec;
+			const rec = a.range.frame(frame);
+			if (!rec.same) a.record = rec;
 		} catch (e) {
-			solo.record = null;
+			a.record = null;
 			if (e instanceof NotReady) return null;
 			throw e;
 		}
-		const rec = solo.record;
-		if (!rec || rec.unsupported.length || this.pictures(rec, 'near', solo.range) === 'missing') return null;
-		return this.x.draw(solo.state, rec, {
-			get: (def, use) => this.picture(def, use, 'near', solo.range),
+		return a.record;
+	}
+
+	/** One clip's picture; null while something of it is missing. */
+	private alone(clip: RenderVisualClip, frame: number, how: Solo): Tex | null {
+		if (this.solo?.key !== `${clip.clipId} ${how}`) {
+			if (this.solo) this.x.close(this.solo.state);
+			this.solo = this.prepareAlone(clip, how);
+		}
+		const { range, state } = this.solo;
+		const rec = this.planAlone(this.solo, frame);
+		if (!rec || rec.unsupported.length || this.pictures(rec, 'near', range) === 'missing') return null;
+		return this.x.draw(state, rec, { get: (def, use) => this.picture(def, use, 'near', range) });
+	}
+
+	// --- other pictures of the document -----------------------------------------------------------------------------
+
+	setView(id: number, want: ViewRequest | null): void {
+		const v = this.views.get(id);
+		if (v) this.reset(v);
+		if (!want) this.views.delete(id);
+		else if (v) v.want = want;
+		else this.views.set(id, { want, alone: null, sent: 'nothing' });
+		this.wantKey = '';
+		this.wake();
+	}
+
+	private reset(v: View): void {
+		if (v.alone) this.x.close(v.alone.state);
+		v.alone = null;
+		v.sent = 'nothing';
+	}
+
+	/** The plan of a view and what it is planned with; a text = why the page has to draw it. */
+	private planView(v: View): { rec: FrameRecord; range: PreparedRange; state: RangeState } | string | null {
+		const { frame, clipId } = v.want;
+		let from = { range: this.range!, state: this.state! };
+		let rec: FrameRecord | null;
+		if (clipId === null) {
+			rec = this.plan(frame);
+			const why = this.refusals!.at(frame);
+			if (why) return why.reason;
+		} else {
+			const clip = this.doc!.videoTracks.flatMap((t) => t.clips).find((c) => c.clipId === clipId);
+			if (!clip) return 'the clip is not in the sequence';
+			v.alone ??= this.prepareAlone(clip, 'as-is');
+			from = v.alone;
+			rec = this.planAlone(v.alone, frame);
+		}
+		if (!rec) return null;
+		const { sources } = from.range.tables;
+		const why =
+			rec.unsupported[0]?.feature ??
+			rec.sources.map((use) => this.failure(sources[use.source]!, use, from.range)).find(Boolean);
+		return why ?? { rec, ...from };
+	}
+
+	/** Draws and sends a view as far as its pictures are there. */
+	private look(id: number, v: View): void {
+		const p = this.planView(v);
+		if (p === null) return;
+		if (typeof p === 'string') {
+			v.sent = 'done';
+			this.host.post({ type: 'view', id, reply: { refused: p } });
+			return;
+		}
+		const { rec, range, state } = p;
+		const there = this.pictures(rec, 'copy', range);
+		if (there === 'missing' || (there === 'close' && v.sent === 'stand-in')) return;
+		const exact = there === 'ready';
+		const tex = this.x.draw(state, rec, {
+			get: (def, use) => this.picture(def, use, exact ? 'none' : 'copy', range),
 		});
+		const picture = tex
+			? this.display.read(tex, v.want.max, this.view.display)
+			: { width: 1, height: 1, data: new Uint8ClampedArray([0, 0, 0, 255]) };
+		v.sent = exact ? 'done' : 'stand-in';
+		this.host.post({ type: 'view', id, reply: { picture, exact } }, [picture.data.buffer]);
 	}
 }

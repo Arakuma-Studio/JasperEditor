@@ -1,17 +1,31 @@
 // Pixels of the Program's picture for the panels that read them. Where the preview engine draws the frame the browser has
 // no layer of a clip to read, and the other way round.
 import type { PreviewEngine, ReadReply, ReadRequest } from '@jasper/preview';
+import { useSyncExternalStore } from 'react';
 import { type Frame, findClipSource, readFrame } from '../color/scopes/capture.ts';
 
 let current: PreviewEngine | null = null;
+const listeners = new Set<() => void>();
+const set = (engine: PreviewEngine | null) => {
+	current = engine;
+	for (const l of [...listeners]) l();
+};
+const subscribe = (l: () => void) => {
+	listeners.add(l);
+	return () => {
+		listeners.delete(l);
+	};
+};
 
 /** The engine of the Program monitor on screen; the result takes it back. */
 export function showsProgram(engine: PreviewEngine): () => void {
-	current = engine;
+	set(engine);
 	return () => {
-		if (current === engine) current = null;
+		if (current === engine) set(null);
 	};
 }
+
+export const useProgramEngine = (): PreviewEngine | null => useSyncExternalStore(subscribe, () => current);
 
 /** Undefined = the browser draws the frame. */
 function ask(what: ReadRequest): Promise<ReadReply> | undefined {

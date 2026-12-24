@@ -116,7 +116,7 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
 pnpm install
 pnpm fixtures        # fixtures/media/{clip-a.mp4, clip-b.mp4, tone.wav, still.png, phone-rot90.mp4}
 pnpm mg:build        # optional: native/mg → jasper-mg (fframes); the engine then reports fframes: ready
-pnpm ffmpeg:lgpl     # optional in dev: the LGPL FFmpeg + Remotion binaries directory (vendor/ffmpeg-lgpl/)
+pnpm ffmpeg:lgpl     # exports of web content need it (optional with pnpm dev): the LGPL FFmpeg + Remotion binaries directory (vendor/ffmpeg-lgpl/)
 pnpm start           # builds what is out of date, then the editor on http://127.0.0.1:47900
 ```
 
