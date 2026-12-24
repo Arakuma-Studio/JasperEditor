@@ -50,7 +50,7 @@ if (process.env.E2E_SKIP_BUILD !== '1') {
 	// and exits 0, the engine reports `render.fframes = "unavailable"`, and the smoke spec's native motion-graphic
 	// export skips with that reason. E2E_SKIP_MG=1 leaves the binary as it is.
 	if (process.env.E2E_SKIP_MG !== '1') run('node', ['scripts/mg-build.mjs']);
-	run('node', ['scripts/raster-build.mjs']);
+	for (const name of ['raster', 'track']) run('node', ['scripts/native-build.mjs', name]);
 	run('pnpm', ['--filter', '@jasper/engine', 'build']);
 	run('pnpm', ['--filter', '@jasper/engine', 'build:remotion']);
 	run('pnpm', ['--filter', '@jasper/web', 'build']);
