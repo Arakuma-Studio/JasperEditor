@@ -307,6 +307,12 @@ export type GpuEffect = {
 	kind?: 'filter' | 'generator';
 	/** Pixels the effect may draw outside its input's bounds (glow, shadow, rays): a number = every side. */
 	padding?(p: EffectParams, ctx: FxPlanContext): number | Partial<FxPadding>;
+	/**
+	 * How far (layer px, every pass included) a pixel of the input can influence the output, for effects that also give
+	 * transparency where everything within that distance is transparent. The frame planner then draws only that much of
+	 * a layer; absent = any pixel may influence any other.
+	 */
+	reach?(p: EffectParams, ctx: FxPlanContext): number;
 	/** Derived uniforms of every pass (e.g. a direction vector from an angle), declared from their values. */
 	uniforms?(p: EffectParams, ctx: FxFrameContext): Readonly<Record<string, FxUniformValue>>;
 	/**
