@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import fc from 'fast-check';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { keyframeTimes, sparseDecode, type VideoIndex, videoIndex } from '../src/derivatives/video-index.ts';
+import { sparseDecode, type VideoIndex, videoIndex } from '../src/derivatives/video-index.ts';
 import { Ffmpeg } from '../src/tools/ffmpeg.ts';
 import { readMp4VideoIndex } from '../src/tools/mp4-index.ts';
 import { TEST_FFMPEG, TEST_FFPROBE } from './fixtures.ts';
@@ -89,7 +89,11 @@ describe('keyframes without decoding', () => {
 		const ff = new Ffmpeg({ ffmpeg: TEST_FFMPEG, ffprobe: TEST_FFPROBE });
 		for (const f of [bframes, make('k.mkv', '-c:v', 'mpeg4', '-bf', '2', '-g', '30')]) {
 			const decoded = probe(f, '-skip_frame', 'nokey', '-show_entries', 'frame=pts_time');
-			expect(keyframeTimes((await videoIndex(ff, f))!)).toEqual(decoded.map(([t]) => Number(t)));
+			const index = (await videoIndex(ff, f))!;
+			const keys = Array.from(index.times).filter((_, i) => index.key[i]);
+			expect(keys.map((t) => Number(t.toFixed(6))).sort((a, b) => a - b)).toEqual(
+				decoded.map(([t]) => Number(t)),
+			);
 		}
 	});
 });

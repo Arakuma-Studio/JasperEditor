@@ -117,7 +117,6 @@ describe('derivatives (ARCHITECTURE §9.4, S04:TH-002, WF-001)', () => {
 		);
 		const status = (await app.inject({ method: 'GET', url: `/api/media/${m.mediaKey}`, headers: H })).json();
 		expect(status.derivatives).toMatchObject({
-			keyframes: { state: 'ready' },
 			poster: { state: 'ready' },
 			sprite: { state: 'ready' },
 			peaks: { state: 'ready' },

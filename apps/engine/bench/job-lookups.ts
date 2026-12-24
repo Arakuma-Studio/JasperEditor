@@ -42,7 +42,7 @@ try {
 		const keys: Set<string>[] = [];
 		for (let i = 0; i < mediaCount; i++) {
 			const wanted = new Set<string>();
-			for (const kind of ['keyframes', 'poster', 'sprite', 'peaks', 'proxy-720', 'proxy-540']) {
+			for (const kind of ['poster', 'sprite', 'peaks', 'proxy-720', 'proxy-540']) {
 				const key = `${kind}:${i}`;
 				wanted.add(key);
 				for (const queue of queues) {

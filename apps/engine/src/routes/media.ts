@@ -171,7 +171,6 @@ export default async function mediaRoutes(app: FastifyInstance): Promise<void> {
 
 	for (const [file, kind, contentType] of [
 		['poster.jpg', 'poster', 'image/jpeg'],
-		['keyframes.json', 'keyframes', 'application/json'],
 		['sprite.json', 'sprite', 'application/json'],
 		['peaks.json', 'peaks', 'application/json'],
 		['playback-audio.json', 'playback-audio', 'application/json'],

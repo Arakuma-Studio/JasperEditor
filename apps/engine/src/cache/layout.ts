@@ -4,7 +4,7 @@
 // adds what the disk cannot tell (last access, project references).
 //
 //   kind         location (appdir-relative)                                   entry key
-//   media-cache  cache/<fp64>/{keyframes,poster,sprite,peaks}-<hash>[.ext|/]  <fp64>/<name>-<hash>
+//   media-cache  cache/<fp64>/{poster,sprite,peaks}-<hash>[.ext|/]            <fp64>/<name>-<hash>
 //                cache/<fp64>/voice-analysis-<hash>.bin (spec 14, per stream)    <fp64>/voice-analysis-<hash>
 //                cache/<fp64>/span-words-<hash>.json (chunked words of a media range) <fp64>/span-words-<hash>
 //   proxies      cache/<fp64>/proxy-{720,540}-<hash>.{mp4,webm}              <fp64>/proxy-<tier>-<hash>
@@ -39,7 +39,7 @@ export const KIND_DEFS: readonly KindDef[] = [
 	{
 		kind: 'media-cache',
 		label: 'Media cache files',
-		description: 'Waveform peaks, poster frames, filmstrips and keyframe indexes of imported media',
+		description: 'Waveform peaks, poster frames and filmstrips of imported media',
 	},
 	{
 		kind: 'proxies',
@@ -138,6 +138,7 @@ export type Orphan = { path: string; bytes: number; mtimeMs: number };
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const KEY40 = /^[0-9a-f]{40}$/;
+/** `keyframes`: written by older engines, still counted and collected. */
 const DERIVATIVE =
 	/^(keyframes|poster|sprite|peaks|proxy-720|proxy-540|playback-audio|voice-analysis|span-words)-([0-9a-f]{6,64})(\.[a-z0-9]+)?$/;
 /** Derivatives counted as playback copies (`proxies`) rather than media cache files. */

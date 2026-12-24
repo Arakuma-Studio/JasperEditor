@@ -94,7 +94,6 @@ export type MediaRegisterResponse = z.infer<typeof MediaRegisterResponseSchema>;
  * cannot decode (`needsPlaybackAudio`, @jasper/project), played by previews instead of the original's audio.
  */
 export const DERIVATIVE_KINDS = [
-	'keyframes',
 	'poster',
 	'sprite',
 	'peaks',
