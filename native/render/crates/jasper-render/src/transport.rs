@@ -629,7 +629,8 @@ impl<R: Read> Reader<R> {
                     self.scenes.push(s);
                 }
                 5 => {
-                    if Words(&data).u()? != self.frames || !self.sparse && i64::from(self.header.start) + i64::from(self.frames) != i64::from(self.header.end) {
+                    // Fewer than the header says is allowed: the host may stop in front of a frame it cannot describe.
+                    if Words(&data).u()? != self.frames || i64::from(self.frames) > i64::from(self.header.end) - i64::from(self.header.start) {
                         return Err(bad("missing frames"));
                     }
                     self.done = true;

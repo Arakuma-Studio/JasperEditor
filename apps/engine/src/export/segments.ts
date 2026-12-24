@@ -182,6 +182,37 @@ export function planPictureSegments(o: {
 	};
 }
 
+/** Given segments (segment-cache.ts): how many render at once, by CPU slots, encoder sessions and memory. */
+export function placeSegments(
+	segments: readonly PictureSegment[],
+	o: { output: OutputSpec; slots: number; policy: SegmentPolicy; memory: SegmentMemory },
+): SegmentPlan {
+	const slots = Math.max(1, o.slots);
+	const most = Math.max(
+		1,
+		Math.min(
+			segments.length,
+			MAX_SEGMENTS,
+			Math.floor(slots / o.policy.slotsPerSegment),
+			o.output.encoder?.hardware ? o.policy.hwSessions : MAX_SEGMENTS,
+		),
+	);
+	for (let k = most; ; k--) {
+		const threads = Math.max(1, Math.floor(slots / k));
+		const bytes = k * Math.max(...segments.map((s) => o.memory.estimate(s, threads)));
+		const plan = { segments: [...segments], concurrency: k, peakBytes: bytes };
+		const budget = gb(o.memory.budget);
+		if (bytes <= o.memory.budget)
+			return k === most ? plan : { ...plan, reason: `${k} at a time to stay within ${budget} of memory` };
+		if (k === 1)
+			return {
+				...plan,
+				reason: 'over the memory budget',
+				blocker: `the native composite needs ≈ ${gb(bytes)} of memory for one segment, more than the ${budget} this machine has available now`,
+			};
+	}
+}
+
 /** `n` segments of the range, inner boundaries on lowest-track cuts within a quarter segment. */
 function split(snap: RenderSnapshot, n: number): PictureSegment[] {
 	const R0 = snap.range.start;

@@ -313,6 +313,28 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 		});
 		r = await clean('auto');
 		expect([existsSync(w1), existsSync(w2), existsSync(w3)]).toEqual([false, true, true]);
+		// Encoded export segments have a limit of their own; the entry is the segment's directory.
+		const segment = (n: string, ageDays: number) => {
+			const dir = p('cache', 'export-segments', n.repeat(40));
+			put(join(dir, 'meta.json'), 10, ageDays * DAY);
+			return put(join(dir, 'picture.mp4'), 1000, ageDays * DAY);
+		};
+		const s1 = segment('6', 3);
+		const s2 = segment('7', 1);
+		cache.touch(s1); // copied into an export just now
+		await app.inject({
+			method: 'PUT',
+			url: '/api/cache/settings',
+			headers: JSON_H,
+			payload: {
+				autoClean: false,
+				maxTotalBytes: null,
+				maxAgeDays: null,
+				kinds: { 'export-segments': { maxBytes: 1500 } },
+			},
+		});
+		await clean('auto');
+		expect([existsSync(s1), existsSync(s2)]).toEqual([true, false]);
 		// A total budget below what saved projects reference: unused entries go first (oldest first), the
 		// referenced ones stay even though the cache is still over budget.
 		const d = docWithMedia(41);

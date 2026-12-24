@@ -14,6 +14,7 @@ import type {
 	EngineJob,
 	MgBundleRebuiltEvent,
 	MgHtmlImportRequest,
+	MgPage,
 	MgPrerenderRequest,
 	MgPrerenderResult,
 	MgTextMeasureRequest,
@@ -38,6 +39,7 @@ import { atomicWriteJson, readJsonOrNull } from '../tools/fs.ts';
 import { binaryNames } from '../tools/lgpl.ts';
 import type { CoreServices } from '../tools/services.ts';
 import { type CaptureRequest, type FrameSpan, IDLE_NICE } from '../web-capture/service.ts';
+import type { FrameStore } from '../web-capture/store.ts';
 import { hashBundleDir, listBundleFiles } from './hash.ts';
 import {
 	HTML_MAX_BYTES,
@@ -1156,6 +1158,15 @@ export class MgBundleService {
 					: comp.durationInFrames,
 			spans,
 		};
+	}
+
+	/** The captured pictures of a page as they are on disk; null = none, or not a page of a bundle here. */
+	async captured(page: MgPage): Promise<FrameStore | null> {
+		const wanted = await this.captureRequestOf(
+			{ ...page, startFrame: 0, durationFrames: 1, quality: 'master' },
+			[],
+		);
+		return wanted && this.core.webCapture.stored(wanted);
 	}
 
 	/**

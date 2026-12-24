@@ -5341,6 +5341,7 @@
   "Golden",
   "Golden Hour",
   "GPU is selected but unavailable; jobs run on the CPU and say why.",
+  "GPU renderer",
   "GPU-accelerated",
   "GPU-accelerated shader effect (exports through Remotion unless native)",
   "GPU-accelerated transition (exports through Remotion)",

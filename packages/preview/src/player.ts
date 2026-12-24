@@ -20,9 +20,11 @@ import { SnapshotReceiver } from './delta.ts';
 import { Display } from './gl/display.ts';
 import { Executor, RangeState } from './gl/executor.ts';
 import type { Tex } from './gl/textures.ts';
-import { Drawings, type Fetch, Stills } from './pictures.ts';
+import { Pages, showsPage } from './pages.ts';
+import { Drawings, Stills } from './pictures.ts';
 import type { FromWorker, PreviewStats, ReadReply, ReadRequest, ToWorker, ViewOptions } from './protocol.ts';
 import { Refusals, type Verdicts } from './refusals.ts';
+import type { Fetch } from './shelf.ts';
 import { clipsAt, soloDoc } from './solo.ts';
 
 const FLICKS_PER_US = 705.6;
@@ -43,6 +45,9 @@ const TABLES = 64 * 1024 * 1024;
 /** While scrubbing, a decoded picture this near stands in for the right one (µs). */
 const STAND_IN = 1_500_000;
 const PICTURE_BYTES = 256 * 1024 * 1024;
+const PAGE_BYTES = 512 * 1024 * 1024;
+/** Whole pages kept ready ahead: they are large, and the engine sends them faster than they are shown. */
+const AHEAD_PAGES = 24;
 
 type VideoUse = { file: string; copy: string | null; time: number; pick: Choice };
 
@@ -63,6 +68,7 @@ export class Player {
 	private readonly pool: DecodePool;
 	private readonly stills: Stills;
 	private readonly drawings: Drawings;
+	private readonly pages: Pages;
 	private readonly plans: BakePlans;
 	private readonly assets: Assets;
 	private readonly receiver = new SnapshotReceiver();
@@ -125,13 +131,14 @@ export class Player {
 		});
 		this.stills = new Stills(this.x, host.fetch, ready, PICTURE_BYTES);
 		this.drawings = new Drawings(this.x, host.fetch, ready, PICTURE_BYTES);
+		this.pages = new Pages(this.x, host.fetch, ready, PAGE_BYTES);
 		this.assets = new Assets(
 			host.fetch,
 			(id) => this.media.get(id)?.url ?? null,
 			(b, index) => this.drawings.pixels(b, index),
 			{ ready: () => this.wake(), error: (message) => host.post({ type: 'problem', message }) },
 		);
-		this.plans = new BakePlans(this.drawings.measure, {
+		this.plans = new BakePlans(this.drawings.measure, this.pages, {
 			ready: () => this.wake(),
 			error: (message) => host.post({ type: 'problem', message }),
 		});
@@ -145,6 +152,7 @@ export class Player {
 		delta,
 		facts,
 		copies,
+		pages,
 		held,
 		left,
 		view,
@@ -152,7 +160,8 @@ export class Player {
 		const raw = this.receiver.apply(delta);
 		if (copies) this.copies = copies;
 		if (facts) this.facts = facts;
-		if (facts || 'media' in delta.fields) this.verdicts = new WeakMap();
+		if (pages) this.plans.pagesChanged();
+		if (facts || pages || 'media' in delta.fields) this.verdicts = new WeakMap();
 		const round = ++this.round;
 		const bound = this.host.bind(raw);
 		const doc = bound instanceof Promise ? await bound : bound;
@@ -285,7 +294,10 @@ export class Player {
 		standIn: StandIn = 'none',
 		range = this.range!,
 	): Tex | null {
-		if (def.kind === 'baked') return this.drawings.get(range.tables.bakes[def.bake]!, use.index);
+		if (def.kind === 'baked') {
+			const b = range.tables.bakes[def.bake]!;
+			return (showsPage(b) ? this.pages : this.drawings).get(b, use.index);
+		}
 		if (def.kind === 'image') {
 			const m = this.media.get(def.mediaId);
 			return m ? this.stills.get(m.url) : null;
@@ -305,7 +317,10 @@ export class Player {
 
 	/** Why a source will never come: the frame is left to the browser. */
 	private failure(def: SourceDef, use: SourceUse): string | null {
-		if (def.kind === 'baked') return this.drawings.error(this.range!.tables.bakes[def.bake]!, use.index);
+		if (def.kind === 'baked') {
+			const b = this.range!.tables.bakes[def.bake]!;
+			return (showsPage(b) ? this.pages : this.drawings).error(b, use.index);
+		}
 		if (def.kind === 'image') return this.stills.error(this.media.get(def.mediaId)?.url ?? '');
 		if (def.kind !== 'video') return null;
 		if (def.deinterlace) return 'interlaced footage';
@@ -422,6 +437,7 @@ export class Player {
 		this.frames.tidy();
 		this.stills.tidy();
 		this.drawings.tidy();
+		this.pages.tidy();
 		this.tell();
 		if (playing || more) this.wake();
 	};
@@ -452,11 +468,7 @@ export class Player {
 		this.put(frame, rec, state === 'ready' ? 'none' : standIn, playing);
 	}
 
-	private pictures(
-		rec: FrameRecord,
-		standIn: StandIn,
-		range = this.range!,
-	): 'ready' | 'close' | 'missing' {
+	private pictures(rec: FrameRecord, standIn: StandIn, range = this.range!): 'ready' | 'close' | 'missing' {
 		const { sources } = range.tables;
 		let ready = true;
 		let close = true;
@@ -569,7 +581,9 @@ export class Player {
 				const v = this.videoUse(def, use);
 				if (!v) {
 					// Asking is enough: it is loaded.
-					if (def.kind === 'baked' || def.kind === 'image') this.picture(def, use);
+					const far =
+						i > AHEAD_PAGES && def.kind === 'baked' && showsPage(this.range!.tables.bakes[def.bake]!);
+					if ((def.kind === 'baked' && !far) || def.kind === 'image') this.picture(def, use);
 					continue;
 				}
 				const alone = !!v.copy && (this.moving || (playing && this.copyOnly));

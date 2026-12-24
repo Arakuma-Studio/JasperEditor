@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const skia = join(root, 'licenses', 'crates', 'skia');
-const PROGRAMS = ['raster'];
+const PROGRAMS = ['raster', 'render'];
 const LICENSE = /^(?:licen[cs]e|copying|notice|unlicense)(?:[-_.].*)?$/i;
 /** Libraries inside the prebuilt Skia that skia-bindings links. */
 const SKIA = [

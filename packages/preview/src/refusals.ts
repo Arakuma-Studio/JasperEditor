@@ -19,8 +19,8 @@ function kindOf(x: Item): string {
 	const own =
 		'mediaId' in s
 			? s.mediaId
-			: // What a text, a shape or a nest needs differs from one to the next.
-				'text' in s || 'shape' in s || 'captions' in s || 'nest' in s
+			: // What a text, a shape, a page or a nest needs differs from one to the next.
+				'text' in s || 'shape' in s || 'captions' in s || 'nest' in s || 'composition' in s
 				? x.clipId
 				: '';
 	return [

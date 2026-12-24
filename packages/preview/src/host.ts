@@ -31,6 +31,8 @@ export type PreviewDoc = {
 	facts: Record<string, VideoFacts>;
 	/** Scrubbing copies by media id; the same object while they do not change. */
 	copies?: Record<string, string>;
+	/** Another number = more web compositions may have been captured. */
+	pages?: number;
 	held?: Record<string, string>;
 	left?: Refused[];
 	view: ViewOptions;
@@ -57,6 +59,7 @@ export class PreviewEngine {
 	private sender = new SnapshotSender();
 	private facts: Record<string, VideoFacts> | null = null;
 	private copies: Record<string, string> | null = null;
+	private pages = 0;
 	private current: PreviewDoc | null = null;
 	private transport: Extract<ToWorker, { type: 'seek' | 'play' | 'pause' }> | null = null;
 	private readonly listeners = new Set<() => void>();
@@ -219,10 +222,12 @@ export class PreviewEngine {
 			delta: this.sender.delta(d.doc),
 			facts,
 			copies,
+			pages: (d.pages ?? 0) !== this.pages,
 			held: d.held ?? {},
 			left: d.left ?? [],
 			view: d.view,
 		});
+		this.pages = d.pages ?? 0;
 	}
 
 	seek(frame: number, moving = false): void {

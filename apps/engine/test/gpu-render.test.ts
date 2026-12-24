@@ -1,0 +1,252 @@
+// Exports and stills through jasper-render (docs/wp-notes/gpu-render.md), on OpenGL in software: the same picture and
+// tags as today's path, a clip it refuses drawn by that path within the same file, a still, and a renderer that dies.
+import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
+import { ExportResultSchema } from '@jasper/api';
+import { compareVideos } from '@jasper/testkit/oracle';
+import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
+import { resolveRenderBinary } from '../src/export/gpu-render/binary.ts';
+import { resolveRasterBinary } from '../src/raster/binary.ts';
+import { coreServices } from '../src/tools/services.ts';
+import {
+	closeApps,
+	DocBuilder,
+	ensureFixtures,
+	fixture,
+	JSON_H,
+	makeApp,
+	ROOT,
+	register,
+	type TestApp,
+} from './helpers.ts';
+
+const built = resolveRenderBinary().path !== null && resolveRasterBinary().path !== null;
+
+describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
+	let app: TestApp;
+	beforeAll(async () => {
+		ensureFixtures();
+		process.env.JASPER_EXPORT_SEGMENT_CACHE = '0.5-1';
+		app = await makeApp({ totalSlots: 8, env: { JASPER_GPU_RENDER: 'software' } });
+	}, 180_000);
+	afterAll(async () => {
+		delete process.env.JASPER_EXPORT_SEGMENT_CACHE;
+		await closeApps();
+	});
+
+	/** Footage over 4 s, a solid that moves in fractions of a pixel, 60 % opacity; `last`: the clip of the last second. */
+	async function doc(last = 'clip-a.mp4') {
+		const d = new DocBuilder('hd-1080p-29.97');
+		const v = d.addMedia(await register(app, fixture('clip-a.mp4')));
+		const end = d.addMedia(await register(app, fixture(last)));
+		const r = d.tx([
+			...Array.from({ length: 4 }, (_, i) => ({
+				type: 'clip.place',
+				source: { mediaId: i === 3 ? end : v },
+				at: i * 25,
+				sourceRange: { in: { sourceFrames: 0 }, out: { sourceFrames: 25 } },
+				ref: `$c${i}`,
+			})),
+			{ type: 'clip.addSolid', at: 0, duration: 100, track: 'V2', color: [0.9, 0.3, 0.1, 1], ref: '$s' },
+		]);
+		const position = ['clip', r.refs.$s!, 'transform', 'position'];
+		d.tx([
+			{ type: 'param.set', target: ['clip', r.refs.$s!, 'transform', 'scale'], value: 25 },
+			{ type: 'keyframe.add', target: position, at: { sequenceFrame: 0 }, value: [300.4, 260.2] },
+			{ type: 'keyframe.add', target: position, at: { sequenceFrame: 99 }, value: [1500.7, 800.9] },
+			{ type: 'param.set', target: ['clip', r.refs.$c1!, 'opacity'], value: 60 },
+		]);
+		return d;
+	}
+
+	async function run(d: DocBuilder, engine: 'auto' | 'native', codec: 'prores' | 'h264' = 'prores') {
+		const core = coreServices(app);
+		const settings = {
+			sequenceId: d.seqId,
+			range: { type: 'entire' },
+			container: codec === 'h264' ? 'mp4' : 'mov',
+			engine,
+			video: {
+				codec,
+				width: 960,
+				height: 540,
+				frameRate: { num: 30000, den: 1001 },
+				scaling: 'fit',
+				quality: { mode: 'crf', value: 20 },
+				encoderSpeed: 'balanced',
+			},
+			audio: { codec: codec === 'h264' ? 'aac' : 'pcm', sampleRate: 48000, channels: 2 },
+		};
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/exports',
+			headers: JSON_H,
+			payload: { envelope: d.envelope(), sequenceId: d.seqId, settings },
+		});
+		expect(r.statusCode, r.body).toBe(202);
+		const done = await core.queue.wait(r.json().id as string);
+		expect(done.error, JSON.stringify(done.error)).toBeUndefined();
+		return {
+			file: (await core.exports.outputFile(done.id))!,
+			result: ExportResultSchema.parse(done.result),
+		};
+	}
+
+	function same(a: string, b: string, frames: number, least: number) {
+		const q = compareVideos(a, b);
+		expect(q.frames).toHaveLength(frames);
+		for (const [f, v] of q.frames.entries()) expect(v.ssim, `frame ${f}`).toBeGreaterThanOrEqual(least);
+	}
+
+	const streams = (file: string) =>
+		JSON.parse(
+			spawnSync('ffprobe', ['-v', 'error', '-show_streams', '-of', 'json', file], { encoding: 'utf8' })
+				.stdout,
+		).streams.map((s: Record<string, unknown>) =>
+			Object.fromEntries(
+				Object.entries(s).filter(([k]) => !/bit_rate|disposition|tags|extradata|duration|time_base/.test(k)),
+			),
+		);
+
+	it.each(['prores', 'h264'] as const)(
+		'%s: the picture, the tags and the frames of today’s path',
+		async (codec) => {
+			const d = await doc();
+			const old = await run(d, 'native', codec);
+			const gpu = await run(d, 'auto', codec);
+			expect(gpu.result.renderPath).toBe('gpu');
+			expect(gpu.result.frames).toBe(old.result.frames);
+			same(old.file, gpu.file, old.result.frames!, codec === 'prores' ? 0.99 : 0.97);
+			expect(streams(gpu.file)).toEqual(streams(old.file));
+			expect((await run(d, 'auto', codec)).result.reusedFrames).toBe(old.result.frames);
+		},
+	);
+
+	it('a clip it cannot draw takes today’s path within the same file, and is named', async () => {
+		const d = await doc('imports-interlaced.mkv');
+		const old = await run(d, 'native');
+		const gpu = await run(d, 'auto');
+		expect(gpu.result.renderPath).toBe('gpu');
+		expect(gpu.result.warnings).toEqual([
+			expect.objectContaining({
+				code: 'GPU_REFUSED',
+				message: expect.stringContaining('interlaced footage'),
+			}),
+		]);
+		same(old.file, gpu.file, old.result.frames!, 0.99);
+	});
+
+	it('a renderer that dies in the middle of an export is started again', async () => {
+		const d = await doc();
+		d.tx([{ type: 'clip.addSolid', at: 0, duration: 100, track: 'V3', color: [0.1, 0.2, 0.9, 0.5] }]);
+		const { gpu } = coreServices(app);
+		const { pieces } = gpu;
+		let killed = false;
+		onTestFinished(() => {
+			gpu.pieces = pieces;
+		});
+		gpu.pieces = (ctx, planned, list, dir, on) =>
+			pieces.call(gpu, ctx, planned, list, dir, {
+				...on,
+				file: async (p, file) => {
+					if (!killed)
+						killed = spawnSync('pkill', ['-9', '-P', `${process.pid}`, 'jasper-render']).status === 0;
+					return on.file(p, file);
+				},
+			});
+		const r = await run(d, 'auto');
+		expect(killed).toBe(true);
+		expect(r.result).toMatchObject({ renderPath: 'gpu', frames: 100 });
+		expect(r.result.warnings ?? []).toEqual([]);
+	});
+
+	it('the chunks an edit changed are drawn in advance, with the settings of the last export', async () => {
+		const d = await doc();
+		d.tx([{ type: 'clip.addSolid', at: 0, duration: 100, track: 'V3', color: [0.4, 0.2, 0.4, 0.5] }]);
+		const { exports, queue } = coreServices(app);
+		const ask = () =>
+			exports.ahead.source.plan(
+				{ projectId: d.doc.projectId, document: d.doc, revision: d.revision, sequenceId: d.seqId, frame: 90 },
+				new AbortController().signal,
+			);
+		const settings = await run(d, 'auto');
+		expect(await ask()).toEqual([]);
+		d.tx([{ type: 'clip.addSolid', at: 80, duration: 10, track: 'V4', color: [0, 1, 0, 1] }]);
+		const tasks = await ask();
+		expect(tasks.length).toBeGreaterThan(0);
+		expect(tasks.length).toBeLessThan(settings.result.frames! / 15);
+		for (const t of tasks) {
+			const { state, error } = await queue.wait(queue.submit({ ...t.job, priority: 'background' }).id);
+			expect(state, JSON.stringify(error)).toBe('succeeded');
+		}
+		expect(await ask()).toEqual([]);
+		expect((await run(d, 'auto')).result.reusedFrames).toBe(100);
+	});
+
+	it('draws a still with text', async () => {
+		const d = await doc();
+		d.tx([{ type: 'clip.addText', at: 0, duration: 50, track: 'V3', content: { text: 'Hello' } }]);
+		const core = coreServices(app);
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/stills',
+			headers: JSON_H,
+			payload: { envelope: d.envelope(), sequenceId: d.seqId, frame: 20 },
+		});
+		expect(r.statusCode, r.body).toBeLessThan(300);
+		const done = await core.queue.wait(r.json().id as string);
+		expect(done.error, JSON.stringify(done.error)).toBeUndefined();
+		expect(done.result).toMatchObject({ renderPath: 'gpu', format: 'png' });
+		const png = (await core.exports.outputFile(done.id))!;
+		// a white letter is in the middle of the frame, over footage without white there
+		const { stdout } = spawnSync('ffmpeg', [
+			...['-v', 'error', '-i', png, '-vf', 'crop=400:120', '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+		]);
+		expect(stdout).toHaveLength(400 * 120);
+		expect(stdout.filter((v) => v > 250).length).toBeGreaterThan(1000);
+	});
+
+	// Needs a browser that captures (MG_E2E=1, as the other tests of web pages).
+	it.runIf(process.env.MG_E2E === '1')('draws a captured web page, also at half size', async () => {
+		const page = await app.inject({
+			method: 'POST',
+			url: '/api/mg-bundles/import-html',
+			headers: JSON_H,
+			payload: {
+				path: join(ROOT, 'fixtures/html-composition/page.html'),
+				width: 1920,
+				height: 1080,
+				fps: 30,
+				query: 'color=%2322aa66',
+			},
+		});
+		expect(page.statusCode, page.body).toBe(200);
+		const d = new DocBuilder('hd-1080p-30');
+		const mediaId = d.addMedia(page.json());
+		d.tx([{ type: 'clip.addComposition', composition: { mediaId, id: 'page' }, at: 0, track: 'V1' }]);
+		const { queue, exports } = coreServices(app);
+		for (const width of [1920, 960]) {
+			const r = await app.inject({
+				method: 'POST',
+				url: '/api/stills',
+				headers: JSON_H,
+				payload: { envelope: d.envelope(), sequenceId: d.seqId, frame: 30, width },
+			});
+			const done = await queue.wait(r.json().id as string);
+			expect(done.result, JSON.stringify(done.error)).toMatchObject({ renderPath: 'gpu' });
+			const file = (await exports.outputFile(done.id))!;
+			const { stdout } = spawnSync(
+				'ffmpeg',
+				[...['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']],
+				{ maxBuffer: 16 << 20 },
+			);
+			expect(stdout).toHaveLength((width * width * 9 * 3) / 16);
+			let green = 0;
+			for (let i = 0; i < stdout.length; i += 3)
+				if (stdout[i] === 0x22 && stdout[i + 1] === 0xaa && stdout[i + 2] === 0x66) green++;
+			// a square of 80 pixels of the sequence
+			expect(green).toBeGreaterThan(((78 * width) / 1920) ** 2);
+			expect(green).toBeLessThanOrEqual(((80 * width) / 1920) ** 2);
+		}
+	});
+});

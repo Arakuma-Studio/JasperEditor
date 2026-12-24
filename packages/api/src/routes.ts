@@ -171,6 +171,8 @@ import {
 	MgBundleRebuildRequestSchema,
 	MgBundleScaffoldRequestSchema,
 	MgHtmlImportRequestSchema,
+	MgPageSchema,
+	MgPictureIndexSchema,
 	MgPrerenderRequestSchema,
 	MgPrerenderResultSchema,
 	MgTextMeasureRequestSchema,
@@ -192,6 +194,7 @@ import {
 	RemoteProbeResultSchema,
 } from './processing.ts';
 import {
+	DocumentPutResponseSchema,
 	EnvelopeSchema,
 	LeaseRequestSchema,
 	LeaseSchema,
@@ -575,6 +578,13 @@ export const ROUTES = {
 	},
 	jobRetry: { method: 'POST', path: '/api/jobs/:jobId/retry', response: EngineJobSchema },
 
+	/** Uploads a project document once; still and export requests then name it (`DocumentRef`). */
+	documentPut: {
+		method: 'PUT',
+		path: '/api/documents',
+		body: EnvelopeSchema,
+		response: DocumentPutResponseSchema,
+	},
 	exportPlan: {
 		method: 'POST',
 		path: '/api/exports/plan',
@@ -895,6 +905,12 @@ export const ROUTES = {
 		path: '/api/mg-bundles/prerender',
 		body: MgPrerenderRequestSchema,
 		response: EngineJobSchema,
+	},
+	mgBundlePictureIndex: {
+		method: 'POST',
+		path: '/api/mg-bundles/pictures/index',
+		body: MgPageSchema,
+		response: MgPictureIndexSchema,
 	},
 	mgBundlePrerenderGet: {
 		method: 'GET',

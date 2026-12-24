@@ -1,24 +1,26 @@
-import { join } from 'node:path';
 import { RasterDrawRequestSchema, RasterMeasureRequestSchema, type RasterMeasureResponse } from '@jasper/api';
 import type { Scene } from '@jasper/raster';
 import type { FastifyInstance } from 'fastify';
-import { FileHashCache } from '../layer-bake/key.ts';
-import { RasterFonts } from '../raster/fonts.ts';
-import { RasterService } from '../raster/service.ts';
+import type { Refused } from '../raster/service.ts';
 import { guarded, HttpError, parseOr400 } from '../tools/reply.ts';
 import { coreServices } from '../tools/services.ts';
 
 /** Pixels of one answer: more has to be asked in parts. */
-const MAX_PIXELS = 64 * 1024 * 1024;
+export const MAX_PIXELS = 64 * 1024 * 1024;
+
+/** One picture of an answer (`readRasterPictures`). */
+export function pictureReply(head: object, pixels: Buffer = Buffer.alloc(0)): Buffer[] {
+	const json = Buffer.from(JSON.stringify(head));
+	const lengths = Buffer.alloc(8);
+	lengths.writeUInt32LE(json.length, 0);
+	lengths.writeUInt32LE(pixels.length, 4);
+	return [lengths, json, pixels];
+}
 
 /** Texts, captions and shapes for the browser preview, drawn by the same process and cache as an export's. */
 export default async function rasterRoutes(app: FastifyInstance): Promise<void> {
 	const core = coreServices(app);
-	const raster = new RasterService({
-		fonts: new RasterFonts(core.fonts, new FileHashCache()),
-		cacheDir: join(core.config.paths.cacheDir, 'raster'),
-		log: (m) => app.log.warn(m),
-	});
+	const { raster } = core;
 	app.jasper.services.raster = raster;
 	core.exports.registerInstalledFonts(async (doc) => {
 		if (raster.unavailable()) return new Map();
@@ -36,7 +38,6 @@ export default async function rasterRoutes(app: FastifyInstance): Promise<void> 
 	});
 	app.addHook('onClose', async () => {
 		unregister();
-		raster.close();
 	});
 	const ready = () => {
 		const reason = raster.unavailable();
@@ -76,18 +77,9 @@ export default async function rasterRoutes(app: FastifyInstance): Promise<void> 
 			const parts = await Promise.all(
 				asked.map(async (p) => {
 					const drawn = 'refused' in p ? p : await raster.draw(p, { urgent: true });
-					const body = 'refused' in drawn ? Buffer.alloc(0) : drawn.pixels;
-					const head = Buffer.from(
-						JSON.stringify(
-							'refused' in drawn || 'refused' in p
-								? drawn
-								: { width: drawn.width, height: drawn.height, rect: p.rect },
-						),
-					);
-					const lengths = Buffer.alloc(8);
-					lengths.writeUInt32LE(head.length, 0);
-					lengths.writeUInt32LE(body.length, 4);
-					return [lengths, head, body];
+					return 'refused' in drawn || 'refused' in p
+						? pictureReply(drawn as Refused)
+						: pictureReply({ width: drawn.width, height: drawn.height, rect: p.rect }, drawn.pixels);
 				}),
 			);
 			return reply.type('application/octet-stream').send(Buffer.concat(parts.flat()));

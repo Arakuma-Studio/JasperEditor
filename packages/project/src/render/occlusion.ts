@@ -15,7 +15,7 @@ function isOpaqueFullFrame(c: RenderVisualClip, doc: Pick<RenderSnapshot, 'media
 	if (c.masks?.length || c.fades?.length || c.headHandle || c.tailHandle || c.baked) return false;
 	if (c.effects.some((fx) => fx.enabled)) return false;
 	const m = doc.media[c.source.mediaId];
-	if (!m || m.kind !== 'video' || m.alpha || m.pixel || (m.browserDecodable === false && !m.proxyUrl))
+	if (m?.kind !== 'video' || m.alpha || m.pixel || (m.browserDecodable === false && !m.proxyUrl))
 		return false;
 	const p = resolveCachedLayerProps(c, c.sourceIn);
 	// the cache answers with the same object at any time only for a clip without animated values

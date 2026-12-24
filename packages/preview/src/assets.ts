@@ -13,7 +13,7 @@ import {
 	parseModel,
 	sniffModelFormat,
 } from '@jasper/project';
-import type { Fetch } from './pictures.ts';
+import type { Fetch } from './shelf.ts';
 
 /** A frame cannot be planned before something is loaded or measured. */
 export class NotReady extends Error {}

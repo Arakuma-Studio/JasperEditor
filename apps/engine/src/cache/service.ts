@@ -56,6 +56,7 @@ import {
 	type ClipRenderKeyFn,
 	type ProjectCacheRefs,
 	projectCacheRefs,
+	type RefKinds,
 	type RenderKeyFn,
 } from './project-refs.ts';
 import { indexProjectCacheRefs } from './reference-index.ts';
@@ -171,7 +172,10 @@ export class CacheService {
 	private readonly openProbes = new Set<(projectId: string) => boolean>();
 	private readonly liveDocs = new Set<(projectId: string) => Promise<unknown | null>>();
 	private fframesKey: ClipRenderKeyFn | null = null;
-	private readonly projectRefsCache = new Map<string, { revision: number; refs: ProjectCacheRefs }>();
+	private readonly projectRefsCache = new Map<
+		string,
+		{ revision: number; refs: ProjectCacheRefs; kinds: RefKinds }
+	>();
 	private lastScan: ScanResult | null = null;
 	private scanning: Promise<ScanResult> | null = null;
 	private gcChain: Promise<unknown> = Promise.resolve();
@@ -184,6 +188,11 @@ export class CacheService {
 	constructor(private readonly o: CacheServiceOptions) {
 		this.index = new CacheIndexStore(join(o.paths.engineDir, 'cache-index.json'));
 		this.settingsStore = new CacheSettingsStore(join(o.paths.engineDir, 'cache.json'));
+	}
+
+	/** `<appdir>/cache`. */
+	get cacheDir(): string {
+		return this.o.paths.cacheDir;
 	}
 
 	/** Loads the index, measures the automatic budget, starts the automatic passes (CA-015). */
@@ -574,10 +583,17 @@ export class CacheService {
 
 	/** Records what a holder (an export/still job) pins as the scope's ref set. */
 	commitHolderRefs(holder: string, scope: string, projectId: string): void {
-		this.setRefs(scope, projectId, [...(this.held.get(holder) ?? [])]);
+		// (export segments are only a shortcut: their size limit holds whatever the last export used)
+		const ids = [...(this.held.get(holder) ?? [])].filter((id) => !id.startsWith('export-segments:'));
+		this.setRefs(scope, projectId, ids);
 	}
 
-	private async projectsInfo(): Promise<ProjectsInfo> {
+	/** Which projects need which of `entries`; references are computed only for the kinds there are entries of. */
+	private async projectsInfo(entries: readonly EntryRef[]): Promise<ProjectsInfo> {
+		const kinds: RefKinds = {
+			previews: entries.some((e) => e.kind === 'previews'),
+			renders: entries.some((e) => e.kind === 'mg-renders'),
+		};
 		const existing = new Set<string>();
 		const open = new Set<string>();
 		const computed = new Map<string, ProjectCacheRefs>();
@@ -587,14 +603,18 @@ export class CacheService {
 			existing.add(p.projectId);
 			if (this.isOpen(p.projectId)) open.add(p.projectId);
 			let c = this.projectRefsCache.get(p.projectId);
-			if (!c || c.revision !== p.revision) {
+			const lacks = c && ((kinds.previews && !c.kinds.previews) || (kinds.renders && !c.kinds.renders));
+			if (!c || c.revision !== p.revision || lacks) {
+				// one project at a time: requests and progress of other work are served in between
+				await new Promise<void>((next) => setImmediate(next));
 				const doc = await store
 					.get(p.projectId)
 					.then((g) => (g.envelope as { document?: unknown }).document)
 					.catch(() => null);
 				c = {
 					revision: p.revision,
-					refs: projectCacheRefs(doc, this.o.renderKey, this.fframesKey),
+					refs: projectCacheRefs(doc, this.o.renderKey, this.fframesKey, kinds),
+					kinds,
 				};
 				this.projectRefsCache.set(p.projectId, c);
 			}
@@ -607,7 +627,7 @@ export class CacheService {
 			[...open].map(async (pid) => {
 				const doc = await this.liveDocument(pid);
 				if (!doc) return;
-				const live = projectCacheRefs(doc, this.o.renderKey, this.fframesKey);
+				const live = projectCacheRefs(doc, this.o.renderKey, this.fframesKey, kinds);
 				const saved = computed.get(pid);
 				computed.set(
 					pid,
@@ -711,7 +731,8 @@ export class CacheService {
 	}
 
 	async usage(): Promise<CacheUsage> {
-		const [scan, settings, info] = await Promise.all([this.scan(true), this.settings(), this.projectsInfo()]);
+		const [scan, settings] = await Promise.all([this.scan(true), this.settings()]);
+		const info = await this.projectsInfo(scan.entries);
 		const classified = this.classify(scan.entries, info, this.activeJobs());
 		const kinds: CacheKindUsage[] = KIND_DEFS.map((d) => {
 			const mine = classified.filter((c) => c.entry.kind === d.kind);
@@ -766,7 +787,7 @@ export class CacheService {
 		const t = Date.now();
 		const settings = await this.settings();
 		const scan = await this.scan(true);
-		const info = await this.projectsInfo();
+		const info = await this.projectsInfo(scan.entries);
 		const active = this.activeJobs();
 		const report: CacheGcReport = {
 			...emptyReport(t),
@@ -915,7 +936,7 @@ export class CacheService {
 		for (;;) {
 			const scan = await this.scan(true);
 			const mine = scan.entries.filter((e) => isMediaKind(e.kind) && e.key.startsWith(`${fingerprintHex}/`));
-			const info = await this.projectsInfo();
+			const info = await this.projectsInfo(mine);
 			const classified = this.classify(mine, info, this.activeJobs());
 			let kept = 0;
 			for (const c of classified) {

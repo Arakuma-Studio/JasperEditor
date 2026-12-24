@@ -4,8 +4,6 @@
 import { join } from 'node:path';
 import type { EngineJob } from '@jasper/api';
 import { ENV } from '@jasper/config';
-import { mgRegistry } from '@jasper/mg-templates';
-import { loadProject } from '@jasper/project';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { UrlSigner } from '../auth/signed-url.ts';
@@ -13,6 +11,8 @@ import { CacheService } from '../cache/service.ts';
 import { type EngineConfig, isLoopbackHost } from '../context.ts';
 import { DerivativeService } from '../derivatives/service.ts';
 import { Broadcaster } from '../events/broadcaster.ts';
+import { loadedDocument } from '../export/documents.ts';
+import { GpuRenderService } from '../export/gpu-render/service.ts';
 import type { NativeExtension } from '../export/native-ext.ts';
 import type { PlanCapabilities } from '../export/planner.ts';
 import { ExportService, type MgMasterProvider } from '../export/service.ts';
@@ -21,12 +21,15 @@ import { FontLibrary } from '../fonts/library.ts';
 import { HeadlessTextMeasurer, headlessTextMeasureEnabled } from '../fonts/text-measure.ts';
 import { IdleWork } from '../idle/service.ts';
 import { JobQueue } from '../jobs/queue.ts';
+import { FileHashCache } from '../layer-bake/key.ts';
 import { MediaRegistry } from '../media/registry.ts';
 import { MediaService } from '../media/service.ts';
 import { prerenderKey } from '../mg-bundles/service.ts';
 import { LeaseManager } from '../projects/leases.ts';
 import { RecoveryJournal } from '../projects/recovery.ts';
 import { ProjectStoreFs } from '../projects/store.ts';
+import { RasterFonts } from '../raster/fonts.ts';
+import { RasterService } from '../raster/service.ts';
 import { baseManifest } from '../remote-assets/manifest.ts';
 import { RemoteAssetService } from '../remote-assets/service.ts';
 import { RemotionService } from '../remotion/service.ts';
@@ -62,6 +65,10 @@ export type CoreServices = {
 	remotion: RemotionService;
 	/** Frames of web pages (graphics bundles, HTML compositions, baked layers): docs/wp-notes/web-capture.md. */
 	webCapture: WebCaptureService;
+	/** Texts, captions and shapes without a browser: docs/wp-notes/raster.md. */
+	raster: RasterService;
+	/** Frame programs on the GPU: docs/wp-notes/gpu-render.md. */
+	gpu: GpuRenderService;
 	/** spec 13 SH-004: measures text boxes of headless transactions in the render browser. */
 	textMeasurer: HeadlessTextMeasurer;
 	exports: ExportService;
@@ -212,6 +219,30 @@ export async function createCoreServices(
 		jsonBodyLimit: opts.jsonBodyLimit,
 	});
 	const origin = () => `http://127.0.0.1:${config.port}`;
+	const raster = new RasterService({
+		fonts: new RasterFonts(fonts, new FileHashCache()),
+		cacheDir: join(paths.cacheDir, 'raster'),
+		log: (m) => opts.log?.(m),
+	});
+	// (its browser is only asked for when a page has to be drawn)
+	const webCapture: WebCaptureService = new WebCaptureService({
+		dir: paths.mgDir,
+		browser: async () =>
+			captureBrowser(
+				{ appdir: config.appdir, fallback: remotion.browserExecutable(), gl: await remotion.renderGl() },
+				env,
+			),
+		onUse: (dir) => cache.touch(dir),
+		...(opts.log ? { log: opts.log } : {}),
+	});
+	const gpu = new GpuRenderService({
+		raster,
+		webCapture,
+		ffmpeg: bins.ffmpeg,
+		rasterCache: join(paths.cacheDir, 'raster'),
+		env,
+		log: (l) => opts.log?.(`[gpu] ${l}`),
+	});
 	const exportsSvc: ExportService = new ExportService({
 		rendersDir: paths.rendersDir,
 		ff: ffmpeg,
@@ -224,6 +255,7 @@ export async function createCoreServices(
 		signer,
 		origin,
 		localMode: config.dev || isLoopbackHost(config.host),
+		gpu,
 		capabilities: async (): Promise<PlanCapabilities> => {
 			const caps = await capabilities.get();
 			return {
@@ -235,6 +267,7 @@ export async function createCoreServices(
 				// TL-124: probed once by the Remotion service and cached; awaited only when the browser must draw GL.
 				webgl: () => remotion.probeWebgl(),
 				webglKnown: () => remotion.webglStatus,
+				gpu: await gpu.state(),
 			};
 		},
 	});
@@ -252,22 +285,11 @@ export async function createCoreServices(
 		log: opts.log,
 	});
 	exportsSvc.cache = cache;
-	const webCapture = new WebCaptureService({
-		dir: paths.mgDir,
-		browser: async () =>
-			captureBrowser(
-				{ appdir: config.appdir, fallback: remotion.browserExecutable(), gl: await remotion.renderGl() },
-				env,
-			),
-		onUse: (dir) => cache.touch(dir),
-		...(opts.log ? { log: opts.log } : {}),
-	});
 	const idle: IdleWork = new IdleWork({
 		load: async (projectId) => {
 			if (!leases.get(projectId)) return null;
 			const { envelope, revision } = await projects.get(projectId);
-			const { document } = loadProject(envelope, { mgTemplates: mgRegistry });
-			return { document, revision };
+			return { document: loadedDocument(envelope), revision };
 		},
 		enabled: async () => env[ENV.IDLE_RENDER] !== '0' && (await cache.settings()).idleRendering,
 		submit: (job) => {
@@ -278,6 +300,7 @@ export async function createCoreServices(
 		foreground: () => queue.foreground,
 		...(opts.log ? { log: opts.log } : {}),
 	});
+	idle.register(exportsSvc.ahead.source);
 	const offIdle = [
 		leases.onChange((c) => (c.kind === 'acquired' ? idle.opened(c.projectId) : idle.closed(c.projectId))),
 		projects.onChange((c) => {
@@ -318,6 +341,8 @@ export async function createCoreServices(
 		remoteAssets,
 		remotion,
 		webCapture,
+		raster,
+		gpu,
 		textMeasurer,
 		exports: exportsSvc,
 		capabilities,
@@ -334,6 +359,8 @@ export async function createCoreServices(
 			if (started) return;
 			started = true;
 			queue.start();
+			// (planning asks for its answer: the process starts before the first export)
+			void gpu.state();
 			uploads.start();
 			void exportsSvc.sweepRequests().catch(() => {});
 			void cache.start().catch((e) => opts.log?.(`[cache] start failed: ${(e as Error).message}`));
@@ -345,6 +372,8 @@ export async function createCoreServices(
 			await remoteAssets.flush().catch(() => undefined);
 			await queue.shutdown();
 			await cache.stop();
+			gpu.close();
+			raster.close();
 			await webCapture.stop();
 			await textMeasurer.close();
 			// The warm render browsers (export-performance §16) after the measurer gave its browser back.

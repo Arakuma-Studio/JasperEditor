@@ -88,6 +88,8 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
 - The LGPL FFmpeg that ships with the app: `pnpm ffmpeg:lgpl` (see "FFmpeg (LGPL)" below). Dev works without
   it; `pnpm e2e`, packaged builds and any non-dev engine need it for the Remotion render path.
 - Optional: cargo for `jasper-raster`, which draws text, captions and shapes without a browser (`pnpm raster:build`).
+- Optional: cargo for `jasper-render`, which draws and encodes exports on an NVIDIA GPU (`pnpm render:build`; it needs
+  `jasper-raster` too). Without it, or on another machine, FFmpeg composites them.
 - Optional: cargo for the `jasper-mg` motion-graphics renderer (`pnpm mg:build`, also run by `pnpm e2e` when
   cargo is installed; without it motion graphics export through Remotion and the native motion-graphic smoke
   test skips with that reason).
@@ -1227,6 +1229,10 @@ graphics)** and lists one graphics group per baked layer.
   export on a laptop). `JASPER_EXPORT_TRACK_STREAMS=0` draws one input per layer instead, and
   `JASPER_EXPORT_COVER_BASE=0` blends full-frame opaque video over the background instead of using it as the base
   for its frames (diagnostics).
+- A native export of 10 s or more keeps its encoded picture in **chunks of 2–10 s** (`cache/export-segments`, 14 days,
+  10 GB; ProRes and H.264/H.265/VP9 alike) and copies those that did not change into the next export:
+  `JASPER_EXPORT_SEGMENT_CACHE` (`0` = render everything, `<min>-<max>` = chunk lengths in seconds). Details and what
+  is not cached: [docs/wp-notes/export-segment-cache.md](docs/wp-notes/export-segment-cache.md).
 - A long native export renders its picture in **parallel segments** (each with only the layers it shows, joined by
   stream copy with the sound): `JASPER_EXPORT_SEGMENTS` (`auto`, a number, `1` = one graph),
   `JASPER_EXPORT_SEGMENT_MIN_SEC` (20), `JASPER_EXPORT_HW_SESSIONS` (hardware encoder sessions, 4),
@@ -1470,6 +1476,7 @@ All 30 production Playwright checks in `smoke`, `editing`, `transitions`, `media
 | `pnpm build` | web (`vite build`), engine (`dist/engine.mjs`), desktop (`dist-electron/`), MCP server (`apps/mcp/dist/jasper-mcp.mjs`) |
 | `pnpm mcp:build` | only the MCP server: esbuild bundle `apps/mcp/dist/jasper-mcp.mjs` (one executable file) |
 | `pnpm raster:build` | cargo release build of `native/raster` (`jasper-raster`); exits 0 without cargo |
+| `pnpm render:build` | cargo release build of `native/render` (`jasper-render`); exits 0 without cargo |
 | `pnpm mg:build` | cargo release build of `native/mg` (`jasper-mg`); exits 0 without cargo |
 | `pnpm fixtures` | generates test media with ffmpeg |
 | `pnpm ffmpeg:lgpl` | fetches (Linux, Windows) or builds (macOS) the pinned LGPL FFmpeg 7.1 and assembles the Remotion binaries directory in `vendor/ffmpeg-lgpl/` |

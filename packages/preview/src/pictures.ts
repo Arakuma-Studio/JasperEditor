@@ -7,81 +7,12 @@ import { type Measured, type RasterPayload, RasterRefusal, type Scene, scenesOf 
 import { NotReady } from './assets.ts';
 import { type Executor, straight } from './gl/executor.ts';
 import type { Tex } from './gl/textures.ts';
+import { type Entry, type Fetch, post, Shelf } from './shelf.ts';
 
 /** Most pictures and pixels of one request to the rasteriser (the route's limits, halved: the answer comes sooner). */
 const DRAW_ITEMS = 128;
 const DRAW_PIXELS = 24 * 1024 * 1024;
 const MEASURE_ITEMS = 1024;
-
-export type Fetch = (path: string, init?: RequestInit) => Promise<Response>;
-
-async function post(fetcher: Fetch, path: string, body: unknown): Promise<Response> {
-	const res = await fetcher(path, {
-		method: 'POST',
-		headers: { 'content-type': 'application/json' },
-		body: JSON.stringify(body),
-	});
-	if (res.ok) return res;
-	const e = (await res.json().catch(() => null)) as { error?: { message?: string }; message?: string } | null;
-	throw new Error(e?.error?.message ?? e?.message ?? `${path}: HTTP ${res.status}`);
-}
-
-type Entry = { tex: Tex | null; error: string | null; used: number };
-
-/** Textures by key, the least used dropped first. */
-class Shelf {
-	readonly map = new Map<string, Entry>();
-	private bytes = 0;
-	private clock = 0;
-
-	constructor(
-		private readonly x: Executor,
-		private readonly budget: number,
-	) {}
-
-	/** Undefined = never asked for. */
-	get(key: string): Entry | undefined {
-		const e = this.map.get(key);
-		if (e) e.used = ++this.clock;
-		return e;
-	}
-
-	ask(key: string): Entry {
-		const e: Entry = { tex: null, error: null, used: ++this.clock };
-		this.map.set(key, e);
-		return e;
-	}
-
-	put(e: Entry, w: number, h: number, px: Uint8Array | ImageBitmap): void {
-		const { gl, textures } = this.x;
-		const t = textures.take(w, h, gl.RGBA8, { mips: true });
-		gl.activeTexture(gl.TEXTURE0);
-		gl.bindTexture(gl.TEXTURE_2D, t.t);
-		if (px instanceof Uint8Array)
-			gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
-		else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
-		e.tex = t;
-		this.bytes += t.bytes;
-	}
-
-	/** Makes room. Never while a frame is being drawn. */
-	tidy(): void {
-		if (this.bytes <= this.budget) return;
-		const all = [...this.map].filter(([, e]) => e.tex).sort((a, b) => a[1].used - b[1].used);
-		for (const [key, e] of all) {
-			if (this.bytes <= this.budget * 0.8) break;
-			this.bytes -= e.tex!.bytes;
-			this.x.textures.give(e.tex!);
-			this.map.delete(key);
-		}
-	}
-
-	clear(): void {
-		for (const e of this.map.values()) if (e.tex) this.x.textures.give(e.tex);
-		this.map.clear();
-		this.bytes = 0;
-	}
-}
 
 export class Stills {
 	private readonly shelf: Shelf;

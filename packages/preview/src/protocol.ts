@@ -45,6 +45,8 @@ export type ToWorker =
 			facts: Record<string, VideoFacts> | null;
 			/** Scrubbing copies by media id, shown until the original's picture is decoded; given again when they change. */
 			copies: Record<string, string> | null;
+			/** More web compositions may have been captured. */
+			pages: boolean;
 			/** Clip ids the page keeps for itself (a text being edited in place), with the reason. */
 			held: Record<string, string>;
 			/** Stretches it draws for reasons of its own (a rendered preview file). */

@@ -18,6 +18,7 @@
 //   mg-renders   mg/<key40>/            (composition pre-renders, fframes)    <key40>
 //   mg-posters   mg/posters/<bundleHash>/                                    <bundleHash>
 //   exports      renders/<jobId>/       (output.mp4|webm|mov…)               <jobId>
+//   export-segments cache/export-segments/<key40>/ (encoded chunks, reused) <key40>
 //   stills       renders/<jobId>/       (output.png)                         <jobId>
 //   bundles      remotion/bundle/<hash>/, cache/jasper-proc-bundle/           remotion/<hash> | jasper-proc
 //   roto         cache/roto/sets/<key32>/ (computed object mattes),           <key32> | pool
@@ -34,7 +35,7 @@ type KindDef = {
 	description: string;
 	/** Default age limit in days; undefined = the global `maxAgeDays`. */
 	defaultMaxAgeDays?: number | null;
-	/** Default budget in bytes; undefined = none of its own. */
+	/** Default size limit in bytes; undefined = only the total budget limits the kind. */
 	defaultMaxBytes?: number;
 };
 
@@ -96,6 +97,13 @@ export const KIND_DEFS: readonly KindDef[] = [
 		label: 'Export outputs',
 		description: 'Finished exports kept for download from the Jobs panel',
 		defaultMaxAgeDays: 7,
+	},
+	{
+		kind: 'export-segments',
+		label: 'Export segments',
+		description: 'Encoded pieces of exports, copied into the next export where nothing changed',
+		defaultMaxAgeDays: 14,
+		defaultMaxBytes: 10 * 1024 ** 3,
 	},
 	{
 		kind: 'stills',
@@ -235,7 +243,7 @@ export function entryOfPath(appdir: string, abs: string, stillHint?: boolean): E
 			const m = /^([0-9a-f]{40})\.mkv$/.exec(c) ?? /^(frametimes-[0-9a-f]{32})\.json$/.exec(c);
 			return m ? entryRef('retime', m[1]!) : null;
 		}
-		if (b === 'layers' && c) return KEY40.test(c) ? entryRef('layers', c) : null;
+		if ((b === 'layers' || b === 'export-segments') && c) return KEY40.test(c) ? entryRef(b, c) : null;
 		if (b === 'raster') {
 			const m = RASTER_FILE.exec(s[3] ?? '');
 			return m ? entryRef('raster', m[1]!) : null;
@@ -335,11 +343,11 @@ export async function scanAppdir(appdir: string): Promise<ScanResult> {
 				if (m) entries.push(await entryFrom(entryRef('retime', m[1]!), [fp]));
 				else if (isTempName(f.name)) orphans.push(await orphanFrom(fp));
 			}
-		} else if (d.name === 'layers') {
+		} else if (d.name === 'layers' || d.name === 'export-segments') {
 			for (const f of await list(p)) {
 				const fp = join(p, f.name);
 				if (KEY40.test(f.name) && f.isDirectory())
-					entries.push(await withMeta(await entryFrom(entryRef('layers', f.name), [fp])));
+					entries.push(await withMeta(await entryFrom(entryRef(d.name, f.name), [fp])));
 				else if (isTempName(f.name)) orphans.push(await orphanFrom(fp));
 			}
 		} else if (d.name === 'raster' && d.isDirectory()) {

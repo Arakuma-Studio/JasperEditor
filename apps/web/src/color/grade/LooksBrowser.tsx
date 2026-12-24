@@ -13,7 +13,7 @@ import {
 import type { EditorSession } from '@jasper/session';
 import { cx } from '@jasper/ui';
 import { useEffect, useRef, useState } from 'react';
-import { findClipSource, readFrame } from '../scopes/capture.ts';
+import { readClip } from '../../preview-engine/current.ts';
 import { applyLumetriValues } from './actions.ts';
 
 const TILE_W = 96;
@@ -116,9 +116,13 @@ export function LooksBrowser(props: {
 	const [picture, setPicture] = useState<Picture | null>(null);
 	useEffect(() => {
 		if (!open) return;
-		const el = findClipSource(props.clip.id);
-		const f = el ? readFrame(el, TILE_W) : null;
-		setPicture(f && f.width > 0 ? f : chart());
+		let gone = false;
+		void readClip(props.clip.id, TILE_W).then((f) => {
+			if (!gone) setPicture(typeof f === 'string' ? chart() : f);
+		});
+		return () => {
+			gone = true;
+		};
 	}, [open, props.clip.id]);
 	const k = Math.min(1, Math.max(0, props.intensity / 100));
 	return (

@@ -5,19 +5,18 @@ import {
 	type MeasureScene,
 	type RasterFrame,
 	type RasterPayload,
-	type RasterPicture,
-	type RasterRefused,
 	type RasterRequest,
 	rasterKey,
 	rasterPicture,
 	scenesOf,
 } from '@jasper/raster';
 import { NotReady } from './assets.ts';
+import { isPage, type Pages, showsPage } from './pages.ts';
 
-type Known = RasterPicture | RasterRefused;
+type Known = BakePicture | { refused: string };
 const drawn = (c: RenderVisualClip) => 'text' in c.source || 'captions' in c.source || 'shape' in c.source;
 
-/** Clips the rasteriser draws, with those of nested sequences; `span` = frames of the outer sequence they may show in. */
+/** Clips the engine draws pictures of, with those of nested sequences; `span` = frames of the outer sequence they may show in. */
 function* clipsOf(
 	doc: RenderSnapshot,
 	span?: [number, number],
@@ -28,20 +27,27 @@ function* clipsOf(
 				clip.start - (clip.headHandle ?? 0),
 				clip.start + clip.duration + (clip.tailHandle ?? 0),
 			];
-			if (drawn(clip)) yield { clip, doc, span: at };
+			if (drawn(clip) || isPage(clip)) yield { clip, doc, span: at };
 			if ('nest' in clip.source) yield* clipsOf(clip.source.nest.snapshot, at);
 		}
 }
 
 export class BakePlans {
 	/** By clip object: an edit makes a new one, and clips it does not touch keep theirs. */
-	private readonly known = new WeakMap<RenderVisualClip, Known>();
+	private known = new WeakMap<RenderVisualClip, Known>();
 	private round = 0;
 
 	constructor(
 		private readonly measure: MeasureScene,
+		private readonly pages: Pages,
 		private readonly on: { ready(): void; error(message: string): void },
 	) {}
+
+	/** More pages may have been captured. */
+	pagesChanged(): void {
+		this.pages.refresh();
+		this.known = new WeakMap();
+	}
 
 	/** Measures what a new snapshot added, the clips around `frame` first. */
 	async prepare(doc: RenderSnapshot, frame: number): Promise<void> {
@@ -55,18 +61,27 @@ export class BakePlans {
 			try {
 				await Promise.all(
 					part.map(async ({ clip, doc: d }) => {
+						const { fps, width, height } = d.settings;
+						if (isPage(clip)) {
+							await this.pages.load(clip, fps);
+							this.known.set(clip, this.pages.picture(clip, d));
+							return;
+						}
+						// (binding the snapshot's expressions has loaded their engine)
+						const host = d.expressions && (await import('@jasper/expressions')).textSelectorExpressionHost;
 						const p = await rasterPicture(clip, {
 							fonts: d.fonts,
-							fps: d.settings.fps,
+							fps,
+							frame: { width, height },
 							measure: this.measure,
+							expressions: (id) => (host ? host(d.expressions!, id) : null),
 						});
-						this.known.set(clip, p);
+						this.known.set(clip, 'refused' in p ? { refused: `${p.refused}: ${p.detail}` } : p);
 					}),
 				);
 			} catch (e) {
 				const detail = String((e as Error)?.message ?? e);
-				for (const { clip } of part)
-					if (!this.known.has(clip)) this.known.set(clip, { refused: 'raster', detail });
+				for (const { clip } of part) if (!this.known.has(clip)) this.known.set(clip, { refused: detail });
 				this.on.error(detail);
 			}
 			this.on.ready();
@@ -75,14 +90,16 @@ export class BakePlans {
 
 	readonly planner: BakePlanner = {
 		picture: (clip): BakePicture | { refused: string } => {
-			if (!drawn(clip)) return { refused: 'drawn by the browser' };
+			if (!drawn(clip) && !isPage(clip)) return { refused: 'drawn by the browser' };
 			const p = this.known.get(clip);
 			if (!p) throw new NotReady(clip.clipId);
-			return 'refused' in p ? { refused: `${p.refused}: ${p.detail}` } : p;
+			return p;
 		},
 		// Font names stand for the files: the memory is emptied when the fonts change.
-		key: (r) => rasterKey(r as RasterRequest, (name) => name),
-		distinct(payload, frames) {
+		key: (r) => (showsPage(r) ? this.pages.key(r) : rasterKey(r as RasterRequest, (name) => name)),
+		distinct: (payload, frames) => {
+			const shown = this.pages.distinct(payload, frames);
+			if (shown) return shown;
 			const { at } = scenesOf(payload as RasterPayload, frames as RasterFrame[], 1);
 			const first = new Map<number, number>();
 			return at.map((s, i) => {

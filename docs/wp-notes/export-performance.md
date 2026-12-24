@@ -90,6 +90,8 @@ delivery's checked encode copied).
   is exact). Every segment is its own encode, so it starts with a key frame; the concat demuxer continues each
   segment's timestamps from the previous one's duration (measured with B-frames: libx264 `-bf 3` at 60000/1001,
   three 100-frame MP4 segments joined: 300 frames, every PTS step 1001 in 1/60000, first PTS 0).
+- Exports of 10 s and more use the [chunk cache](export-segment-cache.md) instead, which cuts at fixed places; a number in
+  `JASPER_EXPORT_SEGMENTS` asks for the cut described here.
 - **How many** (`JASPER_EXPORT_SEGMENTS`: `auto` default, a number, `1` = off): `auto` takes
   `min(⌊length / JASPER_EXPORT_SEGMENT_MIN_SEC (20 s)⌋, ⌊CPU slots / JASPER_EXPORT_SEGMENT_SLOTS (3)⌋, cap)`, the cap
   being `JASPER_EXPORT_HW_SESSIONS` (default 4) for hardware encoders and 16 otherwise. Consumer NVIDIA drivers

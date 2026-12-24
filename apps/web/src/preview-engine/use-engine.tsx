@@ -5,8 +5,10 @@ import type { MediaAsset } from '@jasper/project';
 import type { MediaRuntime } from '@jasper/session';
 import { useStoreSelector } from '@jasper/session/react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import { showsProgram } from './current.ts';
 import type { EngineFollower } from './follower.ts';
 import { previewEnginePossible, previewEngineSetting } from './settings.ts';
+import { useCapturedPages } from './use-pages.ts';
 
 const open = () =>
 	new PreviewEngine({
@@ -49,7 +51,9 @@ export function usePreviewEngine(input: Input): EnginePicture {
 		const e = open();
 		setEngine(e);
 		follower.connect(e);
+		const leave = showsProgram(e);
 		return () => {
+			leave();
 			follower.connect(null);
 			setEngine(null);
 			e.dispose();
@@ -74,11 +78,13 @@ export function usePreviewEngine(input: Input): EnginePicture {
 		if (!same || Object.entries(next).some(([id, url]) => kept.current[id] !== url)) kept.current = next;
 		return kept.current;
 	}, [runtime]);
+	const pages = useCapturedPages();
 	const working = doc?.settings.color;
 	const display = useMemo(() => displayLutOf(working), [working]);
 	useLayoutEffect(() => {
-		if (engine && doc) engine.setDoc({ doc, facts, copies, held, left, view: { scale, proxies, display } });
-	}, [engine, doc, facts, copies, held, left, scale, proxies, display]);
+		if (engine && doc)
+			engine.setDoc({ doc, facts, copies, pages, held, left, view: { scale, proxies, display } });
+	}, [engine, doc, facts, copies, pages, held, left, scale, proxies, display]);
 	const state = useSyncExternalStore(engine?.subscribe ?? none, () => engine?.getState() ?? null);
 	const known = useRef(fonts);
 	useEffect(() => {
