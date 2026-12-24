@@ -25,6 +25,9 @@ wuff = "0.2.10"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 sha2 = "0.10"
 unicode-linebreak = "0.1.5"
+# SVG files. Without `text`: files that have some are refused.
+resvg = { version = "=0.50.0", default-features = false, features = ["raster-images"] }
+log = { version = "0.4", features = ["std"] }
 
 [profile.release]
 opt-level = 3

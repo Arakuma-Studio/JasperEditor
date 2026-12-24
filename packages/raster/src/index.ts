@@ -1,6 +1,7 @@
 export * from './fonts.ts';
 export * from './key.ts';
 export * from './measure.ts';
+export { isDrawnMedia } from './media.ts';
 export {
 	type RasterContext,
 	type RasterFrame,

@@ -106,7 +106,7 @@ function resolvePackage(name, fromDir) {
 
 /**
  * Copies `roots` and their dependency closure into `<dest>/node_modules` (flat; a second version of a
- * package is nested under its dependent). Optional dependencies are never followed.
+ * package is nested under its dependent). Optional dependencies are never followed, except the binary of a canvas.
  */
 function copyRuntimeClosure(roots, fromDir, dest) {
 	const placed = new Map(); // name → version at the top level
@@ -148,6 +148,9 @@ function copyRuntimeClosure(roots, fromDir, dest) {
 			queue.push({ name: dep, from: src, parent: target, required: true });
 		for (const dep of Object.keys(pkg.peerDependencies ?? {}))
 			queue.push({ name: dep, from: src, parent: target, required: !optionalPeers.includes(dep) });
+		if (pkg.name === '@napi-rs/canvas')
+			for (const dep of Object.keys(pkg.optionalDependencies ?? {}))
+				queue.push({ name: dep, from: src, parent: target, required: false });
 	}
 	return count;
 }
@@ -160,9 +163,18 @@ const ORT_EXCLUDED_DLLS = new Set(['directml.dll', 'dxil.dll', 'dxcompiler.dll']
 
 // onnxruntime-node (MIT): the super-resolution runtime of jasper-proc and the speech-to-text runtime of
 // jasper-speech (native binding, loaded lazily). pdfjs-dist (Apache-2.0): PDF / Illustrator page sizes (imports), kept
-// external because it loads its worker module from its own package directory.
+// external because it loads its worker module from its own package directory. lottie-web (MIT): read as text by the
+// raster's animations (src/raster/lottie.ts). @napi-rs/canvas (MIT): PDF pages without a browser; pnpm has the binary of
+// this computer only, elsewhere a browser draws them.
 const packages = copyRuntimeClosure(
-	['@remotion/renderer', '@techstark/opencv-js', 'onnxruntime-node', 'pdfjs-dist'],
+	[
+		'@remotion/renderer',
+		'@techstark/opencv-js',
+		'onnxruntime-node',
+		'pdfjs-dist',
+		'lottie-web',
+		...(key === `${process.platform}-${process.arch}` ? ['@napi-rs/canvas'] : []),
+	],
 	engine,
 	deploy,
 );

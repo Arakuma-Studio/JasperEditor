@@ -12,6 +12,19 @@ pub enum Scene {
     Text(TextScene),
     Units(UnitsScene),
     Draw(DrawScene),
+    Svg(SvgScene),
+}
+
+/// An SVG stretched over the box `[0, 0, width, height]`: a file (`FontFiles` has its path), or the text itself.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SvgScene {
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    pub width: f32,
+    pub height: f32,
 }
 
 // --- text ------------------------------------------------------------------------------------------------------------
@@ -24,6 +37,9 @@ pub struct TextScene {
     pub fonts: Vec<String>,
     pub styles: Vec<Style>,
     pub blocks: Vec<Block>,
+    /// Fonts of this computer the scene was measured with (`fonts::installed`): drawing with any other is refused.
+    #[serde(default)]
+    pub installed: Vec<String>,
     #[serde(default)]
     pub place: Option<Place>,
     /// A filled box behind everything: `[x, y, width, height]`.
@@ -153,9 +169,24 @@ pub struct Style {
     /// Outline drawn in the fill colour (faux bold), px.
     #[serde(default)]
     pub embolden: f32,
+    #[serde(default)]
+    pub caps: Option<Caps>,
+    /// The size the line is made for, when the letters are drawn smaller.
+    #[serde(skip)]
+    pub strut: Option<f32>,
+    /// Letters made small capitals: shaped apart from their neighbours.
+    #[serde(skip)]
+    pub raised: bool,
     /// Shear of each glyph (faux italic): x moves by this share of the height.
     #[serde(default)]
     pub slant: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Caps {
+    Small,
+    AllSmall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -192,7 +223,12 @@ pub struct UnitsScene {
     pub fonts: Vec<String>,
     pub styles: Vec<Style>,
     pub units: Vec<Unit>,
+    #[serde(default)]
+    pub installed: Vec<String>,
     pub order: Order,
+    /// How a unit blends with the ones below; shadows do not.
+    #[serde(default)]
+    pub blend: Blend,
     /// Filled boxes over the text (a caret).
     #[serde(default)]
     pub boxes: Vec<BoxFill>,
@@ -434,6 +470,13 @@ impl Scene {
             Scene::Text(t) => (&mut t.fonts, &mut t.styles),
             Scene::Units(u) => (&mut u.fonts, &mut u.styles),
             Scene::Draw(_) => return Ok(()),
+            Scene::Svg(s) => {
+                if let Some(f) = &mut s.file {
+                    let path = files.get(f).ok_or_else(|| Refusal::new("file-missing", f.clone()))?;
+                    *f = path.to_string_lossy().into_owned();
+                }
+                return Ok(());
+            }
         };
         let found: Vec<Option<&std::path::PathBuf>> = fonts.iter().map(|f| files.get(f)).collect();
         for s in styles.iter_mut() {
@@ -449,6 +492,10 @@ impl Scene {
 
     pub fn check(&self) -> Result<(), Refusal> {
         match self {
+            Scene::Svg(s) => {
+                num("the width", s.width, 0.5, MAX_COORD)?;
+                num("the height", s.height, 0.5, MAX_COORD)
+            }
             Scene::Text(t) => {
                 styles(&t.fonts, &t.styles)?;
                 if t.blocks.len() > MAX_ITEMS || t.blocks.iter().map(|b| b.text.len()).sum::<usize>() > MAX_TEXT {

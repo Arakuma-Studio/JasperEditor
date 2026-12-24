@@ -19,6 +19,7 @@ import {
 	type TextContent,
 	type TextMoreOptions,
 	type TextPathOptions,
+	type TextSelectorExpressionHost,
 	type TextStyle,
 	textAnimatorsSeeded,
 } from '@jasper/project';
@@ -245,9 +246,6 @@ export async function typesetPayload(
 	faces: FaceList,
 	measure: MeasureScene,
 ): Promise<TypesetPayload> {
-	if (source.perCharacter3d) throw new RasterRefusal('per-character-3d', 'characters turned in 3D');
-	if ((source.moreOptions?.interCharacterBlending ?? 'normal') !== 'normal')
-		throw new RasterRefusal('character-blending', 'characters blended with each other');
 	const fonts = new FontTable(faces);
 	const keys = source.sourceTextKeyframes ?? [];
 	const texts: [number | null, TextContent][] = keys.length
@@ -279,10 +277,17 @@ function drawnText(letters: readonly Letter[], i: number, text: string): string 
 	return `${joins(letters[i - 1]) ? '\u200d' : ''}${text}${joins(letters[i + 1]) ? '\u200d' : ''}`;
 }
 
+/** What a frame needs that is not in the payload. */
+export type Live = {
+	expressions?: TextSelectorExpressionHost;
+	/** Characters turn in 3D before this camera. */
+	camera?(time: number): { distance: number; at: [x: number, y: number] };
+};
+
 export type Missing = { style: StyleScene; text: string; name: string };
 
 /** Where the characters are at a content time, and what replaces them. */
-function placedAt(p: TypesetPayload, time: number, missing?: Map<string, Missing>) {
+function placedAt(p: TypesetPayload, time: number, live: Live = {}, missing?: Map<string, Missing>) {
 	let state = p.states[0]!;
 	for (const s of p.states) if (s.from !== null && s.from <= time) state = s;
 	const { letters, styles } = state;
@@ -304,11 +309,14 @@ function placedAt(p: TypesetPayload, time: number, missing?: Map<string, Missing
 		words: letters.reduce((m, l) => (l.space ? m : Math.max(m, l.word + 1)), 0),
 		lines: state.lines.length,
 	};
-	const xfs = charTransforms(p.animators, glyphs, counts, { time, layerId: BigInt(p.seed ?? 0) });
+	const context = {
+		time,
+		layerId: BigInt(p.seed ?? 0),
+		...(live.expressions ? { expressions: live.expressions } : {}),
+	};
+	const xfs = charTransforms(p.animators, glyphs, counts, context, !!live.camera);
 	const subs = letters.map((l, i) => {
 		const x = xfs[i]!;
-		if (Object.values(x.axes).some((v) => v !== 0))
-			throw new RasterRefusal('animated-axes', 'animated font axes');
 		if (l.space || !(x.charValue || x.charOffset)) return null;
 		const s = substituteCharacter(l.text, x);
 		if (s !== null && x.charAlign === 'adjustKerning')
@@ -327,6 +335,19 @@ function placedAt(p: TypesetPayload, time: number, missing?: Map<string, Missing
 				style: state.drawn[style]!,
 			});
 		return w ?? 0;
+	});
+	// A moved axis changes the width of its character, which moves the ones after it.
+	const grown = letters.map((l, i) => {
+		const { axes } = xfs[i]!;
+		if (l.space || !l.at || subs[i] !== null || !Object.values(axes).some((v) => v !== 0)) return 0;
+		const s = styles[l.style]!;
+		const text = s.allCaps ? l.text.toUpperCase() : l.text;
+		const wide = (style: StyleScene) => {
+			const name = `${p.states.indexOf(state)}.${l.style}${JSON.stringify(style.axes ?? {})}:${text}`;
+			if (p.widths[name] === undefined) missing?.set(name, { name, text, style });
+			return p.widths[name] ?? 0;
+		};
+		return wide(atAxes(state.drawn[l.style]!, s, axes)) - wide(state.drawn[l.style]!);
 	});
 	const laid = letters.map((l, i): LaidGlyph => {
 		const s = styles[l.style]!;
@@ -366,26 +387,50 @@ function placedAt(p: TypesetPayload, time: number, missing?: Map<string, Missing
 					},
 				}
 			: {}),
-		threeD: false,
+		threeD: !!live.camera,
 		...(path ? { path } : {}),
 		lineBoxes: state.lines,
 		align: state.align,
 		substitutedAdvance: widths,
+		variableAdvance: grown,
 	}).filter((g) => g.xf.opacity > 0);
-	return { state, subs, widths, laid, placed };
+	return { state, subs, widths, laid, placed, matrixOf: matrixFor(live.camera?.(time)) };
 }
 
-const matrixOf = (g: PlacedGlyph) => [g.m[0]!, g.m[1]!, g.m[3]!, g.m[4]!, g.m[5]!, g.m[7]!, 0, 0, 1];
+/** A character's plane → the text box, through the camera (`typesetSpans` in compositions has the same arithmetic). */
+const matrixFor =
+	(eye?: { distance: number; at: [number, number] }) =>
+	({ m }: PlacedGlyph): number[] => {
+		const flat = [m[0]!, m[1]!, m[3]!, m[4]!, m[5]!, m[7]!];
+		if (!eye) return [...flat, 0, 0, 1];
+		const z = [m[8]!, m[9]!, m[11]!].map((v) => v / eye.distance);
+		return [...flat.map((v, i) => v + eye.at[i < 3 ? 0 : 1]! * z[i % 3]!), z[0]!, z[1]!, 1 + z[2]!];
+	};
+
+/** The style with its axes moved (`variationSettings` in compositions). */
+function atAxes(drawn: StyleScene, s: TextStyle, delta: Readonly<Record<string, number>>): StyleScene {
+	const moved = Object.entries(delta).filter(([, d]) => d !== 0);
+	if (!moved.length) return drawn;
+	const rest: Record<string, number> = { wght: 400, wdth: 100 };
+	const axes: Record<string, number> = { ...drawn.axes };
+	for (const [tag, d] of moved) axes[tag] = tidy((s.fontVariations?.[tag] ?? rest[tag] ?? 0) + d);
+	return { ...drawn, axes: Object.fromEntries(Object.entries(axes).sort(([a], [b]) => (a < b ? -1 : 1))) };
+}
 
 /** The scene at a content time. `missing` collects replaced characters whose width is not known yet. */
-export function typesetAt(p: TypesetPayload, time: number, missing?: Map<string, Missing>): UnitsScene {
-	const { state, subs, widths, placed } = placedAt(p, time, missing);
+export function typesetAt(
+	p: TypesetPayload,
+	time: number,
+	live?: Live,
+	missing?: Map<string, Missing>,
+): UnitsScene {
+	const { state, subs, widths, placed, matrixOf } = placedAt(p, time, live, missing);
 	const table = new StyleTable();
 	const styleIds = new Map<string, number>();
 	const units = placed.map((g): UnitScene => {
 		const l = state.letters[g.index]!;
 		const s = state.styles[l.style]!;
-		const id = `${l.style} ${g.fill} ${g.stroke} ${g.strokeWidth}`;
+		const id = `${l.style} ${g.fill} ${g.stroke} ${g.strokeWidth} ${JSON.stringify(g.xf.axes)}`;
 		let style = styleIds.get(id);
 		if (style === undefined) {
 			const strokes = [...(s.strokes ?? [])];
@@ -393,7 +438,7 @@ export function typesetAt(p: TypesetPayload, time: number, missing?: Map<string,
 			if (g.strokeWidth > 0 && g.stroke[3] > 0)
 				strokes[0] = { color: g.stroke, widthPx: g.strokeWidth, position: first?.position ?? 'outside' };
 			else if (first) strokes[0] = { ...first, widthPx: 0 };
-			const { strokes: _, ...base } = state.drawn[l.style]!;
+			const { strokes: _, ...base } = atAxes(state.drawn[l.style]!, s, g.xf.axes);
 			const drawn = strokesOf({ strokes });
 			style = table.add({ ...base, fill: rgba(g.fill), ...(drawn.length ? { strokes: drawn } : {}) });
 			styleIds.set(id, style);
@@ -405,18 +450,20 @@ export function typesetAt(p: TypesetPayload, time: number, missing?: Map<string,
 		const piece: PieceScene = {
 			text: drawnText(state.letters, g.index, s.allCaps ? (sub ?? l.text).toUpperCase() : (sub ?? l.text)),
 			style,
-			x: tidy(g.local[0] + dx),
-			y: tidy(g.local[1]),
+			// The browser puts a slanted letter's box on whole pixels.
+			x: s.fauxItalic ? Math.round(g.local[0] + dx) : tidy(g.local[0] + dx),
+			y: s.fauxItalic ? Math.round(g.local[1]) : tidy(g.local[1]),
 		};
 		const [bx, by] = g.xf.blur;
 		return {
 			pieces: [piece],
-			matrix: matrixOf(g).map(tidy),
+			matrix: matrixOf(g).map((v, i) => (i < 6 ? tidy(v) : Math.round(v * 1e9) / 1e9)),
 			opacity: tidy(Math.min(1, Math.max(0, g.xf.opacity / 100))),
 			...(bx > 0.05 || by > 0.05 ? { blur: [tidy(bx / 2), tidy(by / 2)] } : {}),
 		};
 	});
 	const order = p.more?.fillAndStroke ?? 'perCharacter';
+	const blend = p.more?.interCharacterBlending ?? 'normal';
 	return {
 		type: 'units',
 		fonts: p.fonts,
@@ -428,13 +475,14 @@ export function typesetAt(p: TypesetPayload, time: number, missing?: Map<string,
 				: order === 'allStrokesOverAllFills'
 					? 'strokesOverFills'
 					: 'perCharacter',
+		...(blend !== 'normal' ? { blend } : {}),
 		...(p.background ? { background: p.background } : {}),
 	};
 }
 
 /** What a look reads of the letters at a content time: ink at rest, and where the animators put it. */
-export function typesetLetters(p: TypesetPayload, time: number) {
-	const { state, laid, placed } = placedAt(p, time);
+export function typesetLetters(p: TypesetPayload, time: number, live?: Live) {
+	const { state, laid, placed, matrixOf } = placedAt(p, time, live);
 	return placed.flatMap((g) => {
 		const l = state.letters[g.index]!;
 		if (!l.at) return [];
@@ -448,9 +496,9 @@ export function typesetLetters(p: TypesetPayload, time: number) {
 			m[3]!,
 			m[4]!,
 			m[3]! * tx + m[4]! * ty + m[5]!,
-			0,
-			0,
-			1,
+			m[6]!,
+			m[7]!,
+			m[6]! * tx + m[7]! * ty + m[8]!,
 		];
 		const size = glyphSize(state.styles[l.style]!);
 		const box = l.ink ?? ([l.at[0], l.at[2] - size, l.at[0] + l.at[1], l.at[2]] as const);

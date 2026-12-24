@@ -173,6 +173,9 @@ importers:
       fastify:
         specifier: ^5.6.0
         version: 5.12.5
+      lottie-web:
+        specifier: 5.13.0
+        version: 5.13.0
       onnxruntime-node:
         specifier: 1.30.0
         version: 1.30.0
@@ -210,6 +213,10 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+    optionalDependencies:
+      '@napi-rs/canvas':
+        specifier: 0.1.100
+        version: 0.1.100
 
   apps/mcp:
     dependencies:

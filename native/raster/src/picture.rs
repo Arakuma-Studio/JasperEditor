@@ -2,8 +2,9 @@
 use crate::layout::{dress, layout, GlyphRun, Layout};
 use crate::paint::{self, Parts, Pass};
 use crate::scene::{Scene, Style, TextScene, MAX_PIXELS, MAX_SIDE};
-use crate::{draw, units, Refusal};
+use crate::{caps, draw, fonts, svg, units, Refusal};
 use serde::Deserialize;
+use std::collections::BTreeSet;
 use skia_safe::{
     surfaces, AlphaType, Canvas, ColorType, ImageInfo, PixelGeometry, RRect, Rect, SurfaceProps, SurfacePropsFlags,
 };
@@ -23,8 +24,6 @@ pub struct Picture {
 
 pub struct Drawn {
     pub pixels: Vec<u8>,
-    /// An installed font of this computer was needed: the pixels may differ elsewhere.
-    pub system_fonts: bool,
 }
 
 /// The gamma and contrast Chrome gives text on Linux; fixed here so that no desktop setting changes a picture.
@@ -36,7 +35,7 @@ pub fn draw(p: &Picture) -> Result<Drawn, Refusal> {
     let mut pixels = vec![0u8; check(p)?];
     p.scene.check()?;
     let info = ImageInfo::new((p.width as i32, p.height as i32), ColorType::RGBA8888, AlphaType::Premul, None);
-    let system_fonts = {
+    {
         let props = props();
         let mut surface = surfaces::wrap_pixels(&info, &mut pixels, None, Some(&props))
             .ok_or_else(|| Refusal::new("out-of-memory", "no surface for the picture"))?;
@@ -44,15 +43,15 @@ pub fn draw(p: &Picture) -> Result<Drawn, Refusal> {
         canvas.scale((p.scale, p.scale));
         canvas.translate((-p.x, -p.y));
         match &p.scene {
-            Scene::Text(t) => text(canvas, t)?,
-            Scene::Units(u) => units::draw(canvas, u)?,
-            Scene::Draw(d) => {
-                draw::draw(canvas, d)?;
-                false
+            Scene::Text(t) => fonts::agree(&text(canvas, t)?, &t.installed)?,
+            Scene::Units(u) => fonts::agree(&units::draw(canvas, u)?, &u.installed)?,
+            Scene::Draw(d) => draw::draw(canvas, d)?,
+            Scene::Svg(s) => {
+                svg::read(s)?.draw(canvas, s, (p.width, p.height), (p.x, p.y), p.scale)?
             }
         }
-    };
-    Ok(Drawn { pixels, system_fonts })
+    }
+    Ok(Drawn { pixels })
 }
 
 fn check(p: &Picture) -> Result<usize, Refusal> {
@@ -83,7 +82,8 @@ pub fn is_tinted(runs: &[GlyphRun]) -> bool {
     })
 }
 
-fn text(canvas: &Canvas, t: &TextScene) -> Result<bool, Refusal> {
+fn text(canvas: &Canvas, t: &TextScene) -> Result<BTreeSet<String>, Refusal> {
+    let t = &*caps::resolve(t)?;
     let lay = layout(t, &[])?;
     if let Some(b) = &t.background {
         paint::background(canvas, b);
@@ -109,7 +109,7 @@ fn text(canvas: &Canvas, t: &TextScene) -> Result<bool, Refusal> {
         }
     }
     paint::body(canvas, &plan, Parts::All, &|pass| draw(canvas, pass));
-    Ok(lay.system_fonts)
+    Ok(lay.installed)
 }
 
 /// Paints a run of glyphs with `p`.
