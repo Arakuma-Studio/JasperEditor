@@ -88,6 +88,19 @@ fn jobs_mixed_on_one_pipe() {
         assert_eq!((kind, &r["frames"]), (68, &json!(10)), "{r}");
     }
     assert_eq!(std::fs::read(dir.join("b.yuv")).unwrap(), std::fs::read(dir.join("c.yuv")).unwrap());
+    // A file per stretch between cuts, and a host that stops in front of the last frames.
+    let cut = json!({ "output": dir.join("cut"), "cuts": [3, 7], "extension": "yuv", "ffmpeg": ["-c:v", "rawvideo", "-f", "rawvideo"] }).to_string();
+    std::fs::create_dir(dir.join("cut")).unwrap();
+    input.write_all(&message(6, 16, cut.as_bytes())).unwrap();
+    let is_frame = |m: &&Vec<u8>| m[4..8] == 4u32.to_le_bytes();
+    let last = scene(6).iter().rposition(|m| is_frame(&m)).unwrap();
+    scene(6)[..last].iter().for_each(|m| input.write_all(m).unwrap());
+    input.write_all(&message(6, 5, &9u32.to_le_bytes())).unwrap();
+    let (kind, r, _) = until(6);
+    assert_eq!((kind, &r["frames"]), (68, &json!(9)), "{r}");
+    let one = std::fs::metadata(dir.join("cut/c000000.yuv")).unwrap().len();
+    let sizes = ["c000003.yuv", "c000007.yuv"].map(|f| std::fs::metadata(dir.join("cut").join(f)).unwrap().len());
+    assert_eq!(sizes.map(|s| s * 3 / one), [4, 2]);
     // Only the first frames of the scene, as pictures.
     input.write_all(&message(5, 16, stills.as_bytes())).unwrap();
     let few: Vec<_> = scene(5);

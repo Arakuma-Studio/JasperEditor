@@ -60,11 +60,14 @@ pub struct Settings {
     pub temporal_aq: Option<bool>,
     pub lookahead: Option<u32>,
     pub b_ref: Option<bool>,
+    /// Peak bit rate. Absent = NVENC picks a level from the size and keeps under its limit, whatever the quality asked:
+    /// 1080p60 HEVC stops at about 17 Mbit/s, H.264 at about 41.
+    pub max_mbps: Option<f32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { codec: "h264".into(), preset: 4, cq: 18.0, gop: 120, b_frames: None, qp: None, aq: None, temporal_aq: None, lookahead: None, b_ref: None }
+        Self { codec: "h264".into(), preset: 4, cq: 18.0, gop: 120, b_frames: None, qp: None, aq: None, temporal_aq: None, lookahead: None, b_ref: None, max_mbps: None }
     }
 }
 
@@ -141,6 +144,9 @@ pub struct Encoder {
     pub about: String,
 }
 
+/// Of both codecs.
+pub const SMALLEST: (u32, u32) = (160, 64);
+
 /// Pictures in flight: enough for the engine to work through while the renderer waits for something else (at least the
 /// first number, and as many as fit the bytes up to the second).
 const INPUTS: (usize, usize) = (24, 64);
@@ -148,6 +154,14 @@ const INPUT_BYTES: usize = 256 << 20;
 
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+macro_rules! nv {
+    ($s:expr, $enc:expr, $f:ident ( $($a:expr),* )) => {{
+        // SAFETY: function table filled by the driver, arguments are valid for the call.
+        let r = match $s.f.$f { Some(f) => unsafe { f($enc, $($a),*) }, None => 22 };
+        if r == 0 { Ok(()) } else { Err(nv_error($s, $enc, stringify!($f), r)) }
+    }};
 }
 
 impl Nvenc {
@@ -168,14 +182,32 @@ impl Nvenc {
         }
         Ok(Arc::new(Self { f, cuda: cuda.clone(), _lib: lib }))
     }
-}
 
-macro_rules! nv {
-    ($s:expr, $enc:expr, $f:ident ( $($a:expr),* )) => {{
-        // SAFETY: function table filled by the driver, arguments are valid for the call.
-        let r = match $s.f.$f { Some(f) => unsafe { f($enc, $($a),*) }, None => 22 };
-        if r == 0 { Ok(()) } else { Err(nv_error($s, $enc, stringify!($f), r)) }
-    }};
+    fn session(&self) -> Result<*mut c_void> {
+        self.cuda.bind()?;
+        let mut open = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS { version: ver(1), deviceType: NV_ENC_DEVICE_TYPE_CUDA, device: self.cuda.raw_ctx().cast(), apiVersion: NVENCAPI_VERSION, ..Default::default() };
+        let mut enc = null_mut();
+        // SAFETY: valid struct and out pointer.
+        let r = match self.f.nvEncOpenEncodeSessionEx { Some(f) => unsafe { f(&mut open, &mut enc) }, None => 22 };
+        if r != 0 {
+            return Err(nv_error(self, null_mut(), "nvEncOpenEncodeSessionEx", r));
+        }
+        Ok(enc)
+    }
+
+    /// The largest picture this card encodes: width and height.
+    pub fn largest(&self, codec: Codec) -> Result<(u32, u32)> {
+        let enc = self.session()?;
+        let guid = if codec == Codec::H264 { H264_GUID } else { HEVC_GUID };
+        let cap = |c| {
+            let mut p = NV_ENC_CAPS_PARAM { version: ver(1), capsToQuery: c, ..Default::default() };
+            let mut v = 0;
+            nv!(self, enc, nvEncGetEncodeCaps(guid, &mut p, &mut v)).map(|()| v.clamp(0, 8192) as u32)
+        };
+        let r = cap(NV_ENC_CAPS_WIDTH_MAX).and_then(|w| Ok((w, cap(NV_ENC_CAPS_HEIGHT_MAX)?)));
+        nv!(self, enc, nvEncDestroyEncoder())?;
+        r
+    }
 }
 
 fn nv_error(nv: &Nvenc, enc: *mut c_void, what: &str, r: u32) -> Error {
@@ -201,17 +233,10 @@ impl Encoder {
         if !(1..=7).contains(&set.preset) || !(set.cq > 0.0 && set.cq <= 51.0) || set.gop == 0 || set.qp.is_some_and(|q| q > 51) || set.b_frames.is_some_and(|b| b > 4) || set.aq.is_some_and(|a| a > 15) || set.lookahead.is_some_and(|l| l > 32) {
             return Err(Error::new("E_JOB_INVALID", "encoder settings out of range"));
         }
-        if width < 160 || height < 64 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || fps.0 == 0 || fps.1 == 0 {
+        if width < SMALLEST.0 || height < SMALLEST.1 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || fps.0 == 0 || fps.1 == 0 {
             return Err(Error::new("E_JOB_INVALID", format!("cannot encode {width}x{height}")));
         }
-        nv.cuda.bind()?;
-        let mut open = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS { version: ver(1), deviceType: NV_ENC_DEVICE_TYPE_CUDA, device: nv.cuda.raw_ctx().cast(), apiVersion: NVENCAPI_VERSION, ..Default::default() };
-        let mut enc = null_mut();
-        // SAFETY: valid struct and out pointer.
-        let r = match nv.f.nvEncOpenEncodeSessionEx { Some(f) => unsafe { f(&mut open, &mut enc) }, None => 22 };
-        if r != 0 {
-            return Err(nv_error(nv, null_mut(), "nvEncOpenEncodeSessionEx", r));
-        }
+        let enc = nv.session()?;
         // From here the session is destroyed by Session::drop.
         let mut s = Session {
             nv: nv.clone(),
@@ -262,8 +287,8 @@ impl Encoder {
             rc.targetQuality = (q >> 8) as u8;
             rc.targetQualityLSB = (q & 255) as u8;
             rc.averageBitRate = 0;
-            rc.maxBitRate = 0;
-            rc.vbvBufferSize = 0;
+            rc.maxBitRate = set.max_mbps.map_or(0, |m| (m.clamp(0.1, 800.0) * 1e6) as u32);
+            rc.vbvBufferSize = rc.maxBitRate.saturating_mul(2);
         }
         let vui = NV_ENC_CONFIG_H264_VUI_PARAMETERS {
             videoSignalTypePresentFlag: 1,
