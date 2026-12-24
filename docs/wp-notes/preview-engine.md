@@ -27,7 +27,8 @@ refused stretches ◀───────────────────�
 
 - **Playing**: the frame of the Player's clock. Pictures are decoded and drawn ahead. One that is late is replaced by the
   scrubbing copy's, then by a finished older frame; after 45 late ones playback goes on with copies until it stops.
-- **Moving playhead**: the copy, or a decoded picture within 1.5 s.
+- **Moving playhead**: the copy, or a decoded picture within 1.5 s; of a web composition the nearest picture that is here.
+  The newest requests go first, and what the playhead has left behind is not loaded.
 - **Standing**: the copy at once, then the exact picture of the original. `shown.exact` says which one is on screen.
 - **An edit**: a new snapshot is prepared again; decoded frames, textures and compiled programs stay. A range plans one
   frame when it is asked for, so nothing else is planned again.
@@ -67,3 +68,12 @@ Everything else of the picture is not mounted in the Player (`RenderOptions.draw
 Scopes, eyedropper and look thumbnails read pixels through `preview-engine/current.ts` (`readClip`, `sampleFrame`), which
 falls back to the Player's layers where those draw. The trim and comparison monitors are **views** of the Program's
 worker (`engine.view`): they share its decoded frames. The Source monitor has a worker of its own with a 256 MB cache.
+
+## Known differences and limits
+
+- A video the browser cannot decode (ProRes) is drawn from its proxy, 720 lines and 8 bits: a paused frame is softer than
+  the export's.
+- The export and the preview execute the same programs but not the same decoder or scaler of the graphics card: they are
+  held to the parity limits of `scripts/perf/x100/compare.ts`, not to equal bytes.
+- The first use of a program of the graphics card compiles it. Those a sequence needs are started when idle.
+- Every monitor pixel passes through the browser's GPU process: other work of the graphics card shows as late frames.
