@@ -5,7 +5,7 @@ use crate::bakes::{Budget, Pixels, RasterSetup, Shelf};
 use crate::color::OutputColor;
 use crate::cuda::Cuda;
 use crate::demux::Video;
-use crate::error::{Error, Result};
+use crate::error::{with_patience, Error, Result};
 use crate::ff::FileSource;
 use crate::gl::yuv::Form;
 use crate::gl::{Context, Device};
@@ -362,6 +362,10 @@ pub struct Machine {
 
 impl Machine {
     pub fn open(opt: &Options) -> Result<Self> {
+        with_patience(|| Self::open_now(opt))
+    }
+
+    fn open_now(opt: &Options) -> Result<Self> {
         let cuda = match opt.device {
             None | Some(Device::Cuda(_)) => match Cuda::open(if let Some(Device::Cuda(o)) = opt.device { o } else { 0 }) {
                 Ok(c) => Some(c),

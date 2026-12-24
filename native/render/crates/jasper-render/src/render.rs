@@ -2,7 +2,7 @@
 //! Everything here runs on the one thread that owns the OpenGL context.
 use crate::color::Cube;
 use crate::cuda::{Cuda, GlResource, Stream, array_to_dev, dev_to_array, host_to_array};
-use crate::error::{Error, Result};
+use crate::error::{with_patience, Error, Result};
 use crate::gl::api::*;
 use crate::gl::program::{Program, Uniform};
 use crate::gl::yuv::Form;
@@ -395,21 +395,18 @@ impl Renderer {
         Ok(())
     }
 
-    /// Runs `make`; when the card is full, again after making room, and for a few seconds more: what fills the card is
-    /// often another job that is about to end.
+    /// Runs `make`; when the card is full, again after making room.
     fn with_room<T>(&mut self, make: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
-        let mut r = make(self);
-        for wait in [0, 50, 200, 500, 1000, 2000] {
-            if !matches!(&r, Err(e) if e.code == "E_GPU_MEMORY") {
-                break;
+        let mut first = true;
+        let r = with_patience(|| {
+            if !std::mem::take(&mut first) {
+                self.relieve();
+                // What a single frame needs at once may exceed the limit.
+                self.targets.strict = false;
             }
-            std::thread::sleep(std::time::Duration::from_millis(wait));
-            self.relieve();
-            // What a single frame needs at once may exceed the limit.
-            self.targets.strict = false;
-            r = make(self);
-            self.targets.strict = true;
-        }
+            make(self)
+        });
+        self.targets.strict = true;
         r
     }
 
