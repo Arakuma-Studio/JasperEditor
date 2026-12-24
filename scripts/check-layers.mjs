@@ -109,6 +109,14 @@ const LAYERS = {
 		forbid: [...BROWSER_LAYER, 'react', 'uiLibs', 'tailwind', 'remotion', 'anime'],
 		note: 'pure planning: no DOM, no Node, no GL objects',
 	},
+	// Native raster (docs/wp-notes/raster.md): clip → what jasper-raster draws, for the engine and the preview.
+	'packages/raster': {
+		name: '@jasper/raster',
+		deps: ['@jasper/frame-program', '@jasper/project'],
+		testDeps: ['@jasper/testkit'],
+		forbid: [...BROWSER_LAYER, 'react', 'uiLibs', 'tailwind', 'remotion', 'anime'],
+		note: 'pure: no DOM, no Node, no pixels',
+	},
 	'packages/api': {
 		name: '@jasper/api',
 		deps: ['@jasper/project'],
@@ -169,6 +177,7 @@ const LAYERS = {
 			'@jasper/interchange',
 			'@jasper/mg-templates',
 			'@jasper/project',
+			'@jasper/raster',
 			'@jasper/session',
 			'@jasper/ui',
 		],
@@ -191,6 +200,7 @@ const LAYERS = {
 			'@jasper/mcp',
 			'@jasper/mg-templates',
 			'@jasper/project',
+			'@jasper/raster',
 		],
 		testDeps: ['@jasper/engine-client', '@jasper/session', '@jasper/testkit'],
 		forbid: ['uiLibs', 'tailwind', 'anime', 'electron'],

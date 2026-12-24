@@ -25,6 +25,7 @@
     "@jasper/expressions": "workspace:*",
     "@jasper/mg-templates": "workspace:*",
     "@jasper/project": "workspace:*",
+    "@jasper/raster": "workspace:*",
     "@jasper/session": "workspace:*",
     "@jasper/ui": "workspace:*",
     "@lezer/highlight": "^1.2.5",
