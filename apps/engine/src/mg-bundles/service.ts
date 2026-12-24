@@ -37,6 +37,7 @@ import { Ffmpeg } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, readJsonOrNull } from '../tools/fs.ts';
 import { binaryNames } from '../tools/lgpl.ts';
 import type { CoreServices } from '../tools/services.ts';
+import type { CaptureRequest, FrameSpan } from '../web-capture/service.ts';
 import { hashBundleDir, listBundleFiles } from './hash.ts';
 import {
 	HTML_MAX_BYTES,
@@ -1116,6 +1117,80 @@ export class MgBundleService {
 		});
 	}
 
+	/** The capture of `req`'s composition at `req`'s size and rate; the composition's own frames `spans` are wanted. */
+	async captureRequestOf(
+		req: MgPrerenderRequest,
+		spans: readonly FrameSpan[],
+	): Promise<CaptureRequest | null> {
+		const record = this.record(req.mediaKey);
+		const dir = this.bundleDir(req.mediaKey);
+		const comp = record?.mgBundle?.compositions.find((c) => c.id === req.compositionId);
+		if (!record || !dir || !comp) return null;
+		const { bundleHash: contentHash, html } = record.mgBundle!;
+		const fps = req.fps.num / req.fps.den;
+		return {
+			source: html
+				? { kind: 'html', dir, contentHash, entry: html.entry, query: html.query }
+				: {
+						kind: 'remotion',
+						dir: await this.servableDir(dir),
+						contentHash,
+						compositionId: req.compositionId,
+						inputProps: req.props,
+					},
+			width: req.width,
+			height: req.height,
+			fps: req.fps,
+			// The length of the renders (`runPrerender`); the page checks it against the one its props give.
+			frameCount:
+				Math.abs(comp.fps - fps) > 1e-3
+					? Math.max(1, Math.round((comp.durationInFrames * fps) / comp.fps))
+					: comp.durationInFrames,
+			spans,
+		};
+	}
+
+	/**
+	 * The frames of `req` as ProRes 4444 through the web capture; false when this page or computer cannot be captured
+	 * that way, and the caller renders it with Remotion or the page renderer. A page that breaks its own contract fails.
+	 */
+	private async captureProRes(
+		ctx: JobContext,
+		ff: Ffmpeg,
+		req: MgPrerenderRequest,
+		out: string,
+	): Promise<boolean> {
+		const { concurrency } = ctx.input as PrerenderJobInput;
+		const span = { start: req.startFrame, end: req.startFrame + req.durationFrames };
+		const wanted = await this.captureRequestOf(req, [span]);
+		if (!wanted || span.end > wanted.frameCount) return false;
+		try {
+			const lanes = Math.max(1, concurrency ?? (ctx.slots || MG_PRERENDER_SLOTS));
+			const { dir } = await this.core.webCapture.capture(wanted, {
+				signal: ctx.signal,
+				lanes,
+				log: (l) => ctx.log(l),
+				onProgress: (n, total) =>
+					ctx.progress((n / total) * 0.7, { stage: `Capturing frames ${n}/${total}` }),
+			});
+			await this.core.webCapture.encode(ff, dir, span, req.fps, out, {
+				encoders: lanes,
+				signal: ctx.signal,
+				trackChild: ctx.trackChild,
+				onFrames: (n) =>
+					ctx.progress(0.7 + (n / req.durationFrames) * 0.15, {
+						stage: `Encoding ${n}/${req.durationFrames}`,
+					}),
+			});
+			return true;
+		} catch (e) {
+			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
+			if (e instanceof JobError && e.code.startsWith('HTML_')) throw e;
+			ctx.log(`web-capture: ${(e as Error).message}; rendering the frames the slower way`);
+			return false;
+		}
+	}
+
 	private async runPrerender(ctx: JobContext): Promise<MgPrerenderResult> {
 		const { req, renderKey, concurrency } = ctx.input as PrerenderJobInput;
 		const dir = this.renderDirOf(renderKey);
@@ -1130,6 +1205,8 @@ export class MgBundleService {
 			throw new JobError('ASSET_NOT_FOUND', `Bundle ${req.mediaKey} is not available`, false);
 		// HTML pages are not Remotion bundles (no Remotion server, no `bundle.js` to rewrite): served as stored.
 		if (record.mgBundle!.html) return this.runHtmlPrerender(ctx, record, stored);
+		const fast = await this.fastPrerender(ctx, record, hit?.masterUrl != null);
+		if (fast) return fast;
 		const bundleDir = await this.servableDir(stored);
 		const r = await this.renderer();
 		const opts = this.remotionOptions();
@@ -1231,18 +1308,10 @@ export class MgBundleService {
 					],
 					{ signal: ctx.signal, onSpawn: ctx.trackChild },
 				);
-				const frames = await ff.countVideoFrames(tmpMaster, { signal: ctx.signal });
-				if (frames !== req.durationFrames)
-					throw new JobError(
-						'FRAME_COUNT_MISMATCH',
-						`The master has ${frames} frames, expected ${req.durationFrames}`,
-						true,
-					);
+				await this.checkFrames(ctx, ff, tmpMaster, req.durationFrames, 'master');
 				await rename(tmpMaster, join(dir, 'master.mov'));
 				files.master = true;
-				ctx.progress(0.9, { stage: 'Encoding preview' });
-				await this.encodePreview(ff, join(dir, 'master.mov'), join(dir, 'preview.webm'), ctx);
-				files.preview = true;
+				files.preview = await this.previewOfMaster(ctx, ff, dir);
 			} else {
 				const half = req.width % 4 === 0 && req.height % 4 === 0;
 				const tmpPreview = join(scratch, 'preview.webm');
@@ -1286,6 +1355,47 @@ export class MgBundleService {
 			ctx.signal.removeEventListener('abort', onAbort);
 			await instance?.close({ silent: true }).catch(() => undefined);
 		}
+	}
+
+	/** The preview of the master in `dir`; the renders of an export leave it to the first one who asks for it. */
+	private async previewOfMaster(ctx: JobContext, ff: Ffmpeg, dir: string): Promise<boolean> {
+		if (ctx.job.parentId) return existsSync(join(dir, 'preview.webm'));
+		ctx.progress(0.9, { stage: 'Encoding preview' });
+		await this.encodePreview(ff, join(dir, 'master.mov'), join(dir, 'preview.webm'), ctx);
+		return true;
+	}
+
+	/** A pre-render that needs no Remotion render: the preview of a master there is, or a master of captured frames. */
+	private async fastPrerender(
+		ctx: JobContext,
+		record: MediaRecord,
+		hasMaster: boolean,
+	): Promise<MgPrerenderResult | null> {
+		const { req, renderKey } = ctx.input as PrerenderJobInput;
+		const dir = this.renderDirOf(renderKey);
+		const ff = this.ffmpeg();
+		if (req.quality === 'master') {
+			await mkdir(dir, { recursive: true });
+			await this.core.remotion.recordUsage('media', 'mg-prerender');
+			const out = join(await ctx.scratchDir(), 'captured.mov');
+			if (!(await this.captureProRes(ctx, ff, req, out))) return null;
+			await this.checkFrames(ctx, ff, out, req.durationFrames, 'master');
+			await rename(out, join(dir, 'master.mov'));
+		} else if (!hasMaster) return null;
+		const preview = await this.previewOfMaster(ctx, ff, dir);
+		return this.finishPrerender(ctx, ff, req, renderKey, record, { master: true, preview, poster: false });
+	}
+
+	private async checkFrames(
+		ctx: JobContext,
+		ff: Ffmpeg,
+		file: string,
+		want: number,
+		what: string,
+	): Promise<void> {
+		const frames = await ff.countVideoFrames(file, { signal: ctx.signal });
+		if (frames !== want)
+			throw new JobError('FRAME_COUNT_MISMATCH', `The ${what} has ${frames} frames, expected ${want}`, true);
 	}
 
 	/** Poster and `meta.json` of a finished pre-render (both renderers). */
@@ -1360,50 +1470,45 @@ export class MgBundleService {
 			await mkdir(dir, { recursive: true });
 			await this.core.remotion.recordUsage('media', 'mg-prerender');
 			const prores = join(scratch, 'html.mov');
-			await renderHtmlProRes(
-				this.htmlBrowser(),
-				ff,
-				{
-					dir: bundleDir,
-					entry: html.entry,
-					query: html.query,
-					width: req.width,
-					height: req.height,
-					fps,
-					rate: req.fps,
-					totalFrames: total,
-					startFrame: req.startFrame,
-					durationFrames: req.durationFrames,
-					pages,
-					out: prores,
-					scratch,
-				},
-				{
-					signal: ctx.signal,
-					trackChild: ctx.trackChild,
-					onFrames: (n) =>
-						ctx.progress((n / req.durationFrames) * 0.85, {
-							stage: `Rendering ${what} ${n}/${req.durationFrames}`,
-						}),
-				},
-			);
-			const frames = await ff.countVideoFrames(prores, { signal: ctx.signal });
-			if (frames !== req.durationFrames)
-				throw new JobError(
-					'FRAME_COUNT_MISMATCH',
-					`The ${what} has ${frames} frames, expected ${req.durationFrames}`,
-					true,
+			if (!(await this.captureProRes(ctx, ff, req, prores)))
+				await renderHtmlProRes(
+					this.htmlBrowser(),
+					ff,
+					{
+						dir: bundleDir,
+						entry: html.entry,
+						query: html.query,
+						width: req.width,
+						height: req.height,
+						fps,
+						rate: req.fps,
+						totalFrames: total,
+						startFrame: req.startFrame,
+						durationFrames: req.durationFrames,
+						pages,
+						out: prores,
+						scratch,
+					},
+					{
+						signal: ctx.signal,
+						trackChild: ctx.trackChild,
+						onFrames: (n) =>
+							ctx.progress((n / req.durationFrames) * 0.85, {
+								stage: `Rendering ${what} ${n}/${req.durationFrames}`,
+							}),
+					},
 				);
-			ctx.progress(0.9, { stage: 'Encoding preview' });
+			await this.checkFrames(ctx, ff, prores, req.durationFrames, what);
 			if (req.quality === 'master') {
 				await rename(prores, join(dir, 'master.mov'));
 				files.master = true;
-				await this.encodePreview(ff, join(dir, 'master.mov'), join(dir, 'preview.webm'), ctx);
+				files.preview = await this.previewOfMaster(ctx, ff, dir);
 			} else {
+				ctx.progress(0.9, { stage: 'Encoding preview' });
 				await this.encodePreview(ff, prores, join(dir, 'preview.webm'), ctx);
 				files.master = existsSync(join(dir, 'master.mov'));
+				files.preview = true;
 			}
-			files.preview = true;
 			return await this.finishPrerender(ctx, ff, req, renderKey, record, files);
 		} catch (e) {
 			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');

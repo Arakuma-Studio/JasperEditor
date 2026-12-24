@@ -25,6 +25,8 @@ import { baseManifest } from '../remote-assets/manifest.ts';
 import { RemoteAssetService } from '../remote-assets/service.ts';
 import { RemotionService } from '../remotion/service.ts';
 import { UploadService } from '../uploads/service.ts';
+import { WebCaptureService } from '../web-capture/service.ts';
+import { captureBrowser } from '../web-capture/shell.ts';
 import { type CapabilityProvider, CapabilityService } from './capabilities.ts';
 import { EncoderService } from './encoders.ts';
 import { Ffmpeg, resolveBinaries, selfCheck } from './ffmpeg.ts';
@@ -52,6 +54,8 @@ export type CoreServices = {
 	/** social-comment §7.8: remote platform fonts / emoji (download, cache, network policy). */
 	remoteAssets: RemoteAssetService;
 	remotion: RemotionService;
+	/** Frames of web pages (graphics bundles, HTML compositions, baked layers): docs/wp-notes/web-capture.md. */
+	webCapture: WebCaptureService;
 	/** spec 13 SH-004: measures text boxes of headless transactions in the render browser. */
 	textMeasurer: HeadlessTextMeasurer;
 	exports: ExportService;
@@ -233,6 +237,16 @@ export async function createCoreServices(
 		log: opts.log,
 	});
 	exportsSvc.cache = cache;
+	const webCapture = new WebCaptureService({
+		dir: paths.mgDir,
+		browser: async () =>
+			captureBrowser(
+				{ appdir: config.appdir, fallback: remotion.browserExecutable(), gl: await remotion.renderGl() },
+				env,
+			),
+		onUse: (dir) => cache.touch(dir),
+		...(opts.log ? { log: opts.log } : {}),
+	});
 	cache.registerRunners();
 	media.registerRunners();
 	derivatives.registerRunners();
@@ -257,6 +271,7 @@ export async function createCoreServices(
 		fontLibrary,
 		remoteAssets,
 		remotion,
+		webCapture,
 		textMeasurer,
 		exports: exportsSvc,
 		capabilities,
@@ -281,6 +296,7 @@ export async function createCoreServices(
 			await remoteAssets.flush().catch(() => undefined);
 			await queue.shutdown();
 			await cache.stop();
+			await webCapture.stop();
 			await textMeasurer.close();
 			// The warm render browsers (export-performance §16) after the measurer gave its browser back.
 			await remotion.stop();
