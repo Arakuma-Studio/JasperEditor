@@ -16,9 +16,14 @@ threads and drawn and encoded by one long-lived `jasper-render` process (`native
 ## Choice
 
 `planExport` takes the path for `engine: 'auto'` when the machine can (`state()`: both binaries, CUDA, NVIDIA OpenGL,
-NVDEC and NVENC) and `gpuRefusal` is null. Refused by name: alpha, non-square pixels, 10-bit and HDR or converted colour,
-a file larger than the sequence, another aspect ratio or frame rate, encoders whose chunks do not join by copy, hardware
-encoders other than NVENC. `engine: 'gpu'` refuses instead of taking another path.
+NVDEC and NVENC) and `gpuRefusal` is null. Refused by name: non-square pixels, a file larger than the sequence, another
+aspect ratio or frame rate, encoders whose chunks do not join by copy, hardware encoders other than NVENC, 10-bit H.264,
+and stills that are transparent or not Rec. 709. The plan then has the note `GPU_REFUSED` with the reason; when the
+machine cannot (no card, no program, a program of another version), the job log says why. `engine: 'gpu'` refuses instead
+of taking another path.
+
+Colour: 10 bits, wide gamut and HDR (HEVC Main 10, ProRes) are drawn at 16 bits per component and converted by the same
+table as on the other paths (`color/output.ts`). Transparent ProRes 4444 leaves the sequence's background out.
 
 What single clips need is only known when their frames are planned. A piece that cannot be drawn (an unsupported effect,
 interlaced footage, an image sequence, a layered picture, a fault of the renderer) is planned again without the GPU and
@@ -35,7 +40,8 @@ sets. When every piece is refused, the export runs on the other path as a whole.
 3. Each file is checked (frame count, constant rate, key frame), stored and joined with the sound by stream copy.
 
 A device or process fault is tried once more; after that the run is split and only the faulty piece goes to the other
-path. Cancelling ends the process's job, not the process.
+path. Cancelling ends the process's job, not the process. A full disk ends the export (`DISK_FULL`). `hello.protocol` must
+be the engine's `PROTOCOL`: a program of another build is not used.
 
 ## Rendering in advance
 
@@ -56,6 +62,8 @@ the export.
 
 - ProRes 4444 clips with an effect keep their source colour. The FFmpeg path draws them darker as soon as any effect is
   on the clip: source `1a1a1e` became `131318` (measured on one project clip).
+- Edges of keyed clips are those of the Program monitor. Stills drawn at c90006076 had softer ones: 3.9 % of the pixels
+  over 3/255 from the compositions' picture, this path 0.02 % (three frames of the project, largest difference 11).
 - NVENC gets the preset, constant quality and GOP FFmpeg would get.
 
 ## Tests
@@ -63,3 +71,12 @@ the export.
 `apps/engine/test/gpu-render.test.ts` runs real exports on software OpenGL (skipped without the two binaries): the picture,
 tags and frame count of the FFmpeg path, a refused clip inside the file, a renderer killed in the middle, chunks drawn in
 advance, a still with text. NVENC and NVDEC only run on a machine with an NVIDIA card.
+
+Run by hand on the user's PC (3 000 frames, H.264): cancelled after 4 s (ended 0.3 s later, 389 frames kept for the next
+export), the engine killed in the middle (the job is `INTERRUPTED` and its retry goes on from the kept chunks), a second
+export with a changed text started during the first (each shows its own document), a changed byte in a cached chunk (drawn
+again), no program and a program of another version (the other path). HEVC 8 and 10 bit, PQ, HLG, Display P3: tags and
+mastering boxes with ffprobe, pictures against ProRes. Encoded quality against the uncompressed picture, 240 frames:
+SSIM 0.9926 at 37.0 Mb/s, the FFmpeg path 0.9921 at 36.7 Mb/s.
+
+Not run: a full disk under the whole engine (only in the renderer's own tests).
