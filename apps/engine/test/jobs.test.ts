@@ -214,6 +214,33 @@ describe('scheduling (S04:JB-011/012/014)', () => {
 		await Promise.all(q.list({ active: true }).map((job) => q.wait(job.id)));
 	});
 
+	it('starts the zero-slot child of a job that runs in the interactive headroom of an export', async () => {
+		const q = makeQueue({ slots: 8 });
+		let endExport = () => {};
+		q.registerRunner('export', () => new Promise<void>((res) => (endExport = res)));
+		q.registerRunner('layer-bake', () => Promise.resolve('baked'));
+		q.registerRunner('still', async (ctx) => {
+			const bake = q.submit({
+				kind: 'layer-bake',
+				title: 'bake',
+				priority: 'user',
+				cpuSlots: 0,
+				minSlots: 0,
+				parentId: ctx.job.id,
+			});
+			await q.wait(bake.id);
+		});
+		q.start();
+		const exp = q.submit({ kind: 'export', title: 'export', priority: 'user', cpuSlots: 8 });
+		const still = q.submit({ kind: 'still', title: 'still', priority: 'interactive', cpuSlots: 1 });
+		await drain();
+		await drain();
+		// the still waits for its bake, not for the export to end
+		expect(q.get(still.id)?.state).toBe('succeeded');
+		endExport();
+		await q.wait(exp.id);
+	});
+
 	it('starts exports with at least half the slots and pauses the background lane meanwhile (JB-012/013)', async () => {
 		const q = makeQueue({ slots: 4 });
 		const started: { title: string; slots: number }[] = [];

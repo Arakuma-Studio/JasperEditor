@@ -494,6 +494,16 @@ importers:
         specifier: workspace:*
         version: link:../testkit
 
+  packages/frame-program:
+    dependencies:
+      '@jasper/project':
+        specifier: workspace:*
+        version: link:../project
+    devDependencies:
+      '@jasper/testkit':
+        specifier: workspace:*
+        version: link:../testkit
+
   packages/interchange:
     dependencies:
       '@jasper/project':
