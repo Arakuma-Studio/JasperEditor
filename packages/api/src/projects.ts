@@ -27,6 +27,19 @@ export const EnvelopeSchema = z.looseObject({
 });
 export type EnvelopeJson = z.infer<typeof EnvelopeSchema>;
 
+/**
+ * An uploaded project document (`PUT /api/documents`), in place of the envelope in `/api/exports`, `/api/exports/plan`,
+ * `/api/stills` and `/api/stills/sheet`. `ref` is a hash of the uploaded bytes. An engine that no longer has the
+ * document answers 409 `DOCUMENT_GONE`: upload it again.
+ */
+export const DocumentRefSchema = z.strictObject({
+	ref: z.string().regex(/^doc_[0-9a-f]{40}$/),
+	revision: z.number().int().min(0),
+});
+export type DocumentRef = z.infer<typeof DocumentRefSchema>;
+export const DOCUMENT_GONE = 'DOCUMENT_GONE';
+export const DocumentPutResponseSchema = DocumentRefSchema.pick({ ref: true });
+
 /** Per-project view state (S01:SES-004): opaque to the engine, versioned by the client. */
 export const ProjectViewSchema = z.looseObject({ version: z.number().int() });
 export type ProjectViewJson = z.infer<typeof ProjectViewSchema>;

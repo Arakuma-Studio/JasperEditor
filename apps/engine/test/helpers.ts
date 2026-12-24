@@ -61,7 +61,8 @@ export async function makeApp(
 		env: {},
 	});
 	const app = await createServer(config, {
-		env: { PATH: process.env.PATH, ...(opts.env ?? {}) },
+		// (the GPU renderer only where a test asks for it, also on a machine that has one)
+		env: { PATH: process.env.PATH, JASPER_GPU_RENDER: '0', ...(opts.env ?? {}) },
 		totalSlots: opts.totalSlots,
 	});
 	await app.ready();

@@ -5,6 +5,7 @@ import type { AgentProjectStore, LeaseInfo, SaveOutcome, StoredEnvelope } from '
 
 export function createCoreAgentStore(projects: ProjectStoreFs, leases: LeaseManager): AgentProjectStore {
 	return {
+		stamp: (projectId) => projects.stamp(projectId),
 		async load(projectId: string): Promise<StoredEnvelope | null> {
 			try {
 				const { envelope, revision } = await projects.get(projectId);

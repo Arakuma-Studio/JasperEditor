@@ -4,7 +4,7 @@ import { buildRenderSnapshot, type RenderSnapshot } from '@jasper/project';
 import { type Scene, sceneKey, scenesOf } from '@jasper/raster';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { FontCatalogService } from '../src/fonts/catalog.ts';
-import { resolveRasterBinary } from '../src/raster/binary.ts';
+import { resolveNativeBinary } from '../src/tools/native-binary.ts';
 import { coreServices } from '../src/tools/services.ts';
 import { closeApps, DocBuilder, makeApp } from './helpers.ts';
 import { startRaster } from './raster/draw.ts';
@@ -25,7 +25,7 @@ const snapshotOf = ({ doc, seqId }: DocBuilder): RenderSnapshot =>
 		resolveFont: (font, weight, italic) => catalog.resolve(font.family, weight, italic)?.url ?? null,
 	});
 
-describe.skipIf(resolveRasterBinary().path === null)('texts of the rasteriser', () => {
+describe.skipIf(resolveNativeBinary('raster').path === null)('texts of the rasteriser', () => {
 	const raster = startRaster();
 	beforeAll(() => loadExpressionEngine());
 	afterAll(() => raster.close());

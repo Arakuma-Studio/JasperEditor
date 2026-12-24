@@ -1,20 +1,21 @@
-// Finds the project's native programs (ARCHITECTURE §10.2): the environment variable → the checkout's release build →
-// packaged resources/bin.
+// The programs built from this repository's Rust sources (`native/<crate>` → `jasper-<crate>`, ARCHITECTURE §10.2):
+// the environment variable, then a dev checkout's release build, then the packaged `resources/bin`.
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ENV } from '@jasper/config';
 
-export type NativeBinary = {
-	/** Program name, also its crate's binary. */
-	name: string;
-	/** Directory of the crate under `native/`. */
-	crate: string;
-	env: string;
-	/** Script that builds it. */
-	build: string;
-};
+/** `off` in the variable switches a program off: the engine does its work the slower way. */
+const VARIABLES = {
+	mg: ENV.MG,
+	raster: ENV.RASTER,
+	render: ENV.RENDER,
+	audio: ENV.AUDIO,
+	track: ENV.TRACK,
+} as const;
+export type NativeCrate = keyof typeof VARIABLES;
 
-export type NativeResolution =
+export type NativeBinaryResolution =
 	| { path: string; source: 'env' | 'dev' | 'packaged' }
 	| { path: null; reason: string; tried: string[] };
 
@@ -48,24 +49,29 @@ export type ResolveNativeOptions = {
 	resourcesPath?: string | null;
 };
 
-export function resolveNativeBinary(bin: NativeBinary, opts: ResolveNativeOptions = {}): NativeResolution {
-	const env = opts.env ?? process.env;
-	const exe = process.platform === 'win32' ? `${bin.name}.exe` : bin.name;
-	const tried: string[] = [];
-	const fromEnv = env[bin.env];
+export function resolveNativeBinary(
+	crate: NativeCrate,
+	opts: ResolveNativeOptions = {},
+): NativeBinaryResolution {
+	const name = `jasper-${crate}`;
+	const exe = process.platform === 'win32' ? `${name}.exe` : name;
+	const variable = VARIABLES[crate];
+	const fromEnv = (opts.env ?? process.env)[variable];
+	if (fromEnv === 'off') return { path: null, reason: `${variable}=off`, tried: [] };
 	if (fromEnv) {
 		// An explicit path is authoritative: never silently fall back to another binary.
 		if (isExecutableFile(fromEnv)) return { path: fromEnv, source: 'env' };
-		return { path: null, reason: `${bin.env}=${fromEnv} is not an executable file`, tried: [fromEnv] };
+		return { path: null, reason: `${variable}=${fromEnv} is not an executable file`, tried: [fromEnv] };
 	}
+	const tried: string[] = [];
 	const here = dirname(fileURLToPath(import.meta.url));
 	const roots = new Set<string>();
 	for (const start of opts.searchFrom ?? [here, process.cwd()]) {
-		const root = findRepoRoot(start, bin.crate);
+		const root = findRepoRoot(start, crate);
 		if (root) roots.add(root);
 	}
 	for (const root of roots) {
-		const candidate = join(root, 'native', bin.crate, 'target', 'release', exe);
+		const candidate = join(root, 'native', crate, 'target', 'release', exe);
 		tried.push(candidate);
 		if (isExecutableFile(candidate)) return { path: candidate, source: 'dev' };
 	}
@@ -80,8 +86,8 @@ export function resolveNativeBinary(bin: NativeBinary, opts: ResolveNativeOption
 		path: null,
 		reason:
 			roots.size > 0
-				? `${bin.name} is not built (run \`${bin.build}\`; needs cargo)`
-				: `${bin.name} not found (set ${bin.env})`,
+				? `${name} is not built (run \`pnpm ${crate}:build\`; needs cargo)`
+				: `${name} not found (set ${variable})`,
 		tried,
 	};
 }

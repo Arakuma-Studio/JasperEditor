@@ -5410,7 +5410,7 @@ Target… translates its warnings; Auto Sound Pass… lists the plan's notes aft
 fframes refusal (WP4.2b limit): not a bug. The native planner needs the jasper-mg master for an fframes graphic
 (`apps/engine/src/export/planner.ts`; preview draws the TypeScript twin, Remotion / `auto` exports render it); the
 worktrees had no `native/mg/target/release/jasper-mg` (`pnpm build` does not build it and `E2E_SKIP_BUILD=1` skips
-`scripts/mg-build.mjs`). With `pnpm mg:build` (7 min here) the native export renders it: `e2e/sound-mix.spec.ts` now
+`scripts/native-build.mjs`). With `pnpm mg:build` (7 min here) the native export renders it: `e2e/sound-mix.spec.ts` now
 keeps the fixture's graphic when `/api/capabilities` says fframes is ready, and annotates why when not.
 
 #### Performance (the plan job)

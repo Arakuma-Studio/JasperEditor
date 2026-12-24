@@ -716,4 +716,38 @@ describe('journal and restart recovery (S04:JB-030, QA-008)', () => {
 		expect(again.get(j.id)?.state).toBe('interrupted');
 		await again.shutdown();
 	});
+
+	it('runs one sound render at a time: six checks asked for together queue, other jobs pass them', async () => {
+		const q = makeQueue({ slots: 8 });
+		let running = 0;
+		let most = 0;
+		const release: (() => void)[] = [];
+		const check: JobRunner = async () => {
+			most = Math.max(most, ++running);
+			await new Promise<void>((r) => release.push(r));
+			running--;
+			return null;
+		};
+		q.registerRunner('sound-check', check);
+		q.registerRunner('sound-listen', check);
+		q.registerRunner('poster', async () => null);
+		q.start();
+		const jobs = [0, 1, 2].map((i) =>
+			q.submit({
+				kind: i === 1 ? 'sound-listen' : 'sound-check',
+				title: `${i}`,
+				priority: 'user',
+				cpuSlots: 1,
+			}),
+		);
+		const other = q.submit({ kind: 'poster', title: 'p', priority: 'background', cpuSlots: 1 });
+		expect((await q.wait(other.id)).state).toBe('succeeded');
+		expect(jobs.map((j) => q.get(j.id)?.state)).toEqual(['running', 'queued', 'queued']);
+		for (const j of jobs) {
+			release.shift()!();
+			expect((await q.wait(j.id)).state).toBe('succeeded');
+			await drain();
+		}
+		expect(most).toBe(1);
+	});
 });

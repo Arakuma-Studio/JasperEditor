@@ -65,7 +65,8 @@ export function captureBrowser(
 	if (!executable) return null;
 	return {
 		executable,
-		controlled: /headless-shell/.test(basename(executable)),
+		// (Chrome refuses `beginFrame` on macOS)
+		controlled: process.platform !== 'darwin' && /headless-shell/.test(basename(executable)),
 		gl: o.gl === 'default' || o.gl === 'none' ? null : o.gl,
 	};
 }
@@ -113,6 +114,8 @@ export function shellArgs(o: ShellOptions): string[] {
 		// One renderer per page, frames of other origins in it (as the renders' browser).
 		'--disable-site-isolation-trials',
 		'--disable-features=IsolateOrigins,site-per-process,Translate,BackForwardCache,IntensiveWakeUpThrottling,LocalNetworkAccessChecks,BlockInsecurePrivateNetworkRequests,PrivateNetworkAccessSendPreflights,PrivateNetworkAccessRespectPreflightResults',
+		// HTML-in-Canvas: effects on text and graphics draw through it (as in the renders' browser).
+		'--enable-features=CanvasDrawElement',
 		'--disk-cache-size=268435456',
 		'--force-color-profile=srgb',
 		// What the full Chrome does with fontconfig's defaults: with it the pictures are those of the renders and of the
@@ -136,8 +139,8 @@ export function shellArgs(o: ShellOptions): string[] {
 
 export type CaptureBrowser = { cdp: CdpBrowser; options: ShellOptions; product: string };
 
-export async function launchShell(o: ShellOptions): Promise<CaptureBrowser> {
-	const cdp = await CdpBrowser.launch(o.executable, shellArgs(o));
+export async function launchShell(o: ShellOptions, nice = 0): Promise<CaptureBrowser> {
+	const cdp = await CdpBrowser.launch(o.executable, shellArgs(o), nice);
 	try {
 		const v: CdpObject = await cdp.send('Browser.getVersion');
 		return { cdp, options: o, product: String(v.product ?? '') };

@@ -28,6 +28,7 @@ const USAGE: CacheUsage = {
 			referencedBytes: 2 * MB,
 			unusedBytes: 10 * MB,
 			maxBytes: null,
+			defaultMaxBytes: null,
 			maxAgeDays: 30,
 			defaultMaxAgeDays: 30,
 			oldestAccess: null,
@@ -36,6 +37,7 @@ const USAGE: CacheUsage = {
 	other: [],
 	settings: {
 		autoClean: true,
+		idleRendering: true,
 		maxTotalBytes: null,
 		maxAgeDays: 30,
 		kinds: {},

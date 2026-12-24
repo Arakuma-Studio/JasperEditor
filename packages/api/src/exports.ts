@@ -212,7 +212,8 @@ export const ExportSettingsSchema = z.object({
 				.optional(),
 		})
 		.optional(),
-	engine: z.enum(['auto', 'native', 'remotion']),
+	/** `gpu` = only the GPU renderer: an export it cannot make is refused. */
+	engine: z.enum(['auto', 'gpu', 'native', 'remotion']),
 	draftUseProxies: z.boolean().optional(),
 	destination: z
 		.discriminatedUnion('type', [
@@ -333,9 +334,9 @@ export type ExportTimings = z.infer<typeof ExportTimingsSchema>;
 export const RenderPlanSchema = z.object({
 	planId: z.string().optional(),
 	documentRevision: z.number().int().optional(),
-	/** `audio` = an audio-only export: the mixdown alone, no picture path. */
+	/** `audio` = an audio-only export: the mixdown alone, no picture path. `gpu` = the GPU renderer. */
 	path: z.union([
-		z.enum(['copy', 'native', 'hybrid', 'remotion', 'browser', 'audio']),
+		z.enum(['copy', 'gpu', 'native', 'hybrid', 'remotion', 'browser', 'audio']),
 		z.string().regex(/^cloud:/),
 	]),
 	segments: z.array(
@@ -371,7 +372,7 @@ export const RenderPlanSchema = z.object({
 	blockers: z.array(
 		z.object({
 			itemId: z.string().optional(),
-			path: z.enum(['copy', 'native', 'hybrid']),
+			path: z.enum(['copy', 'gpu', 'native', 'hybrid']),
 			reason: z.string(),
 		}),
 	),
@@ -398,6 +399,8 @@ export const RenderPlanSchema = z.object({
 			native: z.number().int().min(0),
 			remotion: z.number().int().min(0),
 			spans: z.number().int().min(0),
+			/** Frames the GPU renderer draws (pieces it refuses while they are planned move to another path). */
+			gpu: z.number().int().min(0).optional(),
 		})
 		.optional(),
 	/** Whether stream copy is used, how many frames are copied, and why not. */
@@ -475,9 +478,11 @@ export const ExportResultSchema = z.object({
 	 */
 	remotionOutput: z.enum(['direct', 'intermediate']).optional(),
 	/** The path that produced the file (`hybrid` = native with baked layers; `audio` = audio-only, no picture). */
-	renderPath: z.enum(['copy', 'native', 'hybrid', 'remotion', 'audio']).optional(),
+	renderPath: z.enum(['copy', 'gpu', 'native', 'hybrid', 'remotion', 'audio']).optional(),
 	/** native / hybrid: how the composite ran (decode, composite, segments, overlays). */
 	pipeline: ExportPipelineSchema.optional(),
+	/** Frames copied from segments an earlier export encoded (nothing drawn in them changed since). */
+	reusedFrames: z.number().int().min(0).optional(),
 	/** Where the job's time went, by phase. */
 	timings: ExportTimingsSchema.optional(),
 	/** spec 18 AF-EXP-001: a GIF's rate, size, frame count and loop count as written. */

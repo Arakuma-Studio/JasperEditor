@@ -241,7 +241,12 @@ impl<S: Sink> State<S> {
         info.display_area.right = (a.left + w as i32) as _;
         info.display_area.bottom = (a.top + h as i32) as _;
         // SAFETY: valid in/out structs.
-        self.lib.cuda.check(unsafe { (self.lib.lib.create)(&mut self.decoder, &mut info) }, "cuvidCreateDecoder")?;
+        let r = unsafe { (self.lib.lib.create)(&mut self.decoder, &mut info) };
+        if r != 0 {
+            // Whatever was left there is not a decoder.
+            self.decoder = null_mut();
+        }
+        self.lib.cuda.check(r, "cuvidCreateDecoder")?;
         self.display = (w, h);
         self.format = Some(key);
         self.surfaces = surfaces;

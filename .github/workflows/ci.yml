@@ -63,6 +63,27 @@ jobs:
       - run: native/raster/target/release/jasper-raster --version
       - run: pnpm exec vitest run apps/engine/test/raster.test.ts apps/engine/test/raster-chrome.e2e.test.ts
 
+  render:
+    name: native render
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      EGL_PLATFORM: surfaceless
+      LIBGL_ALWAYS_SOFTWARE: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.19
+          cache: pnpm
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libegl1 libgl1-mesa-dri
+      - run: pnpm install --frozen-lockfile
+      - run: cargo test --release --locked --manifest-path native/render/Cargo.toml
+      - run: pnpm raster:build && pnpm render:build
+      - run: pnpm fixtures
+      - run: pnpm exec vitest run apps/engine/test/gpu-render.test.ts
+
   track:
     name: native trackers
     runs-on: ubuntu-24.04

@@ -1,7 +1,7 @@
 // Studio Reverb: 8×8 feedback-delay-network reverb with a Householder feedback matrix, per-line RT60 gains, one-pole
 // HF damping in each loop, pre-delay, size and dry/wet mix (ported from filmcraft `effects/time.rs` Reverb; Jot &
 // Chaigne 1991 FDN design).
-import { EffectBase } from '../../core/effect.ts';
+import { type AudioKernel, EffectBase } from '../../core/effect.ts';
 import { flush32 } from '../../core/math.ts';
 import { Smoothed } from '../../core/smooth.ts';
 
@@ -79,6 +79,20 @@ export class FdnReverb {
 		const rt = Math.max(this.rt60.value(), 0.01);
 		for (let k = 0; k < FDN; k++)
 			this.gains[k] = 10 ** ((-3 * this.len[k]!.value()) / (rt * this.sampleRate));
+	}
+
+	kernel(): AudioKernel {
+		this.updateGains();
+		return {
+			kind: 'reverb',
+			lengths: this.len.map((l) => l.value()),
+			gains: [...this.gains],
+			capacity: this.lines[0]!.length,
+			preDelay: this.preLen.value(),
+			preCapacity: this.pre.length,
+			damping: this.damp.value(),
+			mix: this.mix.value(),
+		};
 	}
 
 	clear(): void {
@@ -166,5 +180,9 @@ export class StudioReverb extends EffectBase {
 
 	process(ch: readonly Float32Array[], start: number, end: number): void {
 		this.fdn.process(ch, start, end);
+	}
+
+	kernel(): AudioKernel {
+		return this.fdn.kernel();
 	}
 }

@@ -554,6 +554,19 @@ export function pixFmtFor(
 	return HW_H264.find((h) => h.encoder === encoder)?.pixFmt ?? 'yuv420p';
 }
 
+/** NVENC presets by speed; the GPU renderer uses the same (gpu-render/eligible.ts). */
+export const NVENC_PRESETS = {
+	h264_nvenc: { fast: 2, balanced: 3, best: 5 },
+	hevc_nvenc: { fast: 2, balanced: 4, best: 7 },
+} as const;
+
+/** Without a peak the level NVENC picks caps the bitrate of 1080p60 at ≈ 41 (H.264) and 17 Mbit/s (HEVC). */
+function nvencPeak(base: number, p: EncodeParams): string[] {
+	const size = (p.width * p.height * p.fps.num) / p.fps.den / (1920 * 1080 * 60);
+	const peak = Math.min(240, Math.round(base * Math.max(1, size)));
+	return ['-maxrate', `${peak}M`, '-bufsize', `${2 * peak}M`];
+}
+
 /** ffmpeg arguments for a chosen encoder (quality/speed mapped per encoder, D-13). */
 export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: EncodeParams): EncodeArgs {
 	const fps = p.fps.num / p.fps.den;
@@ -607,13 +620,16 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 		case 'h264_nvenc':
 			video.push(
 				'-preset',
-				p.realtime || p.speed === 'fast' ? 'p2' : p.speed === 'best' ? 'p6' : 'p4',
+				`p${NVENC_PRESETS.h264_nvenc[p.realtime ? 'fast' : p.speed]}`,
 				'-rc',
 				'vbr',
 				'-cq',
 				String(Math.max(1, crf)),
 				'-b:v',
 				'0',
+				...nvencPeak(crf < 17 ? 100 : 62, p),
+				// (`-b_ref_mode middle`, as the GPU renderer has it, fails on cards before Turing)
+				...(p.noBFrames ? [] : ['-bf', '3']),
 				'-profile:v',
 				'high',
 				'-g',
@@ -687,13 +703,14 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 		case 'hevc_nvenc':
 			video.push(
 				'-preset',
-				p.realtime || p.speed === 'fast' ? 'p2' : p.speed === 'best' ? 'p6' : 'p4',
+				`p${NVENC_PRESETS.hevc_nvenc[p.realtime ? 'fast' : p.speed]}`,
 				'-rc',
 				'vbr',
 				'-cq',
 				String(Math.max(1, crf + 3)),
 				'-b:v',
 				'0',
+				...nvencPeak(crf + 3 < 20 ? 100 : 40, p),
 				'-profile:v',
 				p.bitDepth && p.bitDepth > 8 ? 'main10' : 'main',
 				'-g',

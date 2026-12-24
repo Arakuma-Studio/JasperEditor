@@ -100,6 +100,24 @@ await build({
 	logLevel: 'warning',
 });
 
+// Planning threads of the GPU renderer, loaded by src/export/gpu-render/plan-pool.ts from `gpu-plan-worker.mjs` next to
+// engine.mjs.
+await build({
+	entryPoints: [join(root, 'src/export/gpu-render/plan-worker.ts')],
+	outfile: join(root, 'dist/gpu-plan-worker.mjs'),
+	bundle: true,
+	platform: 'node',
+	format: 'esm',
+	target: 'node20',
+	sourcemap: false,
+	legalComments: 'none',
+	external: ['@remotion/*', 'remotion', 'esbuild', 'fsevents', '*.node'],
+	banner: {
+		js: "import { createRequire as __jasperCreateRequire } from 'node:module'; const require = __jasperCreateRequire(import.meta.url);",
+	},
+	logLevel: 'warning',
+});
+
 // Spec 14 TC-001: the voice analysis worker threads (frame features off the engine's main thread), loaded by
 // src/voice/pool.ts from `voice-worker.mjs` next to engine.mjs.
 await build({

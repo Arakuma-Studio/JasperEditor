@@ -14,7 +14,8 @@ import {
 	type PlaybackAudioHeader,
 	type SpriteIndex,
 } from '@jasper/api';
-import { needsPlaybackAudio } from '@jasper/project';
+import { type AudioStream, needsPlaybackAudio } from '@jasper/project';
+import { fillPcm } from '../audio/source-pcm.ts';
 import type { Broadcaster } from '../events/broadcaster.ts';
 import type { JobQueue } from '../jobs/queue.ts';
 import { type JobContext, JobError, type JobPriority } from '../jobs/types.ts';
@@ -337,6 +338,7 @@ export class DerivativeService {
 		if (!r) throw new JobError('ASSET_NOT_FOUND', `Unknown media ${input.mediaKey}`, false);
 		const p = this.paths(r.fingerprint, input.kind, r);
 		const dk = this.dedupeKey(r, input.kind);
+		let made: string | null = null;
 		if (!(await exists(p.main))) {
 			const src = await this.deps.registry.resolvePath(r.mediaKey);
 			if (!src) throw new JobError('ASSET_NOT_FOUND', `Media ${r.originalName} is offline`, true);
@@ -360,6 +362,7 @@ export class DerivativeService {
 						await this.playbackAudio(ctx, r, src, p);
 						break;
 				}
+				made = src;
 			} catch (e) {
 				if (!ctx.signal.aborted) this.failures.set(dk, (e as Error).message.slice(0, 500));
 				throw e;
@@ -368,6 +371,17 @@ export class DerivativeService {
 		this.failures.delete(dk);
 		const url = this.url(r.mediaKey, input.kind);
 		this.deps.broadcaster.publish('derivative.ready', { mediaKey: r.mediaKey, kind: input.kind, url });
+		if (input.kind === 'peaks' && made) {
+			// (the waveform is shown already; the first export then finds the audio decoded)
+			const streams = r.probe.streams.filter((s): s is AudioStream => s.type === 'audio');
+			await fillPcm(
+				this.deps.ff,
+				{ path: made, container: r.container },
+				streams,
+				r.durationSec ?? 0,
+				ctx.signal,
+			);
+		}
 		return { mediaKey: r.mediaKey, kind: input.kind, url };
 	}
 

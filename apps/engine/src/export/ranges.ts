@@ -67,7 +67,7 @@ export function joinRefusal(settings: ExportSettings, first: PlannedExport): str
 	return null;
 }
 
-const PATH_RANK: Record<string, number> = { copy: 0, audio: 0, native: 1, hybrid: 2, remotion: 3 };
+const PATH_RANK: Record<string, number> = { copy: 0, audio: 0, gpu: 1, native: 2, hybrid: 3, remotion: 4 };
 
 /** First of each identical item (by key), in order. */
 function unique<T>(items: readonly T[], key: (x: T) => string): T[] {
@@ -96,7 +96,7 @@ export function joinPlans(
 	const durationSec = (frames * fps.den) / fps.num;
 	const path = parts
 		.map((p) => p.plan.path)
-		.reduce((a, b) => ((PATH_RANK[b] ?? 3) > (PATH_RANK[a] ?? 3) ? b : a));
+		.reduce((a, b) => ((PATH_RANK[b] ?? 4) > (PATH_RANK[a] ?? 4) ? b : a));
 	const warnings = unique(
 		parts.flatMap((p) => p.plan.warnings.filter((w) => !w.code.startsWith('W_SOUND_'))),
 		(w) => `${w.code}\u0000${w.message}`,

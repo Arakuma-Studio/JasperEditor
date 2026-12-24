@@ -27,6 +27,7 @@ import {
 	type JobSubmit,
 	NON_RETRYABLE_CODES,
 	type ProgressExtra,
+	SERIAL_JOB_GROUPS,
 } from './types.ts';
 
 const LANE_RANK: Record<EngineJob['priority'], number> = { interactive: 0, user: 1, background: 2 };
@@ -54,6 +55,7 @@ type Entry = {
 	settled: Promise<void> | null;
 	/** Interrupted artifact job already re-queued after a restart. */
 	requeued: boolean;
+	transient: boolean;
 };
 
 type JobQueueOptions = {
@@ -250,6 +252,7 @@ export class JobQueue {
 		};
 		const minSlots = Math.max(0, Math.min(job.cpuSlots, spec.minSlots ?? job.cpuSlots));
 		const entry = this.makeEntry(job, spec.input, minSlots);
+		entry.transient = !!spec.transient;
 		this.addEntry(entry);
 		if (job.dedupeKey) this.dedupe.set(job.dedupeKey, job.id);
 		this.journal(entry);
@@ -359,6 +362,14 @@ export class JobQueue {
 		return this.submit({ ...this.specOf(j), input: e.input });
 	}
 
+	/** A job somebody waits for (not of the background lane) is queued or running, here or in another scheduler. */
+	get foreground(): boolean {
+		const waitedFor = (j: EngineJob) => j.priority !== 'background' && !TERMINAL_JOB_STATES.has(j.state);
+		for (const e of this.entries.values()) if (waitedFor(e.job)) return true;
+		for (const src of this.external) if (src.list().some(waitedFor)) return true;
+		return false;
+	}
+
 	/** Slots currently granted to running jobs. */
 	get usedSlots(): number {
 		let n = 0;
@@ -378,6 +389,12 @@ export class JobQueue {
 			[...this.entries.values()].some(
 				(e) => e.job.kind === 'export' && (e.job.state === 'running' || e.job.state === 'cancelling'),
 			);
+		const busyGroups = new Set<string>();
+		for (const e of this.entries.values())
+			if (e.job.state === 'running' || e.job.state === 'cancelling') {
+				const g = SERIAL_JOB_GROUPS[e.job.kind];
+				if (g) busyGroups.add(g);
+			}
 		let used = this.usedSlots;
 		let besideExport =
 			pauseBg &&
@@ -387,6 +404,8 @@ export class JobQueue {
 					(RUNS_DURING_EXPORT.has(e.job.kind) && e.granted > 0),
 			);
 		for (const e of queued) {
+			const group = SERIAL_JOB_GROUPS[e.job.kind];
+			if (group && busyGroups.has(group)) continue;
 			const aside = pauseBg && e.job.priority === 'background';
 			if (aside && !(besideExport && RUNS_DURING_EXPORT.has(e.job.kind))) continue;
 			if (!this.runners.has(e.job.kind)) continue;
@@ -400,6 +419,7 @@ export class JobQueue {
 			else continue;
 			if (aside) besideExport = false;
 			used += grant;
+			if (group) busyGroups.add(group);
 			this.launch(e, grant);
 		}
 	}
@@ -582,6 +602,10 @@ export class JobQueue {
 			b.publish('job.updated', snap, e.job.projectId);
 			b.publish('job.finished', snap, e.job.projectId);
 		}
+		if (e.transient && state === 'cancelled') {
+			this.entries.delete(e.job.id);
+			this.unindexEntry(e);
+		}
 		const waiters = e.waiters.splice(0);
 		for (const w of waiters) w(structuredClone(e.job));
 		this.pump();
@@ -589,7 +613,7 @@ export class JobQueue {
 
 	private journal(e: Entry): void {
 		const path = this.opts.journalPath;
-		if (!path) return;
+		if (!path || e.transient) return;
 		try {
 			mkdirSync(dirname(path), { recursive: true });
 			appendFileSync(path, `${JSON.stringify(this.record(e))}\n`);
@@ -672,6 +696,7 @@ export class JobQueue {
 		try {
 			mkdirSync(dirname(path), { recursive: true });
 			const lines = [...this.entries.values()]
+				.filter((e) => !e.transient)
 				.sort((a, b) => a.seq - b.seq)
 				.map((e) => JSON.stringify(this.record(e)));
 			writeFileSync(path, lines.length ? `${lines.join('\n')}\n` : '');
@@ -731,6 +756,7 @@ export class JobQueue {
 			waiters: [],
 			settled: null,
 			requeued: false,
+			transient: false,
 		};
 	}
 

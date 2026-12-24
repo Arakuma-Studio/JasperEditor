@@ -11,15 +11,15 @@ export default async function exportsRoutes(app: FastifyInstance): Promise<void>
 	app.post(
 		'/api/exports/plan',
 		guarded(async (req) => {
-			const body = parseOr400(ExportPlanRequestSchema, req.body);
-			return (await exports.plan(body)).plan;
+			const body = await exports.documents.parse(ExportPlanRequestSchema, req.body);
+			return (await exports.planOnce(body)).plan;
 		}),
 	);
 
 	app.post(
 		'/api/exports',
 		guarded(async (req, reply) => {
-			const body = parseOr400(ExportStartRequestSchema, req.body);
+			const body = await exports.documents.parse(ExportStartRequestSchema, req.body);
 			return reply.code(202).send(await exports.start(body));
 		}),
 	);

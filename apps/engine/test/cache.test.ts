@@ -1,5 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	truncateSync,
+	utimesSync,
+	writeFileSync,
+} from 'node:fs';
 import { rename, watch as watchDirectory } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { CacheGcReport, CacheUsage, MediaStatus } from '@jasper/api';
@@ -313,6 +322,45 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 		});
 		r = await clean('auto');
 		expect([existsSync(w1), existsSync(w2), existsSync(w3)]).toEqual([false, true, true]);
+		// Encoded export segments have a limit of their own; the entry is the segment's directory.
+		const segment = (n: string, ageDays: number) => {
+			const dir = p('cache', 'export-segments', n.repeat(40));
+			put(join(dir, 'meta.json'), 10, ageDays * DAY);
+			return put(join(dir, 'picture.mp4'), 1000, ageDays * DAY);
+		};
+		const s1 = segment('6', 3);
+		const s2 = segment('7', 1);
+		cache.touch(s1); // copied into an export just now
+		await app.inject({
+			method: 'PUT',
+			url: '/api/cache/settings',
+			headers: JSON_H,
+			payload: {
+				autoClean: false,
+				maxTotalBytes: null,
+				maxAgeDays: null,
+				kinds: { 'export-segments': { maxBytes: 1500 } },
+			},
+		});
+		await clean('auto');
+		expect([existsSync(s1), existsSync(s2)]).toEqual([true, false]);
+		// Decoded audio has a limit of its own (8 GB) without any setting.
+		const pcm = (n: string, ageDays: number) => {
+			const file = put(p('cache', 'audio-pcm', n.repeat(40), '0.f32'), 0);
+			truncateSync(file, 5 * 1024 ** 3);
+			age(file, ageDays * DAY);
+			age(join(file, '..'), ageDays * DAY);
+			return file;
+		};
+		await app.inject({
+			method: 'PUT',
+			url: '/api/cache/settings',
+			headers: JSON_H,
+			payload: { autoClean: false, maxTotalBytes: 1024 ** 4, maxAgeDays: null, kinds: {} },
+		});
+		const [pcm1, pcm2] = [pcm('6', 2), pcm('7', 1)];
+		await clean('auto');
+		expect([existsSync(pcm1), existsSync(pcm2)]).toEqual([false, true]);
 		// A total budget below what saved projects reference: unused entries go first (oldest first), the
 		// referenced ones stay even though the cache is still over budget.
 		const d = docWithMedia(41);

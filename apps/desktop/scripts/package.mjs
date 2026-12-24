@@ -74,6 +74,7 @@ for (const f of [
 	'jasper-camtrack.mjs',
 	'sound-worker.mjs',
 	'sd-measure-worker.mjs',
+	'gpu-plan-worker.mjs',
 	'voice-worker.mjs',
 	'dejudder-worker.mjs',
 	'vidstab.wasm',
@@ -191,6 +192,8 @@ mkdirSync(binDir, { recursive: true });
 for (const [name, without] of [
 	['mg', 'motion graphics fall back to Remotion'],
 	['raster', 'text and shapes are drawn in the browser'],
+	['audio', 'sound is mixed by the slower JavaScript engine'],
+	['render', 'exports are composited by FFmpeg'],
 	['track', 'tracking and picture analyses run in JavaScript, many times slower'],
 ]) {
 	const exe = `jasper-${name}${platform === 'win32' ? '.exe' : ''}`;

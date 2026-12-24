@@ -2,7 +2,7 @@
 //   node --import tsx scripts/perf/x100/native-range.ts <project.jasper> <sequenceId> --out <video file | folder>
 //       --raster <jasper-raster> --fonts <copy of the font library folder> [--raster-cache <folder>]
 //       [--browser <chrome-headless-shell> --bundles <folder> --captures <folder>]
-//       (--frames 0,41,53 | --from A --to B) [--stills] [--preset 4] [--cq 18] [--codec h264] > range.bin
+//       (--frames 0,41,53 | --from A --to B) [--stills] [--cuts 120,360] [--scale 0.5] [--preset 4] [--cq 18] [--codec h264] [--encoder '{"bFrames":3}'] > range.bin
 //   jasper-render render [--lenient 1] < range.bin
 // Text is drawn by jasper-raster. Compositions are captured by the browser of `--browser` into `--captures <folder>`, from
 // bundles in `--bundles <folder>`; without these, and for what neither can draw, a picture is requested and never given:
@@ -103,7 +103,7 @@ const facts = (id: string): VideoFacts | null => {
 const list = text('--frames')?.split(',').map(Number);
 const start = list ? Math.min(...list) : num('--from', doc.range.start);
 const end = list ? Math.max(...list) + 1 : num('--to', doc.range.end);
-const range = prepareRange(doc, { start, end, facts, bakes });
+const range = prepareRange(doc, { start, end, facts, bakes, scale: num('--scale', 1) });
 
 // Not `writeSync`: a full pipe refuses it, and the captures need the event loop.
 const write = (b: Uint8Array) => void process.stdout.write(Buffer.from(b));
@@ -113,7 +113,12 @@ const media = Object.fromEntries(
 		return l?.type === 'path' ? [[(m as MediaAsset).id, l.path]] : [];
 	}),
 );
-const encoder = { codec: text('--codec') ?? 'h264', preset: num('--preset', 4), cq: num('--cq', 18) };
+const encoder = {
+	codec: text('--codec') ?? 'h264',
+	preset: num('--preset', 4),
+	cq: num('--cq', 18),
+	...JSON.parse(text('--encoder') ?? '{}'),
+};
 const cache = text('--raster-cache');
 const chunk = (kind: number, json: unknown) => {
 	const b = new TextEncoder().encode(JSON.stringify(json));
@@ -124,6 +129,7 @@ const chunk = (kind: number, json: unknown) => {
 chunk(16, {
 	output,
 	stills: rest.includes('--stills'),
+	...(text('--cuts') ? { cuts: text('--cuts')!.split(',').map(Number) } : {}),
 	encoder,
 	media,
 	raster: { binary, fonts: drawn.fonts, ...(cache ? { cache } : {}) },

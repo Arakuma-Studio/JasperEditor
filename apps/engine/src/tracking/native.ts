@@ -2,9 +2,8 @@
 // its results as NDJSON and is killed with the job. Without the binary (`JASPER_TRACK=off`, no cargo build) the
 // callers run their JavaScript / OpenCV.js versions, which give the same results within the tolerances of
 // docs/wp-notes/tracking.md.
-import { ENV } from '@jasper/config';
 import { type JobContext, JobError } from '../jobs/types.ts';
-import { type NativeResolution, resolveNativeBinary } from '../tools/native-binary.ts';
+import { resolveNativeBinary } from '../tools/native-binary.ts';
 import { runTool, spawnTool, ToolError } from '../tools/process.ts';
 
 /** The job format this engine speaks (`PROTOCOL` in native/track/src/main.rs). */
@@ -12,12 +11,9 @@ const PROTOCOL = 1;
 
 const checked = new Map<string, Promise<string | null>>();
 
-const resolveTrackBinary = (): NativeResolution =>
-	resolveNativeBinary({ name: 'jasper-track', crate: 'track', env: ENV.TRACK, build: 'pnpm track:build' });
-
 /** The binary to use, or null when there is none or it is of another version than the engine. */
 export function nativeTracker(): Promise<string | null> {
-	const bin = resolveTrackBinary().path;
+	const bin = resolveNativeBinary('track').path;
 	if (!bin) return Promise.resolve(null);
 	let ok = checked.get(bin);
 	if (!ok) {

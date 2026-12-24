@@ -1,13 +1,18 @@
 // Fast capture of web content (docs/wp-notes/web-capture.md): what does not need a browser. The pages are in
 // web-capture-pages.test.ts.
-import { appendFile, readFile, truncate, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { appendFile, mkdtemp, readdir, readFile, truncate, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { deflateSync } from 'node:zlib';
 import fc from 'fast-check';
 import { afterAll, describe, expect, it } from 'vitest';
+import { writeStoredZip } from '../src/imports/zip.ts';
+import { JobQueue } from '../src/jobs/queue.ts';
 import { CborSplitter, type CdpValue, decodeCbor, encodeCbor } from '../src/web-capture/cdp.ts';
 import { PicturePacker } from '../src/web-capture/pack.ts';
 import { normaliseSpans } from '../src/web-capture/service.ts';
+import { findHeadlessShell } from '../src/web-capture/shell.ts';
+import { ShellDownload } from '../src/web-capture/shell-download.ts';
 import { decodeIndex, encodeIndex, FrameStore, NO_PICTURE } from '../src/web-capture/store.ts';
 import { tempAppdir } from './helpers.ts';
 
@@ -184,6 +189,67 @@ describe('the frame store', () => {
 		);
 		await writeFile(join(dir, 'index.bin'), good.subarray(0, good.length - 1));
 		expect(await FrameStore.load(dir)).toBeNull();
+	});
+});
+
+describe.skipIf(process.platform === 'win32')('the download of the capture browser', () => {
+	const offer = async (script: string, damaged = false) => {
+		const home = await mkdtemp(join(tempAppdir(), 'shell-'));
+		const zip = writeStoredZip([{ name: 'shell/chrome-headless-shell', data: Buffer.from(script) }]);
+		await writeFile(join(home, 'build.zip'), zip);
+		const sha256 = createHash('sha256').update(zip).digest('hex');
+		const start = () => {
+			const queue = new JobQueue({ journalPath: null, tmpDir: join(home, 'tmp'), totalSlots: 1 });
+			const download = new ShellDownload({
+				dir: join(home, 'browsers'),
+				tmpDir: join(home, 'tmp'),
+				queue,
+				allowed: async () => true,
+				onChange: () => undefined,
+				build: {
+					version: '1.2.3',
+					url: join(home, 'build.zip'),
+					sha256: damaged ? '0'.repeat(64) : sha256,
+					sizeBytes: zip.length,
+				},
+			});
+			queue.start();
+			const jobs = async () => {
+				await download.want();
+				return Promise.all(queue.list().map((j) => queue.wait(j.id)));
+			};
+			return { download, jobs };
+		};
+		return { home, start };
+	};
+
+	it('puts a verified browser where captures look, once', async () => {
+		const { home, start } = await offer('#!/bin/sh\necho 1.2.3\n');
+		const { jobs } = start();
+		expect(findHeadlessShell([join(home, 'browsers')])).toBeNull();
+		expect(await jobs()).toMatchObject([{ state: 'succeeded' }]);
+		expect(findHeadlessShell([join(home, 'browsers')])).toBe(
+			join(home, 'browsers/1.2.3/shell/chrome-headless-shell'),
+		);
+		expect(await readdir(join(home, 'browsers'))).toEqual(['1.2.3']);
+	});
+
+	it.each([
+		{ what: 'a damaged download', script: '#!/bin/sh\n', damaged: true, later: 1 },
+		{ what: 'a browser that does not start here', script: '#!/bin/sh\nexit 127\n', damaged: false, later: 0 },
+	])('installs nothing from $what and says so', async ({ script, damaged, later }) => {
+		const { home, start } = await offer(script, damaged);
+		const first = start();
+		expect(await first.jobs()).toMatchObject([{ state: 'failed' }]);
+		// The next capture does not ask again at once.
+		expect(await first.jobs()).toHaveLength(1);
+		expect(first.download.state({ controlled: false })).toMatchObject({
+			state: 'needs-browser-download',
+			message: expect.any(String),
+		});
+		expect(findHeadlessShell([join(home, 'browsers')])).toBeNull();
+		// After a restart: again, unless this computer cannot run it.
+		expect(await start().jobs()).toHaveLength(later);
 	});
 });
 

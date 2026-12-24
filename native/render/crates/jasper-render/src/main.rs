@@ -66,7 +66,7 @@ fn run(a: &[String]) -> Result<serde_json::Value> {
             hello["version"] = env!("CARGO_PKG_VERSION").into();
             let input = &mut std::io::BufReader::with_capacity(1 << 20, std::io::stdin());
             serve::serve(input, Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout())), &options(&rest)?, workers as usize, std::time::Duration::from_secs(idle.into()), &hello)?;
-            std::process::exit(0);
+            serve::quit();
         }
         (Some("probe"), _) => Ok(probe()),
         (Some("compile"), _) => compile(if a.get(1).is_some_and(|d| d == "software") { Device::Software } else { Device::Any }),
@@ -134,7 +134,11 @@ fn probe() -> serde_json::Value {
         Err(e) => Err(e.clone()),
     };
     let gl = |d| text(Context::new(d).map(|c| format!("{} | {}", c.renderer, c.version)));
+    let memory = c.as_ref().ok().and_then(|c| c.memory().ok());
+    let largest = |codec| c.as_ref().ok().and_then(|c| nvenc::Nvenc::open(c).ok()?.largest(codec).ok()).map(|(w, h)| serde_json::json!({ "maxWidth": w, "maxHeight": h, "minWidth": nvenc::SMALLEST.0, "minHeight": nvenc::SMALLEST.1 }));
     serde_json::json!({
+        "gpuMemory": memory.map(|(free, total)| serde_json::json!({ "free": free, "total": total })),
+        "encoders": { "h264": largest(jasper_render::demux::Codec::H264), "hevc": largest(jasper_render::demux::Codec::Hevc) },
         "cuda": text(with(&|_| Ok(()))),
         "nvdec": text(with(&|c| nvdec::Nvdec::open(c).map(|_| ()))),
         "nvenc": text(with(&|c| nvenc::Nvenc::open(c).map(|_| ()))),

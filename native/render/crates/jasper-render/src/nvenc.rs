@@ -45,8 +45,8 @@ const PRESETS: [GUID; 7] = [
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub codec: String,
-    /// 1 (fastest) to 7 (best).
-    pub preset: u32,
+    /// 1 (fastest) to 7 (best). Absent: 3 with three B-frames for H.264, 4 for HEVC, the best sizes for their speed.
+    pub preset: Option<u32>,
     /// Constant quality 1..51.
     pub cq: f32,
     pub gop: u32,
@@ -60,15 +60,29 @@ pub struct Settings {
     pub temporal_aq: Option<bool>,
     pub lookahead: Option<u32>,
     pub b_ref: Option<bool>,
+    /// Peak bit rate. Absent = one that the quality does not reach. (Left to NVENC, the level would decide: 1080p60 HEVC
+    /// stops at about 17 Mbit/s and H.264 at about 41, whatever the quality asked.)
+    pub max_mbps: Option<f32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { codec: "h264".into(), preset: 4, cq: 18.0, gop: 120, b_frames: None, qp: None, aq: None, temporal_aq: None, lookahead: None, b_ref: None }
+        Self { codec: "h264".into(), preset: None, cq: 18.0, gop: 120, b_frames: None, qp: None, aq: None, temporal_aq: None, lookahead: None, b_ref: None, max_mbps: None }
     }
 }
 
 impl Settings {
+    /// The peak in bits per second. 1080p60 H.264 stays in level 4.2 and HEVC in level 4.1 (high tier) unless the quality is
+    /// so high that it needs more.
+    fn peak(&self, codec: Codec, size: (u32, u32), fps: (u32, u32)) -> u32 {
+        let auto = || {
+            let base = if codec == Codec::H264 { if self.cq < 17.0 { 100.0 } else { 62.0 } } else if self.cq < 20.0 { 100.0 } else { 40.0 };
+            let pixels = f64::from(size.0) * f64::from(size.1) * f64::from(fps.0) / f64::from(fps.1);
+            (base * (pixels / (1920.0 * 1080.0 * 60.0)).max(1.0)).min(240.0)
+        };
+        (self.max_mbps.map_or_else(auto, |m| f64::from(m.clamp(0.1, 800.0))) * 1e6) as u32
+    }
+
     pub fn codec(&self) -> Result<Codec> {
         match self.codec.as_str() {
             "h264" => Ok(Codec::H264),
@@ -122,6 +136,8 @@ struct Session {
     shared: Mutex<Shared>,
     wake: Condvar,
     stream: Stream,
+    /// The driver is given this address, not the value.
+    raw_stream: Box<CUstream>,
 }
 // SAFETY: NVENC allows one thread to submit and another to lock bitstreams; the raw pointers are only used so.
 unsafe impl Send for Session {}
@@ -141,13 +157,26 @@ pub struct Encoder {
     pub about: String,
 }
 
+/// Of both codecs.
+pub const SMALLEST: (u32, u32) = (160, 64);
+
 /// Pictures in flight: enough for the engine to work through while the renderer waits for something else (at least the
 /// first number, and as many as fit the bytes up to the second).
 const INPUTS: (usize, usize) = (24, 64);
 const INPUT_BYTES: usize = 256 << 20;
+/// With less than a batch of the renderer it would wait for itself.
+const FEWEST_INPUTS: usize = 16;
 
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+macro_rules! nv {
+    ($s:expr, $enc:expr, $f:ident ( $($a:expr),* )) => {{
+        // SAFETY: function table filled by the driver, arguments are valid for the call.
+        let r = match $s.f.$f { Some(f) => unsafe { f($enc, $($a),*) }, None => 22 };
+        if r == 0 { Ok(()) } else { Err(nv_error($s, $enc, stringify!($f), r)) }
+    }};
 }
 
 impl Nvenc {
@@ -168,14 +197,32 @@ impl Nvenc {
         }
         Ok(Arc::new(Self { f, cuda: cuda.clone(), _lib: lib }))
     }
-}
 
-macro_rules! nv {
-    ($s:expr, $enc:expr, $f:ident ( $($a:expr),* )) => {{
-        // SAFETY: function table filled by the driver, arguments are valid for the call.
-        let r = match $s.f.$f { Some(f) => unsafe { f($enc, $($a),*) }, None => 22 };
-        if r == 0 { Ok(()) } else { Err(nv_error($s, $enc, stringify!($f), r)) }
-    }};
+    fn session(&self) -> Result<*mut c_void> {
+        self.cuda.bind()?;
+        let mut open = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS { version: ver(1), deviceType: NV_ENC_DEVICE_TYPE_CUDA, device: self.cuda.raw_ctx().cast(), apiVersion: NVENCAPI_VERSION, ..Default::default() };
+        let mut enc = null_mut();
+        // SAFETY: valid struct and out pointer.
+        let r = match self.f.nvEncOpenEncodeSessionEx { Some(f) => unsafe { f(&mut open, &mut enc) }, None => 22 };
+        if r != 0 {
+            return Err(nv_error(self, null_mut(), "nvEncOpenEncodeSessionEx", r));
+        }
+        Ok(enc)
+    }
+
+    /// The largest picture this card encodes: width and height.
+    pub fn largest(&self, codec: Codec) -> Result<(u32, u32)> {
+        let enc = self.session()?;
+        let guid = if codec == Codec::H264 { H264_GUID } else { HEVC_GUID };
+        let cap = |c| {
+            let mut p = NV_ENC_CAPS_PARAM { version: ver(1), capsToQuery: c, ..Default::default() };
+            let mut v = 0;
+            nv!(self, enc, nvEncGetEncodeCaps(guid, &mut p, &mut v)).map(|()| v.clamp(0, 8192) as u32)
+        };
+        let r = cap(NV_ENC_CAPS_WIDTH_MAX).and_then(|w| Ok((w, cap(NV_ENC_CAPS_HEIGHT_MAX)?)));
+        nv!(self, enc, nvEncDestroyEncoder())?;
+        r
+    }
 }
 
 fn nv_error(nv: &Nvenc, enc: *mut c_void, what: &str, r: u32) -> Error {
@@ -198,20 +245,19 @@ impl Encoder {
     /// Opens a session. `on_packet` runs on the encoder's own thread, in decode order.
     pub fn new(nv: &Arc<Nvenc>, width: u32, height: u32, fps: (u32, u32), set: &Settings, mut on_packet: impl FnMut(Packet) -> Result<()> + Send + 'static) -> Result<Self> {
         let codec = set.codec()?;
-        if !(1..=7).contains(&set.preset) || !(set.cq > 0.0 && set.cq <= 51.0) || set.gop == 0 || set.qp.is_some_and(|q| q > 51) || set.b_frames.is_some_and(|b| b > 4) || set.aq.is_some_and(|a| a > 15) || set.lookahead.is_some_and(|l| l > 32) {
+        let (preset, b_frames, b_ref) = match (set.preset, codec) {
+            (None, Codec::H264) => (3, set.b_frames.or(Some(3)), set.b_ref.or(Some(true))),
+            (p, _) => (p.unwrap_or(4), set.b_frames, set.b_ref),
+        };
+        if !(1..=7).contains(&preset) || !(set.cq > 0.0 && set.cq <= 51.0) || set.gop == 0 || set.qp.is_some_and(|q| q > 51) || set.b_frames.is_some_and(|b| b > 4) || set.aq.is_some_and(|a| a > 15) || set.lookahead.is_some_and(|l| l > 32) {
             return Err(Error::new("E_JOB_INVALID", "encoder settings out of range"));
         }
-        if width < 160 || height < 64 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || fps.0 == 0 || fps.1 == 0 {
+        if width < SMALLEST.0 || height < SMALLEST.1 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || fps.0 == 0 || fps.1 == 0 {
             return Err(Error::new("E_JOB_INVALID", format!("cannot encode {width}x{height}")));
         }
         nv.cuda.bind()?;
-        let mut open = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS { version: ver(1), deviceType: NV_ENC_DEVICE_TYPE_CUDA, device: nv.cuda.raw_ctx().cast(), apiVersion: NVENCAPI_VERSION, ..Default::default() };
-        let mut enc = null_mut();
-        // SAFETY: valid struct and out pointer.
-        let r = match nv.f.nvEncOpenEncodeSessionEx { Some(f) => unsafe { f(&mut open, &mut enc) }, None => 22 };
-        if r != 0 {
-            return Err(nv_error(nv, null_mut(), "nvEncOpenEncodeSessionEx", r));
-        }
+        let stream = nv.cuda.stream()?;
+        let enc = nv.session()?;
         // From here the session is destroyed by Session::drop.
         let mut s = Session {
             nv: nv.clone(),
@@ -221,10 +267,11 @@ impl Encoder {
             held: 0,
             shared: Mutex::new(Shared { free_in: vec![], free_out: VecDeque::new(), pending: VecDeque::new(), ready: VecDeque::new(), done: false, error: None }),
             wake: Condvar::new(),
-            stream: nv.cuda.stream()?,
+            stream,
+            raw_stream: Box::new(null_mut()),
         };
         let guid = if codec == Codec::H264 { H264_GUID } else { HEVC_GUID };
-        let preset = PRESETS[set.preset as usize - 1];
+        let preset = PRESETS[preset as usize - 1];
         let mut pc: Box<NV_ENC_PRESET_CONFIG> = Box::new(zeroed());
         pc.version = ver(4) | HIGH;
         pc.presetCfg.version = ver(8) | HIGH;
@@ -233,10 +280,10 @@ impl Encoder {
         cfg.version = ver(8) | HIGH;
         cfg.profileGUID = if codec == Codec::H264 { H264_HIGH_GUID } else { HEVC_MAIN_GUID };
         cfg.gopLength = set.gop;
-        if let Some(b) = set.b_frames {
+        if let Some(b) = b_frames {
             cfg.frameIntervalP = b as i32 + 1;
         }
-        let b_ref = if set.b_ref == Some(true) { NV_ENC_BFRAME_REF_MODE_MIDDLE } else { NV_ENC_BFRAME_REF_MODE_DISABLED };
+        let b_ref = b_ref.map(|b| if b { NV_ENC_BFRAME_REF_MODE_MIDDLE } else { NV_ENC_BFRAME_REF_MODE_DISABLED });
         let rc = &mut cfg.rcParams;
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         if let Some(a) = set.aq {
@@ -262,8 +309,8 @@ impl Encoder {
             rc.targetQuality = (q >> 8) as u8;
             rc.targetQualityLSB = (q & 255) as u8;
             rc.averageBitRate = 0;
-            rc.maxBitRate = 0;
-            rc.vbvBufferSize = 0;
+            rc.maxBitRate = set.peak(codec, (width, height), fps);
+            rc.vbvBufferSize = rc.maxBitRate.saturating_mul(2);
         }
         let vui = NV_ENC_CONFIG_H264_VUI_PARAMETERS {
             videoSignalTypePresentFlag: 1,
@@ -272,6 +319,8 @@ impl Encoder {
             colourPrimaries: NV_ENC_VUI_COLOR_PRIMARIES_BT709,
             transferCharacteristics: NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
             colourMatrix: NV_ENC_VUI_MATRIX_COEFFS_BT709,
+            // Tells the reorder depth: without it ffmpeg decodes the start of every file to guess it.
+            bitstreamRestrictionFlag: 1,
             ..Default::default()
         };
         // SAFETY: the union member that matches the codec GUID.
@@ -287,8 +336,8 @@ impl Encoder {
                 c.chromaFormatIDC = 1;
                 (c.maxNumRefFrames, c.numRefL0, c.numRefL1) = (0, 0, 0); // chosen by the driver
                 c.h264VUIParameters = vui;
-                if set.b_ref.is_some() {
-                    c.useBFramesAsRef = b_ref;
+                if let Some(b) = b_ref {
+                    c.useBFramesAsRef = b;
                 }
             } else {
                 let c = &mut cfg.encodeCodecConfig.hevcConfig;
@@ -300,8 +349,8 @@ impl Encoder {
                 c.sliceModeData = 1;
                 (c.maxNumRefFramesInDPB, c.numRefL0, c.numRefL1) = (0, 0, 0);
                 c.hevcVUIParameters = vui;
-                if set.b_ref.is_some() {
-                    c.useBFramesAsRef = b_ref;
+                if let Some(b) = b_ref {
+                    c.useBFramesAsRef = b;
                 }
             }
         }
@@ -319,8 +368,8 @@ impl Encoder {
         init.encodeConfig = cfg;
         init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
         nv!(nv, enc, nvEncInitializeEncoder(&mut *init))?;
-        let mut raw = s.stream.raw;
-        let p: NV_ENC_CUSTREAM_PTR = (&raw mut raw).cast();
+        *s.raw_stream = s.stream.raw;
+        let p: NV_ENC_CUSTREAM_PTR = (&raw mut *s.raw_stream).cast();
         nv!(nv, enc, nvEncSetIOCudaStreams(p, p))?;
 
         // The engine keeps the look-ahead and the B-frame group before it gives the first packet back.
@@ -328,7 +377,12 @@ impl Encoder {
         s.held = held;
         let inputs = (INPUT_BYTES / (width as usize * height as usize * 3 / 2)).clamp(INPUTS.0, INPUTS.1);
         for i in 0..inputs + held {
-            let buffer = nv.cuda.alloc_pitch(width as usize, height as usize * 3 / 2)?;
+            let buffer = match nv.cuda.alloc_pitch(width as usize, height as usize * 3 / 2) {
+                Ok(b) => b,
+                // Fewer than wished for: enough for a batch of the renderer and what the engine holds back.
+                Err(e) if e.code == "E_GPU_MEMORY" && i >= FEWEST_INPUTS + held => break,
+                Err(e) => return Err(e),
+            };
             let mut r = NV_ENC_REGISTER_RESOURCE { version: ver(4), resourceType: NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, width, height, pitch: buffer.pitch as u32, resourceToRegister: buffer.ptr as *mut c_void, bufferFormat: NV_ENC_BUFFER_FORMAT_NV12, bufferUsage: NV_ENC_INPUT_IMAGE, ..Default::default() };
             nv!(nv, enc, nvEncRegisterResource(&mut r))?;
             s.inputs.push(Mutex::new(Input { buffer, registered: r.registeredResource, mapped: null_mut(), ts: 0 }));
@@ -438,31 +492,31 @@ impl Encoder {
 
     /// Encodes everything still held back and waits until the last packet was delivered.
     pub fn finish(mut self) -> Result<()> {
-        let mut pic: Box<NV_ENC_PIC_PARAMS> = Box::new(zeroed());
-        pic.version = ver(6) | HIGH;
-        pic.encodePicFlags = NV_ENC_PIC_FLAG_EOS as u32;
-        let r = if self.submitted > 0 { nv!(&self.s.nv, self.s.enc, nvEncEncodePicture(&mut *pic)) } else { Ok(()) };
-        self.stop(r.is_ok());
-        r?;
+        self.stop()?;
         match lock(&self.s.shared).error.take() {
             Some(e) => Err(e),
             None => Ok(()),
         }
     }
 
-    fn stop(&mut self, drain: bool) {
+    /// Ends the stream and takes every packet: the driver crashes when a session with pictures in flight is destroyed.
+    fn stop(&mut self) -> Result<()> {
+        let Some(t) = self.thread.take() else { return Ok(()) };
+        let mut pic: Box<NV_ENC_PIC_PARAMS> = Box::new(zeroed());
+        pic.version = ver(6) | HIGH;
+        pic.encodePicFlags = NV_ENC_PIC_FLAG_EOS as u32;
+        let r = if self.submitted > 0 { nv!(&self.s.nv, self.s.enc, nvEncEncodePicture(&mut *pic)) } else { Ok(()) };
         {
             let mut sh = lock(&self.s.shared);
-            if drain {
+            if r.is_ok() {
                 let Shared { pending, ready, .. } = &mut *sh;
                 ready.append(pending);
             }
             sh.done = true;
         }
         self.s.wake.notify_all();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        let _ = t.join();
+        r
     }
 }
 
@@ -473,7 +527,11 @@ fn codec_b_ref(cfg: &NV_ENC_CONFIG, codec: Codec) -> bool {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        self.stop(false);
+        // Dropped before `finish`: nobody wants the rest.
+        if self.thread.is_some() {
+            lock(&self.s.shared).error.get_or_insert_with(|| Error::new("E_CANCELLED", "the render was stopped"));
+            let _ = self.stop();
+        }
     }
 }
 
@@ -490,7 +548,7 @@ impl Session {
                     if let Some(o) = sh.ready.pop_front() {
                         break o;
                     }
-                    if sh.done || sh.error.is_some() {
+                    if sh.done {
                         return Ok(());
                     }
                     sh = self.wake.wait(sh).unwrap_or_else(PoisonError::into_inner);
@@ -502,9 +560,9 @@ impl Session {
             nv!(&self.nv, self.enc, nvEncLockBitstream(&mut *l))?;
             // SAFETY: the driver's buffer is valid until unlocked.
             let data = unsafe { std::slice::from_raw_parts(l.bitstreamBufferPtr.cast::<u8>(), l.bitstreamSizeInBytes as usize) };
-            let r = on_packet(Packet { data, ts: l.outputTimeStamp, key: l.pictureType == NV_ENC_PIC_TYPE_IDR });
+            // After an error the rest is only taken out of the encoder.
+            let r = if lock(&self.shared).error.is_none() { on_packet(Packet { data, ts: l.outputTimeStamp, key: l.pictureType == NV_ENC_PIC_TYPE_IDR }) } else { Ok(()) };
             nv!(&self.nv, self.enc, nvEncUnlockBitstream(l.outputBitstream))?;
-            r?;
             // The picture of this packet is encoded: its input can be reused (others may still be waiting as B-frames).
             let mut freed = None;
             for i in 0..self.inputs.len() {
@@ -517,6 +575,9 @@ impl Session {
                 }
             }
             let mut sh = lock(&self.shared);
+            if let Err(e) = r {
+                sh.error.get_or_insert(e);
+            }
             sh.free_in.extend(freed);
             sh.free_out.push_back(out);
             drop(sh);

@@ -2,7 +2,7 @@
 // jasper-raster, and keeps it in memory and on disk under names that only depend on what the pictures show.
 import { availableParallelism } from 'node:os';
 import { textSelectorExpressionHost } from '@jasper/expressions';
-import type { BakePlanner, BakeRequest } from '@jasper/frame-program';
+import type { BakeRequest } from '@jasper/frame-program';
 import type { MediaHandle, RenderSnapshot, RenderVisualClip } from '@jasper/project';
 import {
 	type Box4,
@@ -11,24 +11,28 @@ import {
 	type Measured,
 	type MeasureScene,
 	type PdfScene,
-	payloadFiles,
-	type RasterFrame,
-	type RasterPayload,
 	type RasterPicture,
 	RasterRefusal,
 	type RasterRefused,
-	rasterKey,
 	rasterPicture,
 	rectAround,
 	type Scene,
 	sceneKey,
 	scenesOf,
 } from '@jasper/raster';
-import { resolveRasterBinary } from './binary.ts';
+import { resolveNativeBinary } from '../tools/native-binary.ts';
 import type { RasterFonts } from './fonts.ts';
 import type { HelperRefusal } from './helper.ts';
 import { lottieFrames } from './lottie.ts';
 import { pdfPages } from './pdf.ts';
+import {
+	type BakedScenes,
+	clipsOf,
+	type Expanded,
+	expandBake,
+	planRaster,
+	type RasterPlanner,
+} from './planner.ts';
 import { type DrawItem, type FontFiles, RasterProcess, RasterUnavailable } from './process.ts';
 
 /** A drawn picture: premultiplied RGBA8, row 0 on top. */
@@ -36,19 +40,6 @@ export type Picture = { width: number; height: number; pixels: Buffer };
 export type Refused = { refused: { code: string; detail: string } };
 /** `rect`: the part of the layer it shows, in whole layer pixels; `scale`: picture pixels per layer pixel. */
 export type PictureRequest = { rect: Box4; scale: number; scene: Scene };
-/** One request of an animated clip as pictures: frame `i` shows `pictures[at[i]]`. */
-export type Expanded = { pictures: { key: string; scene: Scene }[]; at: number[] };
-
-/** A planner of baked pictures that has measured every text of a snapshot. */
-export type RasterPlanner = BakePlanner & {
-	/** What the rasteriser does not draw, by clip: another producer has to. */
-	refused: ReadonlyMap<string, RasterRefused>;
-	/** Fonts of this computer that draw letters the document's fonts lack, by clip: elsewhere they look different. */
-	installed: ReadonlyMap<string, readonly string[]>;
-	/** Files of every font the pictures use. */
-	fonts: FontFiles;
-};
-
 type Options = {
 	fonts: RasterFonts;
 	/** The file that holds the picture or the animation of a drawn media. */
@@ -75,15 +66,6 @@ const fontsOf = (scenes: Iterable<Scene>) => {
 	for (const s of scenes) for (const f of filesOf(s)) out.add(f);
 	return out;
 };
-/** Clips of a snapshot and of the sequences nested in it. */
-function* clipsOf(doc: RenderSnapshot): Generator<{ clip: RenderVisualClip; doc: RenderSnapshot }> {
-	for (const t of doc.videoTracks)
-		for (const clip of t.clips) {
-			yield { clip, doc };
-			if ('nest' in clip.source) yield* clipsOf(clip.source.nest.snapshot);
-		}
-}
-
 export class RasterService {
 	private process: RasterProcess | null = null;
 	private readonly pictures = new Map<string, Picture>();
@@ -105,7 +87,7 @@ export class RasterService {
 	/** Why nothing can be drawn, or null. */
 	unavailable(): string | null {
 		if (this.o.binary) return null;
-		const b = resolveRasterBinary();
+		const b = resolveNativeBinary('raster');
 		return b.path === null ? b.reason : null;
 	}
 
@@ -116,7 +98,7 @@ export class RasterService {
 
 	private get raster(): RasterProcess {
 		if (this.process) return this.process;
-		const found = this.o.binary ? { path: this.o.binary } : resolveRasterBinary();
+		const found = this.o.binary ? { path: this.o.binary } : resolveNativeBinary('raster');
 		if (found.path === null) throw new RasterUnavailable(found.reason);
 		this.process = new RasterProcess({
 			binary: found.path,
@@ -159,6 +141,18 @@ export class RasterService {
 	/** Finds the fonts of scenes: `draw` needs them. */
 	load(scenes: Iterable<Scene>): Promise<FontFiles> {
 		return this.o.fonts.load(fontsOf(scenes));
+	}
+
+	/** The name in scenes of the file that holds a drawn media; null = it is offline. */
+	async drawnFile(media: MediaHandle): Promise<string | null> {
+		const path = await this.o.document?.(media);
+		return path ? this.o.fonts.media(path) : null;
+	}
+
+	/** Files of fonts, and what names their content. */
+	async fontFiles(names: Iterable<string>): Promise<{ files: FontFiles; ids: Record<string, string> }> {
+		const files = await this.o.fonts.load(names);
+		return { files, ids: Object.fromEntries(Object.keys(files).map((n) => [n, this.o.fonts.id(n)!])) };
 	}
 
 	private async measureWaiting(): Promise<void> {
@@ -241,9 +235,7 @@ export class RasterService {
 			measure: this.measure,
 			media: async (id) => {
 				const handle = doc.media?.[id];
-				if (!handle || !isDrawnMedia(handle)) return null;
-				const path = await this.o.document?.(handle);
-				return { handle, file: path ? await this.o.fonts.media(path) : null };
+				return handle && isDrawnMedia(handle) ? { handle, file: await this.drawnFile(handle) } : null;
 			},
 			// Null until the engine is loaded, which binding a snapshot's expressions does.
 			expressions: (id) => (doc.expressions ? textSelectorExpressionHost(doc.expressions, id) : null),
@@ -251,49 +243,13 @@ export class RasterService {
 	}
 
 	/** Measures the texts, captions and shapes of a snapshot. The planner answers at once from then on. */
-	async planner(doc: RenderSnapshot): Promise<RasterPlanner> {
-		const found = new Map<RenderVisualClip, RasterPicture | RasterRefused>();
-		const refused = new Map<string, RasterRefused>();
-		const installed = new Map<string, string[]>();
-		await Promise.all(
-			[...clipsOf(doc)].map(async ({ clip, doc }) => {
-				const s = clip.source;
-				const drawn = 'mediaId' in s && isDrawnMedia(doc.media[s.mediaId]);
-				if (!('text' in s || 'captions' in s || 'shape' in s || drawn)) return;
-				const p = await this.picture(clip, doc);
-				found.set(clip, p);
-				if ('refused' in p) refused.set(clip.clipId, p);
-				else if (p.payload.installed) installed.set(clip.clipId, p.payload.installed);
-			}),
-		);
-		const names = new Set<string>();
-		for (const p of found.values()) if ('payload' in p) for (const f of payloadFiles(p.payload)) names.add(f);
-		const fonts = await this.o.fonts.load(names);
-		return {
-			refused,
-			installed,
-			fonts,
-			picture(clip) {
-				const p = found.get(clip);
-				if (!p) return { refused: `${clip.kind} clips are not drawn by the rasteriser` };
-				return 'refused' in p ? { refused: `${p.refused}: ${p.detail}` } : p;
-			},
-			key: (r) => rasterKey({ ...r, payload: r.payload as RasterPayload }, this.o.fonts.id),
-			distinct(payload, frames) {
-				const { at } = scenesOf(payload as RasterPayload, frames as RasterFrame[], 1);
-				const first = new Map<number, number>();
-				return at.map((s, i) => {
-					if (!first.has(s)) first.set(s, i);
-					return first.get(s)!;
-				});
-			},
-		};
+	planner(doc: RenderSnapshot): Promise<RasterPlanner> {
+		return planRaster(doc, { picture: (clip, doc) => this.picture(clip, doc), fonts: this.o.fonts });
 	}
 
 	/** The scenes of a baked request with the names their pictures are stored under. */
-	expand(r: Pick<BakeRequest, 'width' | 'height' | 'rect' | 'scale' | 'frames' | 'payload'>): Expanded {
-		const { scenes, at } = scenesOf(r.payload as RasterPayload, r.frames, r.scale);
-		return { pictures: scenes.map((scene) => ({ scene, key: sceneKey(r, scene, this.o.fonts.id) })), at };
+	expand(r: BakedScenes): Expanded {
+		return expandBake(r, this.o.fonts.id);
 	}
 
 	/** Draws baked requests; `on` gets the pictures of each, or why there are none, in any order. */

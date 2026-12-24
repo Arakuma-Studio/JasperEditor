@@ -4,7 +4,7 @@
 
 export * from './audio/processors.ts';
 export * from './audio-fade.ts';
-export { evaluate, isAnimated } from './keyframes.ts';
+export { evaluate, expressionBindingOf, isAnimated } from './keyframes.ts';
 export * from './registry/audio/index.ts';
 export type { AudioEffectEditor, AudioEffectInfo, EffectSpec, ParamSpec } from './registry/effects.ts';
 export type { Animatable, Keyframe, ParamValue } from './schema/common.ts';

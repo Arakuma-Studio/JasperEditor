@@ -226,7 +226,7 @@ function baked(scene: SourceScene, clip: RenderVisualClip): ClipSource {
 	const { env, doc } = scene;
 	const p = env.bakes.picture(clip);
 	if ('refused' in p) return refused(clip.kind, p.refused);
-	const scale = env.scale * density(clip, p.rect);
+	const scale = p.scale ?? env.scale * density(clip, p.rect);
 	const bakes = new Bakes(env.emit, env.bakes, clip, p, scale, (local) =>
 		clipPictureTime(clip, clip.start + local, doc.settings.fps),
 	);

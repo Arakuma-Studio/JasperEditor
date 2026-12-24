@@ -23,6 +23,8 @@ import {
 	type ColorMatchRequest,
 	type DerivativeKind,
 	type DeriveRequest,
+	DOCUMENT_GONE,
+	type DocumentRef,
 	decodeVoiceAnalysis,
 	type EngineJob,
 	type EnvelopeJson,
@@ -269,6 +271,45 @@ export class EngineClient {
 			);
 		}
 		return parsed.data as RouteResponse<N>;
+	}
+
+	/** Names of the documents this client uploaded, by document object (documents are never changed in place). */
+	private readonly documentRefs = new WeakMap<object, Promise<string>>();
+
+	/** The name of an envelope's document, uploading it the first time; the envelope itself when that fails. */
+	private async documentRef(e: EnvelopeJson): Promise<DocumentRef | EnvelopeJson> {
+		let ref = this.documentRefs.get(e.document);
+		if (!ref) {
+			// (what differs between two envelopes of one document is left out: equal documents get equal names)
+			const body: EnvelopeJson = { ...e, revision: 0, savedAt: '1970-01-01T00:00:00.000Z' };
+			ref = this.call('documentPut', { body }).then((r) => r.ref);
+			this.documentRefs.set(e.document, ref);
+		}
+		try {
+			return { ref: await ref, revision: e.revision };
+		} catch {
+			this.documentRefs.delete(e.document);
+			return e;
+		}
+	}
+
+	/** A request that names its documents instead of carrying them: a project is megabytes, a still one frame. */
+	private async callWithDocuments<N extends 'exportPlan' | 'exportStart' | 'stills' | 'stillSheet'>(
+		name: N,
+		req: { envelope: EnvelopeJson } | { documents: EnvelopeJson[] },
+	): Promise<RouteResponse<N>> {
+		const body =
+			'documents' in req
+				? { ...req, documents: await Promise.all(req.documents.map((e) => this.documentRef(e))) }
+				: { ...req, envelope: await this.documentRef(req.envelope) };
+		try {
+			return await this.call(name, { body });
+		} catch (e) {
+			if (!(e instanceof EngineError) || e.code !== DOCUMENT_GONE) throw e;
+			for (const d of 'documents' in req ? req.documents : [req.envelope])
+				this.documentRefs.delete(d.document);
+			return this.call(name, { body: req });
+		}
 	}
 
 	health() {
@@ -730,10 +771,10 @@ export class EngineClient {
 		return this.call('jobRetry', { params: { jobId } });
 	}
 	planExport(req: ExportPlanRequest) {
-		return this.call('exportPlan', { body: req });
+		return this.callWithDocuments('exportPlan', req);
 	}
 	startExport(req: ExportStartRequest): Promise<EngineJob> {
-		return this.call('exportStart', { body: req });
+		return this.callWithDocuments('exportStart', req);
 	}
 	/** spec 18 AF-VER-001: verifies a finished export (an `export-verify` job; result `ExportVerifyResult`). */
 	verifyExport(exportJobId: string, req: ExportVerifyRequest = {}): Promise<EngineJob> {
@@ -906,11 +947,11 @@ export class EngineClient {
 		return this.call('scenesDetect', { body: req, ...(wait ? { query: { wait: '1' as const } } : {}) });
 	}
 	requestStill(req: StillRequest): Promise<EngineJob> {
-		return this.call('stills', { body: req });
+		return this.callWithDocuments('stills', req);
 	}
 	/** Spec 19 TL-103: several stills as one `still-sheet` job (result `StillSheetResult`). */
 	requestStillSheet(req: StillSheetRequest): Promise<EngineJob> {
-		return this.call('stillSheet', { body: req });
+		return this.callWithDocuments('stillSheet', req);
 	}
 
 	/** Which segment hashes have render preview files (video / audio) in a preview format. */

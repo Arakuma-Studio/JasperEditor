@@ -41,6 +41,9 @@ export type RenderKeyFn = (
 /** Render key of a motion-graphic (fframes) clip in a snapshot (M1 mg service `clipRenderKey`). */
 export type ClipRenderKeyFn = (clip: RenderVisualClip, fps: Rational) => string | null;
 
+/** What to compute besides the media references: hashing or evaluating every sequence of a long project takes seconds. */
+export type RefKinds = { previews: boolean; renders: boolean };
+
 /**
  * The cache references of a stored document. Tolerant: unknown shapes are skipped; a sequence whose snapshot fails
  * (older or invalid document) only loses its composition keys (media references come from the raw document).
@@ -49,6 +52,7 @@ export function projectCacheRefs(
 	doc: unknown,
 	renderKey: RenderKeyFn,
 	fframesKey: ClipRenderKeyFn | null = null,
+	kinds: RefKinds = { previews: true, renders: true },
 ): ProjectCacheRefs {
 	const out: ProjectCacheRefs = {
 		fingerprints: new Set(),
@@ -60,7 +64,7 @@ export function projectCacheRefs(
 	const d = doc as Partial<ProjectDocument> | null;
 	if (!d || typeof d !== 'object') return out;
 	// previews: the segments of every sequence as the document stands (undone states age out with the kind's limit).
-	for (const seqId of Object.keys(d.sequences ?? {})) {
+	for (const seqId of kinds.previews ? Object.keys(d.sequences ?? {}) : []) {
 		try {
 			for (const s of previewSegments(d as ProjectDocument, seqId)) out.previewHashes!.add(s.hash);
 			for (const s of audioPreviewSegments(d as ProjectDocument, seqId)) out.previewHashes!.add(s.hash);
@@ -86,7 +90,7 @@ export function projectCacheRefs(
 		}
 		if (typeof a?.mgBundle?.bundleHash === 'string') out.bundleHashes.add(a.mgBundle.bundleHash);
 	}
-	if (out.bundleHashes.size === 0 && !fframesKey) return out;
+	if (!kinds.renders || (out.bundleHashes.size === 0 && !fframesKey)) return out;
 	for (const seqId of Object.keys(d.sequences ?? {})) {
 		try {
 			const snap = buildRenderSnapshot(d as ProjectDocument, seqId, {

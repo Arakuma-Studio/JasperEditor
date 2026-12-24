@@ -1021,6 +1021,38 @@ describe.runIf(E2E)('Remotion bundles end to end (MG_E2E=1, S08 §8)', () => {
 		expect(third.children.filter((j) => j.kind === 'mg-prerender')).toHaveLength(1);
 	}, 1_200_000);
 
+	it('an open project has its composition masters made while nobody waits (docs/wp-notes/idle-work.md)', async () => {
+		const core = coreServices(app);
+		const d = new DocBuilder('hd-1080p-30');
+		const mediaId = d.addMedia(title);
+		d.tx([
+			{
+				type: 'clip.addComposition',
+				composition: { mediaId, id: 'Title' },
+				at: 0,
+				track: 'V1',
+				props: { title: 'Made in advance' },
+				duration: 20,
+			},
+		]);
+		const id = await core.projects.create({ name: 'Idle', preset: 'hd-1080p-30' });
+		const envelope = d.envelope();
+		await core.projects.save(id, { ...envelope, document: { ...envelope.document, projectId: id } }, '*');
+		const made = new Promise<EngineJob>((resolve) => {
+			const off = core.broadcaster.subscribe((e) => {
+				const j = e.payload as EngineJob;
+				if (e.type !== 'job.finished' || j.kind !== 'mg-prerender') return;
+				off();
+				resolve(j);
+			});
+		});
+		await core.projects.acquireLease(id, 'ses_idle');
+		core.broadcaster.publish('playhead.changed', { projectId: id, sequenceId: d.seqId, frame: 0 }, id);
+		expect(await made).toMatchObject({ state: 'succeeded', priority: 'background', projectId: id });
+		const { children } = await exportDoc(d);
+		expect(children.filter((j) => j.kind === 'mg-prerender')).toHaveLength(0);
+	}, 600_000);
+
 	it('hybrid text layers (S08 §8 test 9): a text + style edit renders a new master; the export is frame-exact with the embedded font', async () => {
 		const lt = title.mgBundle!.compositions.find((c) => c.id === 'LowerThird')!;
 		const name = compositionTextLayers(lt)[0]!;

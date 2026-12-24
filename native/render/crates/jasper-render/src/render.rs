@@ -340,7 +340,7 @@ impl Renderer {
     }
 
     fn upload(&mut self, w: u32, h: u32, kind: Format, bytes: &[u8]) -> Result<Target> {
-        let t = self.targets.take(&self.cx, w, h, kind, false)?;
+        let t = self.target(w, h, kind, false)?;
         self.fill(&t, bytes)?;
         Ok(t)
     }
@@ -367,17 +367,52 @@ impl Renderer {
     /// Uploads straight RGBA and premultiplies it.
     fn ingest(&mut self, size: (u32, u32), bytes: &[u8]) -> Result<Target> {
         let raw = self.upload(size.0, size.1, Format::Rgba8, bytes)?;
-        let out = self.targets.take(&self.cx, size.0, size.1, Format::Rgba8, false)?;
+        let out = self.target(size.0, size.1, Format::Rgba8, false)?;
         let p = self.programs.get(&self.cx, &yuv::from_rgba(false, transport::Alpha::Straight, false, 0), None)?;
         self.quick(p, &out, raw.tex, |p| p.set(&self.cx.gl, "u_size", &[size.0 as f32, size.1 as f32]))?;
         self.targets.give(raw);
         Ok(out)
     }
 
+    /// Gives back all GPU memory the frame being drawn does not need.
+    fn relieve(&mut self) {
+        for k in self.statics.iter().filter(|s| s.1.used < self.clock).map(|s| *s.0).collect::<Vec<_>>() {
+            self.forget(k);
+        }
+        for mut s in self.inputs.drain(..) {
+            s.res = None;
+            s.tex.delete(&self.cx.gl);
+        }
+        self.targets.clear(&self.cx);
+    }
+
+    /// Gives back every texture. Only between jobs; compiled programs stay.
+    pub fn empty(&mut self) -> Result<()> {
+        // Another size than the last, so that the finished pictures go as well.
+        self.begin((0, 0), !self.rgba)?;
+        self.targets.clear(&self.cx);
+        Ok(())
+    }
+
+    /// Runs `make`; when the card is full, once more after making room.
+    fn with_room<T>(&mut self, make: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
+        match make(self) {
+            Err(e) if e.code == "E_GPU_MEMORY" => {
+                self.relieve();
+                make(self)
+            }
+            r => r,
+        }
+    }
+
+    fn target(&mut self, w: u32, h: u32, format: Format, mipmaps: bool) -> Result<Target> {
+        self.with_room(|r| r.targets.take(&r.cx, w, h, format, mipmaps))
+    }
+
     fn shared(cx: &Context, interop: Option<&Interop>, w: u32, h: u32, format: Format, write: bool) -> Result<Shared> {
         let tex = Target::new(cx, w, h, format, false)?;
         // 1 = read only, 2 = write discard (from CUDA's side).
-        let res = interop.map(|i| i.cuda.register_texture(tex.tex, if write { 1 } else { 2 })).transpose()?;
+        let res = interop.map(|i| i.cuda.register_texture(tex.tex, if write { 1 } else { 2 })).transpose().inspect_err(|_| tex.delete(&cx.gl))?;
         Ok(Shared { res, tex })
     }
 
@@ -416,7 +451,7 @@ impl Renderer {
             let (rows, format, row) = stored_as(&f);
             let s = match self.inputs.iter().position(|s| (s.tex.width, s.tex.height, s.tex.format) == (f.width, rows, format)) {
                 Some(i) => self.inputs.swap_remove(i),
-                None => Self::shared(&self.cx, self.interop.as_ref(), f.width, rows, format, false)?,
+                None => self.with_room(|r| Self::shared(&r.cx, r.interop.as_ref(), f.width, rows, format, false))?,
             };
             if let Pixels::Host(v) = f.pixels() {
                 if v.len() < row * rows as usize {
@@ -445,12 +480,14 @@ impl Renderer {
             })?;
         }
         for (f, source, last, s) in stored {
-            let SourceKind::Video { color, alpha, invert_alpha, rotation, store, .. } = &self.tables.sources[source].kind else { return Err(Error::new("E_INTERNAL", "a picture without a video source")) };
+            let SourceKind::Video { rotation, store, .. } = &self.tables.sources[source].kind else { return Err(Error::new("E_INTERNAL", "a picture without a video source")) };
+            let (w, h) = if rotation % 180 == 90 { (f.height, f.width) } else { (f.width, f.height) };
+            let store = format(*store);
+            let out = self.target(w, h, store, false)?;
+            let SourceKind::Video { color, alpha, invert_alpha, rotation, .. } = &self.tables.sources[source].kind else { return Err(Error::new("E_INTERNAL", "a picture without a video source")) };
             let planar = matches!(f.layout, Layout::Nv12 | Layout::P016);
             let shader = if planar { yuv::to_rgb(f.layout == Layout::P016, color, *rotation) } else { yuv::from_rgba(f.layout == Layout::Rgba16, *alpha, *invert_alpha, *rotation) };
             let p = self.programs.get(&self.cx, &shader, None)?;
-            let (w, h) = if rotation % 180 == 90 { (f.height, f.width) } else { (f.width, f.height) };
-            let out = self.targets.take(&self.cx, w, h, format(*store), false)?;
             let gl = &self.cx.gl;
             self.quick(p, &out, s.tex.tex, |p| {
                 p.set(gl, "u_size", &[f.width as f32, f.height as f32])?;
@@ -638,7 +675,7 @@ impl Renderer {
 
     /// A picture brought to the output size, opaque.
     fn cover(&mut self, tex: u32) -> Result<Target> {
-        let t = self.targets.take(&self.cx, self.size.0, self.size.1, Format::Rgba8, false)?;
+        let t = self.target(self.size.0, self.size.1, Format::Rgba8, false)?;
         let p = self.programs.get(&self.cx, COPY, None)?;
         // SAFETY: a texture of this context; both filters exist for every colour texture.
         unsafe {
@@ -667,7 +704,7 @@ impl Renderer {
     fn with_mips(&mut self, job: &Job, r: Ref, done: &mut [Option<Target>], t: Target) -> Result<Target> {
         let mut m = t;
         if !t.mipmaps {
-            m = self.targets.take(&self.cx, t.width, t.height, t.format, true)?;
+            m = self.target(t.width, t.height, t.format, true)?;
             self.blit(&t, &m);
         }
         let gl = &self.cx.gl;
@@ -946,11 +983,11 @@ impl Renderer {
         for d in &p.draws {
             textures.push(self.textures(job, d.shape, &inputs[own(self, d)], done)?);
         }
-        let out = Target { fresh_mips: false, ..self.targets.take(&self.cx, p.width, p.height, fmt, false)? };
+        let out = Target { fresh_mips: false, ..self.target(p.width, p.height, fmt, false)? };
         let depth_only = fmt == Format::Depth24;
         let samples = if depth_only { 1 } else { self.samples_of(fmt, list.samples).min(self.samples_of(Format::Depth24, list.samples)) };
-        let color = if samples > 1 { Some(self.targets.take_buffer(&self.cx, p.width, p.height, fmt, samples)?) } else { None };
-        let depth = if list.depth && !depth_only { Some(self.targets.take_buffer(&self.cx, p.width, p.height, Format::Depth24, samples)?) } else { None };
+        let color = if samples > 1 { Some(self.with_room(|r| r.targets.take_buffer(&r.cx, p.width, p.height, fmt, samples))?) } else { None };
+        let depth = if list.depth && !depth_only { Some(self.with_room(|r| r.targets.take_buffer(&r.cx, p.width, p.height, Format::Depth24, samples))?) } else { None };
         let gl = &self.cx.gl;
         // SAFETY: names of this context.
         unsafe {
@@ -1052,13 +1089,13 @@ impl Renderer {
                     done[b] = None;
                     old
                 } else {
-                    let t = self.targets.take(&self.cx, p.width, p.height, fmt, false)?;
+                    let t = self.target(p.width, p.height, fmt, false)?;
                     self.blit(&old, &t);
                     t
                 }
             }
             _ => {
-                let t = self.targets.take(&self.cx, p.width, p.height, fmt, false)?;
+                let t = self.target(p.width, p.height, fmt, false)?;
                 if !(whole && blend == Blend::Replace && !own_vertex) {
                     // SAFETY: a framebuffer of this context.
                     unsafe {
@@ -1119,18 +1156,20 @@ impl Renderer {
             self.clock += 1;
             self.job = drawn;
             drawn += 1;
+            at = if i == 0 { 0 } else { at + 1 };
+            // Before the drawing: its result is already back in the pool, which making room would empty.
+            if self.outputs.len() <= at {
+                let o = if self.rgba {
+                    Shared { res: None, tex: Target::new(&self.cx, self.size.0, self.size.1, Format::Rgba8, false)? }
+                } else {
+                    self.with_room(|r| Self::shared(&r.cx, r.interop.as_ref(), r.size.0, r.size.1 * 3 / 2, Format::R8, true))?
+                };
+                self.outputs.push(o);
+            }
             let (rgb, owned) = self.draw(job).map_err(|mut e| {
                 e.message = format!("frame {}: {}", job.frame.frame, e.message);
                 e
             })?;
-            at = if i == 0 { 0 } else { at + 1 };
-            if self.outputs.len() <= at {
-                self.outputs.push(if self.rgba {
-                    Shared { res: None, tex: Target::new(&self.cx, self.size.0, self.size.1, Format::Rgba8, false)? }
-                } else {
-                    Self::shared(&self.cx, self.interop.as_ref(), self.size.0, self.size.1 * 3 / 2, Format::R8, true)?
-                });
-            }
             self.quick(finish, &self.outputs[at].tex, rgb.tex, |p| p.set(&self.cx.gl, "u_size", &[self.size.0 as f32, self.size.1 as f32]))?;
             self.shown.push(at);
             if owned {

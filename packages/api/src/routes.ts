@@ -190,6 +190,7 @@ import {
 	RemoteProbeResultSchema,
 } from './processing.ts';
 import {
+	DocumentPutResponseSchema,
 	EnvelopeSchema,
 	LeaseRequestSchema,
 	LeaseSchema,
@@ -566,6 +567,13 @@ export const ROUTES = {
 	},
 	jobRetry: { method: 'POST', path: '/api/jobs/:jobId/retry', response: EngineJobSchema },
 
+	/** Uploads a project document once; still and export requests then name it (`DocumentRef`). */
+	documentPut: {
+		method: 'PUT',
+		path: '/api/documents',
+		body: EnvelopeSchema,
+		response: DocumentPutResponseSchema,
+	},
 	exportPlan: {
 		method: 'POST',
 		path: '/api/exports/plan',

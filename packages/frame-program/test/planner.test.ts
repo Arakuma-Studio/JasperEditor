@@ -282,6 +282,16 @@ describe('planRange', () => {
 		expect([r.tables.bakes[0]!.width, r.tables.bakes[0]!.height]).toEqual([INK[2] / 2, INK[3] / 2]);
 	});
 
+	it('shrinks the picture of a producer that makes one size only', () => {
+		const full: BakePlanner = { ...bakes, picture: (c) => ({ ...bakes.picture(c), scale: 1 }) };
+		const drawn = (b: BakePlanner) => {
+			const r = planRange(scene([tracks(1), text('$t')]), { start: 0, end: 1, scale: 0.5, bakes: b });
+			const { width, height } = r.tables.bakes[0]!;
+			return { size: [width, height], regions: r.frames[0]!.passes.map((p) => p.region) };
+		};
+		expect(drawn(full)).toEqual({ ...drawn(bakes), size: [INK[2], INK[3]] });
+	});
+
 	it('asks for a text at the size Motion shows it, and in layer pixels for an effect', () => {
 		const large = [tracks(1), text('$t'), motion('$t', 'scale', 250)];
 		const width = (commands: Command[]) => plan(commands, 0, 1).tables.bakes[0]!.width;

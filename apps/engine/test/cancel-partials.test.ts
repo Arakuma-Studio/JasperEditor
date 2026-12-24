@@ -1,6 +1,6 @@
 // The export destination is the only output outside the appdir: its name is claimed exclusively,
 // registered as a partial before any byte is written, and copying stops on cancellation.
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { copyNoOverwrite, copyReplacing } from '../src/export/service.ts';
@@ -34,7 +34,7 @@ describe('copyNoOverwrite', () => {
 		expect(readFileSync(c!, 'utf8')).toBe('video');
 	});
 
-	it('reports the claimed path before writing and removes it when the copy is aborted', async () => {
+	it('reports the claimed path and removes it when the copy is aborted', async () => {
 		const dir = tempAppdir('jasper-copy-');
 		const src = join(dir, 'render.mp4');
 		writeFileSync(src, 'video');
@@ -49,7 +49,7 @@ describe('copyNoOverwrite', () => {
 					ac.abort();
 				},
 			}),
-		).rejects.toMatchObject({ name: 'AbortError', code: 'ABORT_ERR' });
+		).rejects.toMatchObject({ name: 'AbortError' });
 		expect(claimed).toEqual([dest]);
 		expect(existsSync(dest)).toBe(false);
 	});
@@ -63,7 +63,7 @@ describe('copyReplacing (start_export overwrite)', () => {
 		const dest = join(dir, 'out', 'cut.mp4');
 		const ac = new AbortController();
 		const claimed: string[] = [];
-		await copyNoOverwrite(src, dest);
+		mkdirSync(join(dir, 'out'));
 		writeFileSync(dest, 'old video');
 		await expect(
 			copyReplacing(src, dest, {

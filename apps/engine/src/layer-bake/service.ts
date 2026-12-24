@@ -32,7 +32,8 @@ import {
 	resolveLayerProps,
 	transitionSpec,
 } from '@jasper/project';
-import { colorRunFilters, fadeFilters, SWS_FLAGS } from '../export/native.ts';
+import { SWS_FLAGS } from '../export/frame-filters.ts';
+import { colorRunFilters, fadeFilters } from '../export/native.ts';
 import type { NativeExtension } from '../export/native-ext.ts';
 import { mediaKeyOf, type PlannedExport } from '../export/planner.ts';
 import { encodePngAsync } from '../export/synthetic.ts';
@@ -293,10 +294,6 @@ type InFlight = { jobId: string; done: Promise<void> };
 type BrowserSlot = { browser: Promise<SharedRenderBrowser | null>; pages: number };
 
 const GL_PROBE_TIMEOUT_MS = 60_000;
-
-/** Layers the page draws from their own data: no video frame to extract, no other master to read. */
-const drawsItself = (s: RenderVisualClip['source']): boolean =>
-	'text' in s || 'color' in s || 'shape' in s || 'generator' in s || ('mg' in s && s.mg.renderer === 'anime');
 
 export class LayerBakeService {
 	readonly dir: string;
@@ -1498,8 +1495,8 @@ export class LayerBakeService {
 	}
 
 	/**
-	 * The master of a layer without media of its own (text, shapes, colours, anime templates, generators) from captured
-	 * frames (docs/wp-notes/web-capture.md); false = Remotion renders it.
+	 * The master of a layer or of a track's transition from captured frames (docs/wp-notes/web-capture.md); false =
+	 * Remotion renders it.
 	 */
 	private async captureMaster(
 		ctx: JobContext,
@@ -1509,8 +1506,7 @@ export class LayerBakeService {
 		o: { concurrency: number | undefined; weight: number },
 	): Promise<boolean> {
 		// (a master at another size than the page's is Remotion's `scale`)
-		if (plan.material.scale || !doc.videoTracks.every((t) => t.clips.every((c) => drawsItself(c.source))))
-			return false;
+		if (plan.material.scale) return false;
 		const inputProps = this.inputProps(doc, plan);
 		const composition = sequenceComposition(inputProps);
 		if (!composition) return false;

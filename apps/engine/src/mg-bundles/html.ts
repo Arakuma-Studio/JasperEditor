@@ -358,6 +358,7 @@ function proResArgs({ rate, raw }: SinkInput, out: string): string[] {
 export function proResSink(ff: Ffmpeg, input: SinkInput, out: string, o: SinkOptions) {
 	const child: ChildProcess = ff.spawnRaw(proResArgs(input, out), {
 		stdin: 'pipe',
+		...(o.nice ? { nice: o.nice } : {}),
 		...(o.signal ? { signal: o.signal } : {}),
 		...(o.trackChild ? { onSpawn: o.trackChild } : {}),
 	});
@@ -407,7 +408,7 @@ export function proResSink(ff: Ffmpeg, input: SinkInput, out: string, o: SinkOpt
 	};
 }
 
-type SinkOptions = { signal?: AbortSignal; trackChild?: (c: ChildProcess) => void };
+type SinkOptions = { signal?: AbortSignal; nice?: number; trackChild?: (c: ChildProcess) => void };
 
 /**
  * Renders composition frames `[startFrame, startFrame + durationFrames)` of a page (frame f = `__seek(f / fps)`)

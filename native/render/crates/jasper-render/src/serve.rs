@@ -39,8 +39,14 @@ fn send(out: &Output, job: u32, kind: u32, parts: &[&[u8]]) {
     let r = o.write_all(&head).and_then(|()| parts.iter().try_for_each(|p| o.write_all(p))).and_then(|()| o.write_all(&[0; 3][..n.wrapping_neg() & 3])).and_then(|()| o.flush());
     if r.is_err() {
         // Nobody listens any more.
-        std::process::exit(0);
+        quit();
     }
+}
+
+/// Ends the process without the exit handlers of the drivers, which must not run while another thread is inside a driver.
+pub fn quit() -> ! {
+    // SAFETY: ends the process; what was to be written is written.
+    unsafe { libc::_exit(0) }
 }
 
 fn say(out: &Output, job: u32, kind: u32, v: &Value) {

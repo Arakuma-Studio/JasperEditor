@@ -9,6 +9,8 @@ export type SaveOutcome =
 export type LeaseInfo = Pick<Lease, 'sessionId' | 'leaseId' | 'expiresAt'>;
 
 export interface AgentProjectStore {
+	/** Changes whenever the stored project does (its file's identity, size and time); null = not stored. */
+	stamp?(projectId: string): Promise<string | null>;
 	/** The envelope and its revision, or null when the project does not exist. */
 	load(projectId: string): Promise<StoredEnvelope | null>;
 	/**

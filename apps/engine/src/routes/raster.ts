@@ -1,12 +1,6 @@
-import { join } from 'node:path';
 import { RasterDrawRequestSchema, RasterMeasureRequestSchema, type RasterMeasureResponse } from '@jasper/api';
 import type { Scene } from '@jasper/raster';
 import type { FastifyInstance } from 'fastify';
-import { FileHashCache } from '../layer-bake/key.ts';
-import { MEDIA_KEY_RE } from '../media/fingerprint.ts';
-import { RasterFonts } from '../raster/fonts.ts';
-import { drawnDocument } from '../raster/media.ts';
-import { RasterService } from '../raster/service.ts';
 import { guarded, HttpError, parseOr400 } from '../tools/reply.ts';
 import { coreServices } from '../tools/services.ts';
 
@@ -16,19 +10,7 @@ const MAX_PIXELS = 64 * 1024 * 1024;
 /** Texts, captions and shapes for the browser preview, drawn by the same process and cache as an export's. */
 export default async function rasterRoutes(app: FastifyInstance): Promise<void> {
 	const core = coreServices(app);
-	const hashes = new FileHashCache();
-	const files = {
-		cacheDir: core.config.paths.cacheDir,
-		hashes,
-		resolvePath: (key: string) =>
-			MEDIA_KEY_RE.test(key) ? core.registry.resolvePath(key) : Promise.resolve(null),
-	};
-	const raster = new RasterService({
-		fonts: new RasterFonts(core.fonts, hashes),
-		document: (media) => drawnDocument(files, media),
-		cacheDir: join(core.config.paths.cacheDir, 'raster'),
-		log: (m) => app.log.warn(m),
-	});
+	const { raster } = core;
 	app.jasper.services.raster = raster;
 	core.exports.registerInstalledFonts(async (doc) => {
 		if (raster.unavailable()) return new Map();
@@ -46,7 +28,6 @@ export default async function rasterRoutes(app: FastifyInstance): Promise<void> 
 	});
 	app.addHook('onClose', async () => {
 		unregister();
-		raster.close();
 	});
 	const ready = () => {
 		const reason = raster.unavailable();

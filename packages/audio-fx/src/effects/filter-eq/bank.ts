@@ -219,6 +219,13 @@ export class BandBank {
 		return true;
 	}
 
+	/** The coefficients of the bands that are on, in signal order (settled). */
+	sections(): number[][] {
+		return this.kinds.flatMap((_, b) =>
+			this.mixes[b]! > 0 ? [[...this.coef.subarray(5 * b, 5 * b + 5)]] : [],
+		);
+	}
+
 	/**
 	 * Processes `[start, end)` in place; `out` (linear output gain) is applied per sample. While settled the bands run
 	 * band-major over chunks (f64 scratch, same arithmetic as the per-sample path, so the output is bit-identical);

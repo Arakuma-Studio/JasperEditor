@@ -88,11 +88,15 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
 - The LGPL FFmpeg that ships with the app: `pnpm ffmpeg:lgpl` (see "FFmpeg (LGPL)" below). Dev works without
   it; `pnpm e2e`, packaged builds and any non-dev engine need it for the Remotion render path.
 - Optional: cargo for `jasper-raster`, which draws text, captions and shapes without a browser (`pnpm raster:build`).
+- Optional: cargo for `jasper-render`, which draws and encodes exports on an NVIDIA GPU (`pnpm render:build`; it needs
+  `jasper-raster` too). Without it, or on another machine, FFmpeg composites them.
 - Optional: cargo for `jasper-track`, the native trackers and picture analyses (`pnpm track:build`); without it they run
   in JavaScript, many times slower.
 - Optional: cargo for the `jasper-mg` motion-graphics renderer (`pnpm mg:build`, also run by `pnpm e2e` when
   cargo is installed; without it motion graphics export through Remotion and the native motion-graphic smoke
   test skips with that reason).
+- Optional: cargo also builds `jasper-audio`, the native audio engine (`pnpm audio:build`). Without it exports and
+  Sound Check give the same sound from the JavaScript engine, many times slower; the export's log names the engine.
 - E2E: Google Chrome at `/usr/bin/google-chrome` (Playwright `channel: 'chrome'`); desktop smoke: `xvfb-run`.
 - GPU WebGL for the render browser: layer bakes (titles, shapes, animated text) and Remotion renders draw in a
   headless Chrome. At start-up the engine tries Chrome's default and then `angle-egl`, `angle`, `egl` and `vulkan`
@@ -106,9 +110,10 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
   session's environment (`DISPLAY`, `XAUTHORITY`, `XDG_RUNTIME_DIR`, `DBUS_SESSION_BUS_ADDRESS`; they can be read
   from `/proc/<pid of plasmashell or gnome-shell>/environ`). `JASPER_REMOTION_GL=angle-egl` (or `angle`, `vulkan`,
   `swangle`, `default`, `off`) forces one back end and skips the search.
-- Optional: `chrome-headless-shell` in `<appdir>/browsers/` (or its path in `JASPER_CAPTURE_BROWSER`) makes graphics
-  bundles, HTML compositions and baked text layers render several times faster: only frames that change are captured
-  ([details](docs/wp-notes/web-capture.md)). Without it every frame is captured in the browser above.
+- Graphics bundles, HTML compositions and baked layers are captured with `chrome-headless-shell`, which only draws the
+  frames that change ([details](docs/wp-notes/web-capture.md)). On Linux and Windows (x64) the engine downloads it to
+  `<appdir>/browsers/` the first time it misses it (about 120 MB; off in Preferences ▸ Privacy & Network);
+  `JASPER_CAPTURE_BROWSER` names another one. Until then, and elsewhere, the browser above captures every frame.
 
 ## Quick start
 
@@ -116,6 +121,7 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
 pnpm install
 pnpm fixtures        # fixtures/media/{clip-a.mp4, clip-b.mp4, tone.wav, still.png, phone-rot90.mp4}
 pnpm mg:build        # optional: native/mg → jasper-mg (fframes); the engine then reports fframes: ready
+pnpm audio:build     # optional: native/audio → jasper-audio, fast mixing, loudness and AAC for exports and Sound Check
 pnpm ffmpeg:lgpl     # optional in dev: the LGPL FFmpeg + Remotion binaries directory (vendor/ffmpeg-lgpl/)
 pnpm dev             # engine on http://127.0.0.1:47900 + web on http://127.0.0.1:5173 (proxied, same origin)
 ```
@@ -1229,6 +1235,10 @@ graphics)** and lists one graphics group per baked layer.
   export on a laptop). `JASPER_EXPORT_TRACK_STREAMS=0` draws one input per layer instead, and
   `JASPER_EXPORT_COVER_BASE=0` blends full-frame opaque video over the background instead of using it as the base
   for its frames (diagnostics).
+- A native export of 10 s or more keeps its encoded picture in **chunks of 2–10 s** (`cache/export-segments`, 14 days,
+  10 GB; ProRes and H.264/H.265/VP9 alike) and copies those that did not change into the next export:
+  `JASPER_EXPORT_SEGMENT_CACHE` (`0` = render everything, `<min>-<max>` = chunk lengths in seconds). Details and what
+  is not cached: [docs/wp-notes/export-segment-cache.md](docs/wp-notes/export-segment-cache.md).
 - A long native export renders its picture in **parallel segments** (each with only the layers it shows, joined by
   stream copy with the sound): `JASPER_EXPORT_SEGMENTS` (`auto`, a number, `1` = one graph),
   `JASPER_EXPORT_SEGMENT_MIN_SEC` (20), `JASPER_EXPORT_HW_SESSIONS` (hardware encoder sessions, 4),
@@ -1351,7 +1361,7 @@ benchmark, and the CI workflow (`.github/workflows/ci.yml`: lint, typecheck, tes
 pull request). Shared helpers live in `@jasper/testkit`.
 
 ```bash
-pnpm fixtures && pnpm mg:build && pnpm raster:build && pnpm track:build   # optional first: some engine tests skip without them
+pnpm fixtures && pnpm native:build    # native programs are optional: some engine tests skip without them
 pnpm verify              # lint + typecheck + unit/integration tests + build
 pnpm e2e                 # builds jasper-mg (if cargo), engine + web + jasper-mcp, then Playwright (headless Chrome) against the built engine
 pnpm e2e:desktop         # Electron under xvfb: packaged-like and dev mode, screenshots in test-results/, then the clipboard check
@@ -1472,8 +1482,10 @@ All 30 production Playwright checks in `smoke`, `editing`, `transitions`, `media
 | `pnpm build` | web (`vite build`), engine (`dist/engine.mjs`), desktop (`dist-electron/`), MCP server (`apps/mcp/dist/jasper-mcp.mjs`) |
 | `pnpm mcp:build` | only the MCP server: esbuild bundle `apps/mcp/dist/jasper-mcp.mjs` (one executable file) |
 | `pnpm raster:build` | cargo release build of `native/raster` (`jasper-raster`); exits 0 without cargo |
+| `pnpm render:build` | cargo release build of `native/render` (`jasper-render`); exits 0 without cargo |
 | `pnpm track:build` | cargo release build of `native/track` (`jasper-track`); exits 0 without cargo |
 | `pnpm mg:build` | cargo release build of `native/mg` (`jasper-mg`); exits 0 without cargo |
+| `pnpm audio:build` | cargo release build of `native/audio` (`jasper-audio`); exits 0 without cargo |
 | `pnpm fixtures` | generates test media with ffmpeg |
 | `pnpm ffmpeg:lgpl` | fetches (Linux, Windows) or builds (macOS) the pinned LGPL FFmpeg 7.1 and assembles the Remotion binaries directory in `vendor/ffmpeg-lgpl/` |
 | `pnpm ffmpeg:check [dirs]` | license guard over FFmpeg binaries (default: the vendor directory); `--packaged <dir>` checks a packed app |
@@ -1497,6 +1509,7 @@ packages/session  @jasper/session — EditorSession, history, gestures, transpor
 packages/api      @jasper/api — zod contracts for engine routes and events
 packages/engine-client, packages/ui, packages/compositions, packages/mg-templates, packages/config
 native/mg         jasper-mg (Rust, fframes) motion-graphics renderer
+native/audio      jasper-audio (Rust) mixer, limiter, loudness and AAC in pieces
 e2e/              Playwright specs + desktop / fframes / packaged-app smoke scripts
 scripts/ffmpeg/   LGPL FFmpeg: pinned manifest, fetch/build + assembly, license guard
 vendor/           fetched LGPL FFmpeg binaries (gitignored)

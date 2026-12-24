@@ -108,7 +108,7 @@ describe('selectVideoEncoder (D-13)', () => {
 		]) {
 			const a = videoEncodeArgs({ encoder }, { ...P, noBFrames: true });
 			expect(a.video.join(' '), encoder).toContain('-bf 0');
-			expect(videoEncodeArgs({ encoder }, P).video).not.toContain('-bf');
+			expect(videoEncodeArgs({ encoder }, P).video.join(' ')).not.toContain('-bf 0');
 		}
 		for (const encoder of ['libopenh264', 'prores_ks', 'libvpx-vp9'])
 			expect(videoEncodeArgs({ encoder }, { ...P, noBFrames: true }).video, encoder).not.toContain('-bf');

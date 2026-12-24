@@ -61,6 +61,17 @@ export function rememberEngine(origin: string): void {
 	}
 }
 
+function webCaptureText({ state, message }: NonNullable<EngineCapabilities['render']['webCapture']>): string {
+	const text = {
+		ready: t('Ready'),
+		'needs-browser-download': t('Installed Chrome (a faster browser is downloaded on first use)'),
+		downloading: t('Installed Chrome (downloading a faster browser)'),
+		slow: t('Installed Chrome'),
+		unavailable: t('Unavailable'),
+	}[state];
+	return message ? `${text} (${message})` : text;
+}
+
 const isDesktop = () => typeof window !== 'undefined' && !!window.jasperDesktop;
 
 function formatBytes(n: number | null | undefined): string {
@@ -237,6 +248,7 @@ function EngineStatusDialog(props: HostedDialogProps<{ engine?: EngineClient | n
 			]
 		: [];
 	const ready = (ok: boolean) => (ok ? t('Ready') : t('Unavailable'));
+	const capture = caps?.render.webCapture;
 	const render: Row[] = caps
 		? [
 				{ label: 'Native export', value: ready(caps.render.native) },
@@ -247,6 +259,7 @@ function EngineStatusDialog(props: HostedDialogProps<{ engine?: EngineClient | n
 							? t('Needs a browser download')
 							: ready(caps.render.remotionLocal === 'ready'),
 				},
+				...(capture ? [{ label: 'Web content capture', value: webCaptureText(capture) }] : []),
 				{
 					label: 'fframes',
 					value: `${ready(caps.render.fframes === 'ready')}${caps.render.fframesReason ? ` (${caps.render.fframesReason})` : ''}`,

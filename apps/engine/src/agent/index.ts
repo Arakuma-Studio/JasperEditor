@@ -3,6 +3,7 @@ import { mgRegistry } from '@jasper/mg-templates';
 import { defaultRegistries } from '@jasper/project';
 import type { FastifyInstance } from 'fastify';
 import type { HeadlessTextMeasurer } from '../fonts/text-measure.ts';
+import type { CoreServices } from '../tools/services.ts';
 import { AgentApiError, AgentService, type StillCaptureRequest } from './service.ts';
 import type { AgentProjectStore } from './store.ts';
 
@@ -69,12 +70,15 @@ export function createAgentService(app: FastifyInstance): AgentService {
 				method: 'POST',
 				url: '/api/stills',
 				headers,
-				payload: JSON.stringify({
-					envelope: req.envelope,
-					sequenceId: req.sequenceId,
-					frame: req.frame,
-					width: req.width,
-				}),
+				payload: JSON.stringify(
+					// (the stored project as it was read stays one object: it is written, parsed and validated once)
+					await (services.core as CoreServices).exports.documents.compact({
+						envelope: req.envelope,
+						sequenceId: req.sequenceId,
+						frame: req.frame,
+						width: req.width,
+					}),
+				),
 			});
 			if (r.statusCode >= 400) throw fromInject(r.statusCode, r.body);
 			const job = r.json() as { id: string };

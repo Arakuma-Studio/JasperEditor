@@ -1477,7 +1477,6 @@
   "Automatic ({0})": "Automático ({0})",
   "Automatic (10-bit for HDR and ProRes)": "Automático (10 bits para HDR y ProRes)",
   "Automatic (25 GB or 15 % of free disk)": "Automático (25 GB o el 15 % del disco libre)",
-  "Automatic Cleaning": "Limpieza automática",
   "Automatic Click Remover": "Eliminador automático de clics",
   "Automatic Reduction": "Reducción automática",
   "Automatic transcription failed": "Error en la transcripción automática",
@@ -3780,6 +3779,7 @@
   "Go to the next / previous item of the proposal under review: its ghost is selected and the playhead moves to its anchor": "Ve al elemento siguiente / anterior de la propuesta en revisión: se selecciona su fantasma y el cabezal se mueve a su ancla",
   "Golden": "Dorado",
   "Golden Hour": "Hora dorada",
+  "GPU renderer": "Renderizador GPU",
   "GPU-accelerated": "Acelerado por GPU",
   "GPU-accelerated shader effect (exports through Remotion unless native)": "Efecto de sombreador acelerado por GPU (se exporta mediante Remotion salvo que sea nativo)",
   "GPU-accelerated transition (exports through Remotion)": "Transición acelerada por GPU (se exporta mediante Remotion)",
@@ -13896,5 +13896,15 @@
   "Checking the audio needs a Whisper model: download one in Preferences ▸ Transcription": "Comprobar el audio necesita un modelo Whisper: descargue uno en Preferencias ▸ Transcripción",
   "These settings are for Whisper models; Parakeet runs on the CPU and has one accuracy. Standard decodes greedily (with temperature fallback); Best searches 5 beams and is about 1.3–3× slower. With the GPU, the encoder runs there and the decoder on the CPU unless a short measurement shows the GPU faster.": "Estos ajustes son para los modelos Whisper; Parakeet usa la CPU y tiene una sola precisión. Estándar decodifica de forma voraz (con reintento por temperatura); Máxima explora 5 haces y es entre 1,3 y 3 veces más lenta. Con la GPU, el codificador se ejecuta en ella y el decodificador en la CPU, salvo que una medición breve muestre que la GPU es más rápida.",
   "Transcribe the active sequence (its clip media, or its mix) on this computer": "Transcribir la secuencia activa (los medios de sus clips o su mezcla) en este equipo",
-  "Transcripts are made on this computer with NVIDIA Parakeet or OpenAI Whisper (ONNX Runtime); no audio leaves the machine. Models are downloaded once, on request.": "Las transcripciones se crean en este equipo con NVIDIA Parakeet u OpenAI Whisper (ONNX Runtime); ningún audio sale de la máquina. Los modelos se descargan una vez, bajo petición."
+  "Transcripts are made on this computer with NVIDIA Parakeet or OpenAI Whisper (ONNX Runtime); no audio leaves the machine. Models are downloaded once, on request.": "Las transcripciones se crean en este equipo con NVIDIA Parakeet u OpenAI Whisper (ONNX Runtime); ningún audio sale de la máquina. Los modelos se descargan una vez, bajo petición.",
+  "Automatic Rendering and Cleaning": "Renderizado y limpieza automáticos",
+  "Render in advance": "Renderizar por adelantado",
+  "While the editor is open and idle, so that exports start with renders ready": "Mientras el editor está abierto e inactivo, para que las exportaciones empiecen con los renders listos",
+  "Browser for web content": "Navegador para contenido web",
+  "Compositions and effects made with web technology are drawn by a browser. The first time one is rendered, JasperEditor downloads a small build of Chrome from Google (about 120 MB), checks it and keeps it on this computer. When this is off, or until the download is done, the installed Chrome is used, which is slower.": "Las composiciones y los efectos hechos con tecnología web los dibuja un navegador. La primera vez que se renderiza uno, JasperEditor descarga una versión pequeña de Chrome de Google (unos 120 MB), la comprueba y la guarda en este equipo. Si esto está desactivado, o hasta que termine la descarga, se usa el Chrome instalado, que es más lento.",
+  "Download the browser that renders web content faster": "Descargar el navegador que renderiza más rápido el contenido web",
+  "Web content capture": "Captura de contenido web",
+  "Installed Chrome (a faster browser is downloaded on first use)": "Chrome instalado (se descarga un navegador más rápido con el primer uso)",
+  "Installed Chrome (downloading a faster browser)": "Chrome instalado (descargando un navegador más rápido)",
+  "Installed Chrome": "Chrome instalado"
 }
