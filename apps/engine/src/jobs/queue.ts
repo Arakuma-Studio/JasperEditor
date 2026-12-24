@@ -87,6 +87,12 @@ type JobListFilter = {
 	dedupeKeys?: ReadonlySet<string>;
 };
 
+/**
+ * Background kinds an export does not pause: one at a time, on the headroom slots, when no interactive job waits. A
+ * filmstrip is a second of low-priority work, and the user looks at it while the export runs.
+ */
+const RUNS_DURING_EXPORT: ReadonlySet<string> = new Set(['sprite']);
+
 /** Job kinds whose diagnostic log is written when they succeed as well as when they fail. */
 const SUCCESS_LOG_KINDS: ReadonlySet<string> = new Set(['export']);
 
@@ -373,15 +379,25 @@ export class JobQueue {
 				(e) => e.job.kind === 'export' && (e.job.state === 'running' || e.job.state === 'cancelling'),
 			);
 		let used = this.usedSlots;
+		let besideExport =
+			pauseBg &&
+			![...this.entries.values()].some(
+				(e) =>
+					(e.job.priority === 'interactive' && e.job.state === 'queued') ||
+					(RUNS_DURING_EXPORT.has(e.job.kind) && e.granted > 0),
+			);
 		for (const e of queued) {
-			if (pauseBg && e.job.priority === 'background') continue;
+			const aside = pauseBg && e.job.priority === 'background';
+			if (aside && !(besideExport && RUNS_DURING_EXPORT.has(e.job.kind))) continue;
 			if (!this.runners.has(e.job.kind)) continue;
 			// interactive jobs may also use the headroom: they start while an export holds every slot (S04:JB-012)
-			const avail = this.totalSlots + (e.job.priority === 'interactive' ? this.interactiveSlots : 0) - used;
+			const headroom = aside || e.job.priority === 'interactive' ? this.interactiveSlots : 0;
+			const avail = this.totalSlots + headroom - used;
 			let grant: number;
 			if (avail >= e.job.cpuSlots) grant = e.job.cpuSlots;
 			else if (avail >= e.minSlots && avail > 0) grant = avail;
 			else continue;
+			if (aside) besideExport = false;
 			used += grant;
 			this.launch(e, grant);
 		}

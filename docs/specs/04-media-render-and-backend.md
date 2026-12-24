@@ -1073,7 +1073,8 @@ type EngineJob = {
   with fewer slots than requested (never fewer than half). The number of child threads passed to each tool follows
   the granted slots.
 - **JB-013 (P0)** Background-lane processes run at lower OS priority. While an export runs, background jobs are paused
-  by default (Settings: "Pause background tasks while exporting", on).
+  by default (Settings: "Pause background tasks while exporting", on), except filmstrips (`sprite`): one at a time on
+  the interactive headroom, when no interactive job waits.
 - **JB-014 (P0)** Dedupe: submitting a job whose `dedupeKey` matches a queued or running job returns that job instead
   of creating a new one. Artifact jobs whose artifact already exists complete immediately.
 
