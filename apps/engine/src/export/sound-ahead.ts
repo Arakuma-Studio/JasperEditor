@@ -5,7 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { type ExportSettings, ExportSettingsSchema, type ExportStartRequest } from '@jasper/api';
-import type { ProjectDocument } from '@jasper/project';
+import { mixFingerprint, type ProjectDocument, type Sequence, sequenceDuration } from '@jasper/project';
 import { z } from 'zod';
 import type { IdleProject, IdleSource } from '../idle/service.ts';
 import { type JobContext, JobError } from '../jobs/types.ts';
@@ -14,6 +14,7 @@ import type { PlannedExport } from './planner.ts';
 
 const LastSoundSchema = z.object({ sequenceId: z.string(), settings: ExportSettingsSchema });
 type LastSound = { sequenceId: string; settings: ExportSettings };
+type SoundRequest = LastSound & { document: ProjectDocument; revision: number };
 
 /** The export dialog's sound (web `AUDIO_KBPS`), for a project never exported. */
 const defaultSettings = (sequenceId: string): ExportSettings => ({
@@ -33,16 +34,18 @@ type SoundAheadOptions = {
 	dir(): string;
 	/** The native audio engine is there: only it keeps what it renders. */
 	available(): boolean;
-	plan(request: LastSound & { document: ProjectDocument; revision: number }): Promise<PlannedExport>;
-	/** Everything that decides how the export of `planned` sounds. */
-	inputs(planned: PlannedExport): unknown;
-	/** Mixes and encodes the sound of `planned` in the background. */
+	plan(request: SoundRequest): Promise<PlannedExport>;
+	/** Mixes and encodes the sound of a planned export in the background. */
 	render(ctx: JobContext, planned: PlannedExport): Promise<void>;
 };
 
+/** Some clip of the sequence is heard (nested sequences and generated sounds too). */
+export const hasSound = (seq: Sequence): boolean =>
+	Object.values(seq.clips).some((c) => c.kind.endsWith('audio'));
+
 export class SoundAhead {
 	/** The offered sound of each project. */
-	private readonly offered = new Map<string, { key: string; planned: PlannedExport }>();
+	private readonly offered = new Map<string, { key: string; request: SoundRequest }>();
 
 	constructor(private readonly o: SoundAheadOptions) {}
 
@@ -81,13 +84,14 @@ export class SoundAhead {
 			const id = [had?.sequenceId, sequenceId, Object.keys(document.sequences)[0]].find(
 				(s) => s !== undefined && Object.hasOwn(document.sequences, s),
 			);
-			if (!id) return [];
+			const seq = id === undefined ? undefined : (document.sequences[id] as Sequence);
+			if (!id || !seq || !hasSound(seq)) return [];
 			const last = had?.sequenceId === id ? had : { sequenceId: id, settings: defaultSettings(id) };
-			const planned = await this.o.plan({ ...last, document, revision });
-			if (planned.snapshot.audioClips.length === 0) return [];
-			const inputs = JSON.stringify(this.o.inputs(planned));
-			const key = createHash('sha256').update(inputs).digest('hex');
-			this.offered.set(projectId, { key, planned });
+			// (planning the export takes longer than this, on the thread that answers the editor: only when it is made)
+			const range = [seq.inPoint, seq.outPoint, sequenceDuration(seq)];
+			const inputs = [last, mixFingerprint(document, id), seq.master.loudness, range];
+			const key = createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+			this.offered.set(projectId, { key, request: { ...last, document, revision } });
 			return [
 				{
 					key: `export-sound:${key}`,
@@ -110,7 +114,7 @@ export class SoundAhead {
 		const task = this.offered.get(ctx.job.projectId ?? '');
 		if (task?.key !== key)
 			throw new JobError('SOUND_GONE', 'The project changed since this was planned', false);
-		await this.o.render(ctx, task.planned);
+		await this.o.render(ctx, await this.o.plan(task.request));
 		return {};
 	};
 }

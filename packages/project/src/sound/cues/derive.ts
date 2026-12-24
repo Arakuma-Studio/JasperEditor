@@ -12,7 +12,7 @@ import {
 	isSoundPersonality,
 	MUSIC_CARRIES_CUT_REASON,
 	MUSIC_CUT_CONFIDENCE_FACTOR,
-	musicPlaysAt,
+	musicSpans,
 	RUN_KINDS,
 	RUN_MAX_GAP_SEC,
 	RUN_MIN_LENGTH,
@@ -329,9 +329,10 @@ export function deriveCues(
 		const halved = new Set<CueCandidate>();
 		if (style.musicCarriesCuts) {
 			const dialogue = candidates.some((c) => c.kind === 'cut') ? dialogueOf() : [];
+			const music = musicSpans(seq);
 			for (const c of candidates) {
 				if (c.kind !== 'cut' || c.explicit || c.source === 'marker') continue;
-				if (inRanges(dialogue, c.frame) || !musicPlaysAt(seq, c.frame)) continue;
+				if (inRanges(dialogue, c.frame) || !music.some(([a, b]) => a <= c.frame && c.frame < b)) continue;
 				c.confidence = Math.round(c.confidence * MUSIC_CUT_CONFIDENCE_FACTOR * 1e4) / 1e4;
 				c.reason = `${c.reason}; ${MUSIC_CARRIES_CUT_REASON}`.slice(0, 2000);
 				halved.add(c);

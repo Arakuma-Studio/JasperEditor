@@ -15,6 +15,7 @@ import {
 	soundDesignSettingsOf,
 } from '@jasper/project';
 import { z } from 'zod';
+import { hasSound } from '../export/sound-ahead.ts';
 import type { IdleProject, IdleSource } from '../idle/service.ts';
 import { type JobContext, JobError } from '../jobs/types.ts';
 import { type CheckOptions, checkEnvFor, prepareCheck, type SoundCheckDeps } from './check.ts';
@@ -41,8 +42,7 @@ export class CheckAhead {
 				(s) => s !== undefined && Object.hasOwn(document.sequences, s),
 			);
 			const seq = id === undefined ? undefined : (document.sequences[id] as Sequence);
-			if (!id || !seq || !this.deps.ffmpeg.bins.audio?.binary) return [];
-			if (!Object.values(seq.clips).some((c) => c.kind === 'audio')) return [];
+			if (!id || !seq || !hasSound(seq) || !this.deps.ffmpeg.bins.audio?.binary) return [];
 			const last = readSoundDesign((seq as { soundDesign?: unknown }).soundDesign)?.lastCheck;
 			const preset = soundDesignSettingsOf(seq).delivery as SoundDelivery;
 			const target = readSoundCheckTarget(last?.target) ?? undefined;

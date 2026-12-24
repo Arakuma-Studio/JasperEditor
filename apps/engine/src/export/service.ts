@@ -3847,15 +3847,6 @@ export class ExportService {
 		available: () => !!this.deps.ff.bins.audio?.binary,
 		plan: ({ document, revision, sequenceId, settings }) =>
 			this.planOnce({ envelope: { revision, document: adoptDocument(document) }, sequenceId, settings }),
-		inputs: (p) => {
-			const { audioClips, audioMix } = p.snapshot;
-			const files = audioClips.map((c) => {
-				const r = p.media[c.mediaId]?.record;
-				return r && [r.fingerprint, r.sizeBytes, r.mtimeMs];
-			});
-			const { durationSec, normalize } = p.output;
-			return [audioClips, audioMix, files, p.range, durationSec, normalize, deliveryCodecOf(p)];
-		},
 		render: async (ctx, planned) => {
 			await this.renderAudio(planned, ctx, { deliver: true, background: ctx.slots });
 		},
