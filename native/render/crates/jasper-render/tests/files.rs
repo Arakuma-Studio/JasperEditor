@@ -91,7 +91,7 @@ fn damaged_files_never_panic() {
 
 #[test]
 fn jobs_are_checked_before_use() {
-    let head = r#"{"version":1,"width":1920,"height":1080,"fps":[60,1],"output":"o.mp4","sources":{"a":{"path":"a.mp4"}},"programs":{"p":{"fragment":""}}}"#;
+    let head = r#"{"version":1,"width":1920,"height":1080,"fps":[60,1],"output":"o.mp4","sources":{"a":{"path":"a.mp4"},"s":{"path":"s.png","kind":"still","width":8,"height":8}},"programs":{"p":{"fragment":""}}}"#;
     let h = job::parse_header(head).unwrap();
     assert!(job::parse_frames(r#"{"inputs":{"i":{"source":"a","frame":3}},"passes":[{"program":"p","target":"t","textures":{"u":"i"}},{"program":"p","textures":{"u":"t"}}]}"#, &h).is_ok());
     for bad in [
@@ -101,6 +101,7 @@ fn jobs_are_checked_before_use() {
         r#"{"passes":[{"program":"p","textures":{"u":"later"}}]}"#,
         r#"{"passes":[{"program":"p","target":"t"},{"program":"p","target":"t","textures":{"u":"t"}},{"program":"p"}]}"#,
         r#"{"inputs":{"i":{"source":"b","frame":0}},"passes":[{"program":"p"}]}"#,
+        r#"{"inputs":{"i":{"source":"s","frame":0}},"passes":[{"program":"p"}]}"#,
         r#"{"inputs":{"i":{"source":"a","frame":0,"step":-1}},"passes":[{"program":"p"}]}"#,
         r#"{"count":0,"passes":[{"program":"p"}]}"#,
         r#"{"passes":[{"program":"p","vertices":4000000,"instances":60000}]}"#,

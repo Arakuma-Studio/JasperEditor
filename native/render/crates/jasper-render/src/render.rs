@@ -399,6 +399,12 @@ impl Renderer {
         })
     }
 
+    /// Waits until everything drawn so far is done.
+    pub fn wait_idle(&self) {
+        // SAFETY: no arguments.
+        unsafe { (self.cx.gl.Finish)() };
+    }
+
     /// Reads picture `i` of the last batch into main memory (machines without NVENC).
     pub fn read_back(&mut self, i: usize, out: &mut Vec<u8>) -> Result<()> {
         let (w, h) = (self.size.0 as usize, self.size.1 as usize * 3 / 2);

@@ -185,8 +185,10 @@ pub fn parse_frames(line: &str, h: &Header) -> Result<Frames> {
         return Err(bad("frame count, passes or inputs out of range"));
     }
     for (name, i) in &f.inputs {
-        if !h.sources.contains_key(&i.source) {
-            return Err(bad(format!("input {name} names an unknown source")));
+        match h.sources.get(&i.source) {
+            None => return Err(bad(format!("input {name} names an unknown source"))),
+            Some(s) if s.kind == SourceKind::Still => return Err(bad(format!("input {name} is a still: name the source itself as the texture"))),
+            Some(_) => {}
         }
         if !i.step.is_finite() || !(0.0..=1000.0).contains(&i.step) {
             return Err(bad(format!("input {name} has an invalid step")));

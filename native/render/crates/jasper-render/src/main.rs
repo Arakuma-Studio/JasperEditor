@@ -7,7 +7,7 @@ use std::path::Path;
 const USAGE: &str = "usage:
   jasper-render probe                                     what this machine can do, as JSON
   jasper-render render [options] < job.jsonl              renders a job (see src/job.rs)
-      --device auto|nvidia|any|software  --batch N  --window N  --gpu-lanes N  --cpu-lanes N  --cpu-threads N  --stock N
+      --device auto|nvidia|any|software  --batch N  --window N  --gpu-lanes N  --cpu-lanes N  --cpu-threads N  --stock N  --discard 1
   jasper-render compile < programs.jsonl                  compiles {id, fragment, vertex} lines, reports failures
   jasper-render convert rgba|nv12 <w> <h> center|left|nearest < raw > raw   converts one picture to that layout
   jasper-render bench decode <sessions> <frames> <file>...
@@ -73,6 +73,7 @@ fn options(a: &[String]) -> Result<pipeline::Options> {
             "--gpu-lanes" => o.pool.gpu_lanes = n()?.min(64) as usize,
             "--cpu-lanes" => o.pool.cpu_lanes = n()?.min(64) as usize,
             "--cpu-threads" => o.pool.cpu_threads = n()?.min(64),
+            "--discard" => o.discard = n()? == 1,
             "--stock" => o.pool.stock = n()?.min(1024) as usize,
             _ => return Err(Error::new("E_USAGE", USAGE)),
         }

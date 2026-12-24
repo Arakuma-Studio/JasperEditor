@@ -27,11 +27,13 @@ pub struct Options {
     pub window: usize,
     /// `None`: NVIDIA when present, else any OpenGL device.
     pub device: Option<Device>,
+    /// Draws everything and encodes nothing (to measure the rest).
+    pub discard: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64 }, batch: 8, window: 384, device: None }
+        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64 }, batch: 8, window: 384, device: None, discard: false }
     }
 }
 
@@ -92,6 +94,7 @@ fn feed(input: &mut dyn BufRead, h: &Header, ids: &HashMap<String, usize>, pool:
 enum Out {
     Nvenc(Encoder, Arc<Mutex<Option<Mp4Writer>>>),
     Ffmpeg(ff::FileWriter, Vec<u8>),
+    Nothing,
 }
 
 pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report> {
@@ -136,6 +139,7 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
     }
 
     let mut out = match cuda.as_ref().map(Nvenc::open) {
+        _ if opt.discard => Out::Nothing,
         Some(Ok(nv)) => {
             let writer = Arc::new(Mutex::new(None::<Mp4Writer>));
             let w = writer.clone();
@@ -149,7 +153,11 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
         _ if h.fallback_encoder.is_empty() => return Err(Error::new("E_NO_ENCODER", "no NVENC and the job names no fallback encoder")),
         _ => Out::Ffmpeg(ff::FileWriter::create(&h.output, (h.width, h.height), h.fps, &h.fallback_encoder)?, vec![]),
     };
-    let encoder = if matches!(out, Out::Nvenc(..)) { "nvenc" } else { "ffmpeg" };
+    let encoder = match out {
+        Out::Nvenc(..) => "nvenc",
+        Out::Ffmpeg(..) => "ffmpeg",
+        Out::Nothing => "none",
+    };
 
     let cancel = Arc::new(AtomicBool::new(false));
     let batch = opt.batch.clamp(1, 16);
@@ -189,6 +197,7 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
             }
         }
         Out::Ffmpeg(w, _) => w.finish()?,
+        Out::Nothing => {}
     }
     let seconds = start.elapsed().as_secs_f64();
     Ok(Report { frames: count, seconds, fps: count as f64 / seconds, renderer: renderer_name, encoder, decode: stats, timing: time })
@@ -232,6 +241,10 @@ fn draw_all(r: &mut Renderer, h: &Header, rx: &Receiver<Result<Pending>>, out: &
                 time.encode_wait += (t2 - t).as_secs_f64() + t3.elapsed().as_secs_f64();
                 time.download += (t3 - t2).as_secs_f64();
                 count += n as u64;
+            }
+            Out::Nothing => {
+                r.wait_idle();
+                count += r.last_batch() as u64;
             }
             Out::Ffmpeg(w, buf) => {
                 for i in 0..r.last_batch() {
