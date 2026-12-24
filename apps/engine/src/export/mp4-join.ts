@@ -8,9 +8,9 @@
 //
 // Whatever this module does not understand is a `BoxError`: the caller joins those pieces with FFmpeg.
 import { createHash } from 'node:crypto';
-import { open, type FileHandle } from 'node:fs/promises';
+import { type FileHandle, open } from 'node:fs/promises';
 import { crc32 } from 'node:zlib';
-import { BoxError, readBoxes, type Box } from '../color/hdr-boxes.ts';
+import { type Box, BoxError, readBoxes } from '../color/hdr-boxes.ts';
 
 type Rate = { num: number; den: number };
 
@@ -91,8 +91,7 @@ async function readAt(fh: FileHandle, buf: Buffer, at: number): Promise<void> {
 
 async function writeAt(fh: FileHandle, buf: Buffer, at: number): Promise<void> {
 	let done = 0;
-	while (done < buf.length)
-		done += (await fh.write(buf, done, buf.length - done, at + done)).bytesWritten;
+	while (done < buf.length) done += (await fh.write(buf, done, buf.length - done, at + done)).bytesWritten;
 }
 
 /** The `ftyp` and `moov` boxes of a file. */
@@ -302,16 +301,6 @@ const box = (type: string, ...body: Buffer[]): Buffer => {
 };
 const list = (type: string, entries: number, body: Buffer): Buffer => box(type, u32(0, entries), body);
 
-/** Pairs `[count, value]` of equal neighbours. */
-function runLength(n: number, value: (i: number) => number): Buffer {
-	const out: number[] = [];
-	for (let i = 0; i < n; i++) {
-		const v = value(i);
-		if (out.length && out.at(-1) === v) out[out.length - 2]!++;
-		else out.push(1, v);
-	}
-	return numbers(out);
-}
 function numbers(v: ArrayLike<number>): Buffer {
 	const b = Buffer.allocUnsafe(4 * v.length);
 	for (let i = 0; i < v.length; i++) b.writeUInt32BE(v[i]!, 4 * i);
@@ -319,18 +308,14 @@ function numbers(v: ArrayLike<number>): Buffer {
 }
 
 type Chunk = { samples: number; bytes: number; at: number };
-function chunkBoxes(chunks: readonly Chunk[], base: number, wide: boolean): Buffer[] {
+function chunkBoxes(chunks: readonly Chunk[], base: number, wide: boolean): [stsc: Buffer, offsets: Buffer] {
 	const runs: number[] = [];
-	for (const [i, c] of chunks.entries())
-		if (c.samples !== runs.at(-2)) runs.push(i + 1, c.samples, 1);
+	for (const [i, c] of chunks.entries()) if (c.samples !== runs.at(-2)) runs.push(i + 1, c.samples, 1);
 	const at = Buffer.allocUnsafe((wide ? 8 : 4) * chunks.length);
 	for (const [i, c] of chunks.entries())
 		if (wide) at.writeBigUInt64BE(BigInt(base + c.at), 8 * i);
 		else at.writeUInt32BE(base + c.at, 4 * i);
-	return [
-		list('stsc', runs.length / 3, numbers(runs)),
-		list(wide ? 'co64' : 'stco', chunks.length, at),
-	];
+	return [list('stsc', runs.length / 3, numbers(runs)), list(wide ? 'co64' : 'stco', chunks.length, at)];
 }
 
 function mdhd(scale: number, duration: number, language: number): Buffer {
@@ -355,82 +340,157 @@ function rebuilt(b: Buffer, parent: Box, replace: Record<string, Buffer | null>)
 
 const scaled = (v: number, from: number, to: number) => Math.ceil((v * to) / from);
 
+type Copy = { from: number; bytes: number; at: number };
 type JoinInput = {
-	/** In order; one file may be there several times. `crc` null = its bytes are not checked. */
-	pieces: readonly { file: string; crc: number | null }[];
+	/** In order, each as soon as it is there; a file may be there several times. */
+	pieces: readonly Promise<PieceFile>[];
+	/** Frames of all the pieces: the room the index gets in front of the media data depends on it. */
+	frames: number;
 	/** A file with the sound as its only track, made for the same container; null = no sound. */
 	sound: string | null;
 	fps: Rate;
 	output: string;
+	/** The data goes to the disk while it is copied: the caller waits for it there anyway. */
+	sync?: boolean;
 	signal?: AbortSignal;
 };
+/** `crc` null = the bytes are not checked. */
+export type PieceFile = { file: string; crc: number | null };
 
-/** Writes `output`; the number of its frames. */
-export async function joinPieces(o: JoinInput): Promise<number> {
-	const { fps } = o;
-	const unique = [...new Map(o.pieces.map((p, i) => [p.file, { ...p, i }])).values()];
-	const read = new Map<string, Piece>();
-	await lanes(unique, 8, o.signal, async (p) => {
-		read.set(
-			p.file,
-			await readPiece(p.file).catch(async (e) => {
-				if (p.crc !== null && (await fileChecksum(p.file)) !== p.crc) throw new DamagedPieceError(p.i);
-				throw e;
-			}),
-		);
-	});
-	const pieces = o.pieces.map((p) => read.get(p.file)!);
-	const first = pieces[0];
-	if (!first) throw new BoxError('Nothing to join');
-	const entry = descriptionOf(first.trak);
-	for (const p of read.values())
-		if (!descriptionOf(p.trak).equals(entry)) throw new BoxError('Different sample descriptions');
-
+/** Writes `output`; it starts with the first pieces while later ones are still being made. */
+export async function joinPieces(o: JoinInput): Promise<void> {
+	const { fps, frames } = o;
 	// The picture's time base: whole frame periods, fine enough for players that round to it (as FFmpeg's `mov`).
 	let scale = fps.num;
 	while (scale < 10_000) scale *= 2;
 	const step = (scale / fps.num) * fps.den;
-	const frames = pieces.reduce((n, p) => n + p.samples.count, 0);
-	const reorder = pieces.reduce((n, p) => Math.max(n, p.reorder), 0);
-	const pictureMs = scaled(frames * step, scale, MOVIE_SCALE);
+	const every = Math.max(1, Math.round(fps.num / fps.den / 2));
 
-	const sound = o.sound === null ? null : await readSound(o.sound);
-
-	// Where everything goes, from the start of the media data
+	const pieces: Piece[] = [];
 	const video: Chunk[] = [];
 	const audio: Chunk[] = [];
-	const jobs: { piece: number; copies: { from: number; bytes: number; at: number }[] }[] = [];
-	const soundCopies: { from: number; bytes: number; at: number }[] = [];
+	/** Where the next bytes go, from the start of the media data. */
 	let at = 0;
 	let frame = 0;
-	const addSound = (to: number) => {
-		if (!sound || to <= sound.done) return;
+	let entry: Buffer = Buffer.alloc(0);
+	/** Where the media data starts: after room for the largest index this many frames can need. */
+	let base = 0;
+
+	const sound = o.sound === null ? null : await readSound(o.sound);
+	const addSound = (to: number): Copy[] => {
+		if (!sound || to <= sound.done) return [];
 		const bytes = sound.samples.bytes(sound.done, to);
+		const copy = { from: sound.samples.at + sound.samples.bytes(0, sound.done), bytes, at };
 		audio.push({ samples: to - sound.done, bytes, at });
-		soundCopies.push({ from: sound.samples.at + sound.samples.bytes(0, sound.done), bytes, at });
 		sound.done = to;
 		at += bytes;
+		return [copy];
 	};
-	const every = Math.max(1, Math.round(fps.num / fps.den / 2));
-	for (const [i, p] of pieces.entries()) {
-		const copies: { from: number; bytes: number; at: number }[] = [];
-		for (let k = 0; k < p.samples.count; k += every) {
-			const to = Math.min(p.samples.count, k + every);
-			const bytes = p.samples.bytes(k, to);
-			video.push({ samples: to - k, bytes, at });
-			copies.push({ from: p.samples.at + p.samples.bytes(0, k), bytes, at });
-			at += bytes;
-			addSound(sound ? sound.until(((frame + to) * fps.den) / fps.num) : 0);
+	const out = await open(o.output, 'w');
+	const buffers: Buffer[] = [];
+	const running = new Set<Promise<void>>();
+	const failures: unknown[] = [];
+	/** Copies ranges of a file to their places, a few files at a time. */
+	const copy = async (file: string, copies: readonly Copy[], crc: number | null, index = -1) => {
+		if (running.size >= LANES) await Promise.race(running);
+		if (!copies.length || failures.length) return;
+		const work = async () => {
+			const buf = buffers.pop() ?? Buffer.allocUnsafe(BLOCK);
+			const got = await copyRanges(file, out, buf, base, copies, crc !== null, o.signal);
+			if (crc !== null && got !== crc) throw new DamagedPieceError(index);
+			buffers.push(buf);
+		};
+		const p = work()
+			.catch((e) => void failures.push(e))
+			.finally(() => running.delete(p));
+		running.add(p);
+	};
+	let copying = true;
+	const syncing = (async () => {
+		while (o.sync && copying && !failures.length) {
+			if (base) await out.datasync();
+			await new Promise((r) => setImmediate(r));
 		}
-		jobs.push({ piece: i, copies });
-		frame += p.samples.count;
+	})().catch((e) => void failures.push(e));
+	try {
+		for (const [i, coming] of o.pieces.entries()) {
+			const { file, crc } = await coming;
+			o.signal?.throwIfAborted();
+			if (failures.length) break;
+			const p = await readPiece(file).catch(async (e) => {
+				if (crc !== null && (await fileChecksum(file)) !== crc) throw new DamagedPieceError(i);
+				throw e;
+			});
+			if (!i) {
+				entry = descriptionOf(p.trak);
+				const chunks = frames / every + o.pieces.length + 1;
+				const room = p.ftyp.length + p.trak.moov.length + (sound?.index ?? 0) + 16 * frames + 40 * chunks;
+				base = Math.ceil((room + 4096) / 4096) * 4096;
+			} else if (!descriptionOf(p.trak).equals(entry)) throw new BoxError('Different sample descriptions');
+			pieces.push(p);
+			const mine: Copy[] = [];
+			const beside: Copy[] = [];
+			for (let k = 0; k < p.samples.count; k += every) {
+				const to = Math.min(p.samples.count, k + every);
+				const bytes = p.samples.bytes(k, to);
+				video.push({ samples: to - k, bytes, at });
+				mine.push({ from: p.samples.at + p.samples.bytes(0, k), bytes, at });
+				at += bytes;
+				if (sound) beside.push(...addSound(sound.until(((frame + to) * fps.den) / fps.num)));
+			}
+			frame += p.samples.count;
+			await copy(file, mine, crc, i);
+			if (o.sound !== null) await copy(o.sound, beside, null);
+		}
+		if (o.sound !== null && sound) await copy(o.sound, addSound(sound.samples.count), null);
+		await Promise.all(running);
+		if (failures.length) throw failures[0];
+		if (frame !== frames) throw new BoxError(`${frame} frames instead of ${frames}`);
+		const first = pieces[0]!;
+		const index = Buffer.concat([
+			first.ftyp,
+			indexOf({ pieces, first, entry, frames, scale, step, fps, video, audio, base, media: at, sound }),
+		]);
+		const wide = at + 8 > U32;
+		const free = base - index.length - (wide ? 16 : 8);
+		if (free < 8) throw new BoxError('The index is larger than its room');
+		const tail = Buffer.alloc(base - index.length);
+		tail.writeUInt32BE(free, 0);
+		tail.write('free', 4, 'latin1');
+		tail.writeUInt32BE(wide ? 1 : at + 8, free);
+		tail.write('mdat', free + 4, 'latin1');
+		if (wide) tail.writeBigUInt64BE(BigInt(at + 16), free + 8);
+		await writeAt(out, Buffer.concat([index, tail]), 0);
+	} finally {
+		failures.push(null); // (nothing new starts)
+		await Promise.all(running);
+		copying = false;
+		await syncing;
+		await out.close();
 	}
-	if (sound) addSound(sound.samples.count);
-	const media = at;
+}
 
-	// The index
+/** The `moov` box. */
+function indexOf(o: {
+	pieces: readonly Piece[];
+	first: Piece;
+	entry: Buffer;
+	frames: number;
+	scale: number;
+	step: number;
+	fps: Rate;
+	video: readonly Chunk[];
+	audio: readonly Chunk[];
+	base: number;
+	media: number;
+	sound: Sound | null;
+}): Buffer {
+	const { pieces, first, frames, scale, step, base, sound } = o;
+	const reorder = pieces.reduce((n, p) => Math.max(n, p.reorder), 0);
+	const pictureMs = scaled(frames * step, scale, MOVIE_SCALE);
+	const wide = base + o.media > U32;
 	const tables: Buffer[] = [
-		videoDescription(entry, media, frames, fps),
+		videoDescription(o.entry, pieces, frames, o.fps),
 		list('stts', 1, u32(frames, step)),
 	];
 	if (pieces.some((p) => p.sync)) {
@@ -443,73 +503,36 @@ export async function joinPieces(o: JoinInput): Promise<number> {
 		tables.push(list('stss', keys.length, numbers(keys)));
 	}
 	if (reorder) {
-		const offsets = new Float64Array(frames);
-		let n = 0;
-		for (const p of pieces) {
-			for (let k = 0; k < p.samples.count; k++) offsets[n + k] = (p.shown[k]! - k + reorder) * step;
-			n += p.samples.count;
-		}
-		const runs = runLength(frames, (i) => offsets[i]!);
-		tables.push(list('ctts', runs.length / 8, runs));
+		// pairs `[count, offset]` of equal neighbours
+		const runs: number[] = [];
+		for (const p of pieces)
+			for (let k = 0; k < p.samples.count; k++) {
+				const offset = (p.shown[k]! - k + reorder) * step;
+				if (runs.length && runs.at(-1) === offset) runs[runs.length - 2]!++;
+				else runs.push(1, offset);
+			}
+		tables.push(list('ctts', runs.length / 2, numbers(runs)));
 	}
+	const [stsc, offsets] = chunkBoxes(o.video, base, wide);
 	const sizes = Buffer.concat(pieces.map((p) => numbers(p.sizes)));
+	const stbl = box('stbl', ...tables, stsc, box('stsz', u32(0, 0, frames), sizes), offsets);
 	const { moov: b, box: trak } = first.trak;
-	const index = (base: number, wide: boolean): Buffer => {
-		const stbl = box(
-			'stbl',
-			...tables,
-			...order(chunkBoxes(video, base, wide), box('stsz', u32(0, 0, frames), sizes)),
-		);
-		const mdia = need(b, trak, 'mdia');
-		const minf = rebuilt(b, need(b, mdia, 'minf'), { stbl });
-		const pictureTrak = box(
-			'trak',
-			tkhd(first.trak, 1, pictureMs),
-			box('edts', list('elst', 1, u32(pictureMs, reorder * step, 0x10000))),
-			rebuilt(b, mdia, { mdhd: mdhd(scale, frames * step, mdhdOf(first.trak).language), minf }),
-		);
-		const matrix = u32(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000);
-		const length = Math.max(pictureMs, sound?.ms ?? 0);
-		return box(
-			'moov',
-			box(
-				'mvhd',
-				u32(0, 0, 0, MOVIE_SCALE, length, 0x10000, 0x1000000, 0, 0),
-				matrix,
-				u32(0, 0, 0, 0, 0, 0, sound ? 3 : 2),
-			),
-			pictureTrak,
-			...(sound ? [sound.trak(chunkBoxes(audio, base, wide))] : []),
-		);
-	};
-	const wide = first.ftyp.length + media + 48 * frames + (o.sound ? 32 * audio.length : 0) + (64 << 20) > U32;
-	const head = first.ftyp.length + index(0, wide).length + (wide ? 16 : 8);
-	const mdat = Buffer.alloc(wide ? 16 : 8);
-	mdat.writeUInt32BE(wide ? 1 : media + 8, 0);
-	mdat.write('mdat', 4, 'latin1');
-	if (wide) mdat.writeBigUInt64BE(BigInt(media + 16), 8);
-
-	const out = await open(o.output, 'w');
-	try {
-		await out.truncate(head + media);
-		await writeAt(out, Buffer.concat([first.ftyp, index(head, wide), mdat]), 0);
-		const buffers: Buffer[] = [];
-		const all: { file: string; crc: number | null; piece: number; copies: typeof soundCopies }[] = jobs.map((j) => ({
-			...j,
-			file: pieces[j.piece]!.file,
-			crc: o.pieces[j.piece]!.crc,
-		}));
-		if (o.sound !== null) all.unshift({ file: o.sound, crc: null, piece: -1, copies: soundCopies });
-		await lanes(all, LANES, o.signal, async (job) => {
-			const buf = buffers.pop() ?? Buffer.allocUnsafe(BLOCK);
-			const crc = await copyRanges(job.file, out, buf, head, job.copies, job.crc !== null, o.signal);
-			if (job.crc !== null && crc !== job.crc) throw new DamagedPieceError(job.piece);
-			buffers.push(buf);
-		});
-	} finally {
-		await out.close();
-	}
-	return frames;
+	const mdia = need(b, trak, 'mdia');
+	const minf = rebuilt(b, need(b, mdia, 'minf'), { stbl });
+	const picture = box(
+		'trak',
+		tkhd(first.trak, 1, pictureMs),
+		box('edts', list('elst', 1, u32(pictureMs, reorder * step, 0x10000))),
+		rebuilt(b, mdia, { mdhd: mdhd(scale, frames * step, mdhdOf(first.trak).language), minf }),
+	);
+	const length = Math.max(pictureMs, sound?.ms ?? 0);
+	const mvhd = box(
+		'mvhd',
+		u32(0, 0, 0, MOVIE_SCALE, length, 0x10000, 0x1000000, 0, 0),
+		u32(0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000),
+		u32(0, 0, 0, 0, 0, 0, sound ? 3 : 2),
+	);
+	return box('moov', mvhd, picture, ...(sound ? [sound.trak(...chunkBoxes(o.audio, base, wide))] : []));
 }
 
 /** Copies ascending ranges of a file into `out`; the checksum of the whole file when it is asked for. */
@@ -517,8 +540,8 @@ async function copyRanges(
 	file: string,
 	out: FileHandle,
 	buf: Buffer,
-	head: number,
-	copies: readonly { from: number; bytes: number; at: number }[],
+	base: number,
+	copies: readonly Copy[],
 	check: boolean,
 	signal?: AbortSignal,
 ): Promise<number> {
@@ -539,7 +562,7 @@ async function copyRanges(
 				const r = copies[c]!;
 				const a = Math.max(at, r.from);
 				const z = Math.min(stop, r.from + r.bytes);
-				if (z > a) await writeAt(out, part.subarray(a - at, z - at), head + r.at + a - r.from);
+				if (z > a) await writeAt(out, part.subarray(a - at, z - at), base + r.at + a - r.from);
 				if (r.from + r.bytes > stop) break;
 			}
 			at = stop;
@@ -550,10 +573,8 @@ async function copyRanges(
 	}
 }
 
-/** `stsc`, `stsz` and the chunk offsets in the order FFmpeg writes them. */
-const order = ([stsc, offsets]: Buffer[], stsz: Buffer): Buffer[] => [stsc!, stsz, offsets!];
-
-function videoDescription(entry: Buffer, media: number, frames: number, fps: Rate): Buffer {
+function videoDescription(entry: Buffer, pieces: readonly Piece[], frames: number, fps: Rate): Buffer {
+	const media = pieces.reduce((n, p) => n + p.samples.bytes(0, p.samples.count), 0);
 	const rate = Math.min(U32, Math.round((media * 8 * fps.num) / (frames * fps.den)));
 	const out = Buffer.concat([entry, box('btrt', u32(0, rate, rate))]);
 	out.writeUInt32BE(out.length, 0);
@@ -567,7 +588,9 @@ type Sound = {
 	/** The first sample that starts at or after `sec`. */
 	until: (sec: number) => number;
 	ms: number;
-	trak: (chunks: Buffer[]) => Buffer;
+	/** Bytes of its index. */
+	index: number;
+	trak: (stsc: Buffer, offsets: Buffer) => Buffer;
 };
 async function readSound(file: string): Promise<Sound> {
 	const { moov: b } = await readIndex(file);
@@ -612,8 +635,9 @@ async function readSound(file: string): Promise<Sound> {
 		done: 0,
 		until,
 		ms,
-		trak: ([stsc, offsets]) => {
-			const stbl = rebuilt(b, need(b, minf, 'stbl'), { stsc: stsc!, stco: offsets!, co64: offsets! });
+		index: b.length,
+		trak: (stsc, offsets) => {
+			const stbl = rebuilt(b, need(b, minf, 'stbl'), { stsc, stco: offsets, co64: offsets });
 			return rebuilt(b, from.box, {
 				tkhd: tkhd(from, 2, ms),
 				edts,
@@ -621,26 +645,4 @@ async function readSound(file: string): Promise<Sound> {
 			});
 		},
 	};
-}
-
-/** Runs `work` on every item, `n` at a time; the first failure stops the rest and is thrown when none runs. */
-async function lanes<T>(
-	items: readonly T[],
-	n: number,
-	signal: AbortSignal | undefined,
-	work: (item: T) => Promise<void>,
-): Promise<void> {
-	let next = 0;
-	const failures: unknown[] = [];
-	const lane = async () => {
-		while (!failures.length && next < items.length)
-			try {
-				signal?.throwIfAborted();
-				await work(items[next++]!);
-			} catch (e) {
-				failures.push(e);
-			}
-	};
-	await Promise.all(Array.from({ length: Math.min(n, items.length) }, lane));
-	if (failures.length) throw failures[0];
 }

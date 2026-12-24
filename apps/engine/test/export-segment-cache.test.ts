@@ -2,7 +2,7 @@
 // nothing, an edit of one clip renders only the chunks that show it, and the joined file has the exact frames and
 // timestamps of an export rendered whole and the same picture, also at the joins.
 import { spawnSync } from 'node:child_process';
-import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ExportResultSchema } from '@jasper/api';
 import { compareVideos } from '@jasper/testkit/oracle';
@@ -208,6 +208,8 @@ describe('export segment cache', { timeout: 600_000 }, () => {
 		const bytes = readFileSync(newest);
 		bytes[bytes.length >> 1]! ^= 0xff;
 		writeFileSync(newest, bytes);
+		// (the earlier file itself was touched: it is not given out as this export's)
+		utimesSync(first.file, 1, 1);
 		const again = await run(d, '0.5-2');
 		expect(again.encoded).toBe(1);
 		expect(framesOf(again.file)).toEqual(framesOf(first.file));
