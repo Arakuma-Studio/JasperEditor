@@ -25,7 +25,7 @@ import { htmlProgram, remotionProgram } from './sources.ts';
 import { FrameStore, readPicture, type StoredPicture } from './store.ts';
 
 /** Bumped when the same page would give other pixels (driver, reset, colour): part of every key. */
-export const WEB_CAPTURE_VERSION = 1;
+export const WEB_CAPTURE_VERSION = 2;
 
 export type CaptureSource =
 	| {

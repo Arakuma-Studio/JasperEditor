@@ -79,9 +79,6 @@ function glArgs(gl: string | null): string[] {
 	return [`--use-gl=${gl}`];
 }
 
-/** Whether GPU rasterisation is worth forcing: a real back end (software GL rasterises slower than Skia on the CPU). */
-const onGpu = (gl: string | null) => gl !== null && gl !== 'swangle' && gl !== 'swiftshader';
-
 export function shellArgs(o: ShellOptions): string[] {
 	return [
 		'about:blank',
@@ -133,7 +130,10 @@ export function shellArgs(o: ShellOptions): string[] {
 		'--disable-new-content-rendering-timeout',
 		...(o.controlled ? ['--enable-begin-frame-control', '--run-all-compositor-stages-before-draw'] : []),
 		...glArgs(o.gl),
-		...(onGpu(o.gl) ? ['--enable-gpu-rasterization'] : []),
+		// WebGL and the compositor use `gl`; what the page paints is drawn by the CPU. On the GPU Skia keeps glyphs and blurred
+		// masks between frames and pages: large text then depends on what the browser drew before, and shadows got lost.
+		'--disable-gpu-rasterization',
+		'--disable-accelerated-2d-canvas',
 	];
 }
 

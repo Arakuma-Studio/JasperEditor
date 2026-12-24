@@ -18,7 +18,7 @@ import {
 import type { BakeVariant, MasterPart, Rect } from './layer.ts';
 
 /** Bumped whenever a bake's pixels would change for the same inputs (recipe, encoder settings, normalisation). */
-export const LAYER_BAKE_VERSION = 2;
+export const LAYER_BAKE_VERSION = 3;
 export const KEY_RE = /^[0-9a-f]{40}$/;
 
 /** Environment of the renders (one per engine process; part of every key). */

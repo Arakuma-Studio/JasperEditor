@@ -38,9 +38,10 @@ the download off; `render.webCapture` of the capabilities, shown in Engine Statu
 
 Text is hinted as the full Chrome does with fontconfig's defaults (`--font-render-hinting=slight`). The captured frames of a
 real card were then the bytes of Remotion's own render in the full Chrome of the same back end (CPU: 4 of 4 frames; GPU: 3
-of 4, the fourth differed in 2 pixels). GPU and CPU rasterisation themselves differ at edges and thin lines. Masters of
-composition clips used to be drawn on the CPU; they are drawn on the GPU now where the probe found one, as the Program
-monitor and the baked layers are.
+of 4, the fourth differed in 2 pixels). GPU and CPU rasterisation themselves differ at edges and thin lines.
+
+What a page paints is drawn by the CPU (`--disable-gpu-rasterization`, `--disable-accelerated-2d-canvas`); WebGL and the
+compositor use the GPU where the probe found one. See Order.
 
 ## Clock
 
@@ -79,6 +80,12 @@ A picture must not depend on the frames drawn before it. `--disable-partial-rast
 old edges stay beside new ones: `compositions/src/repaint.tsx`), and before a picture the layers are thrown away with
 `content-visibility: hidden` on the body for one frame, because an animated layer keeps the resolution it was first
 drawn at. Pages that use `IntersectionObserver` or are scrolled would notice, and are captured without this.
+
+Drawing on the GPU breaks the rule from outside the page: Skia keeps glyphs and blurred masks between frames and pages.
+Measured (user's PC, shell 149, `angle-egl`): the same card after another one in the same browser differed in 39 of 40
+frames by 1-2/255, and by nothing after itself or in a fresh browser; on the CPU by nothing in any order. Eleven cards at
+once, 66 captures of 64 frames: 727 frames differed on the GPU, none on the CPU. The Program monitor draws on the GPU, so
+its edges differ slightly from an export's.
 
 ## Lanes
 

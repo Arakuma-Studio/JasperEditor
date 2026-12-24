@@ -18,6 +18,8 @@ import { tempAppdir } from './helpers.ts';
 
 const SHELL =
 	process.env.JASPER_CAPTURE_BROWSER || findHeadlessShell([join(homedir(), '.cache', 'ms-playwright')]);
+/** Software, or `JASPER_CAPTURE_GL=angle-egl` on a computer with a GPU: some faults are only there. */
+const GL = process.env.JASPER_CAPTURE_GL || 'swangle';
 const [W, H] = [320, 180];
 const FPS = 30;
 const FRAMES = 24;
@@ -38,6 +40,14 @@ const WEBGL = `
 	g.bindBuffer(g.ARRAY_BUFFER, g.createBuffer());
 	g.bufferData(g.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), g.STATIC_DRAW);
 	g.enableVertexAttribArray(0); g.vertexAttribPointer(0, 2, g.FLOAT, false, 0, 0);`;
+
+/** Large letters that grow: a GPU rasteriser keeps what it made for them, also from page to page. */
+const letters = (text: string) =>
+	page(
+		`<div id=a>${text}</div>`,
+		"window.__seek = (t) => { a.style.transform = 'translate(-50%,-50%) scale(' + (.55 + t * .5) + ')'; };",
+		'#a{position:absolute;left:50%;top:50%;font:900 250px sans-serif;white-space:nowrap;color:#f42}',
+	);
 
 /** Pages of every kind; `distinct`: pictures their 24 frames have. */
 const PAGES: Record<string, { html: string; distinct: number }> = {
@@ -73,6 +83,7 @@ const PAGES: Record<string, { html: string; distinct: number }> = {
 		),
 		distinct: 17,
 	},
+	letters: { html: letters('47'), distinct: FRAMES },
 	video: {
 		html: page(
 			`<video src="v.webm" muted preload=auto width=${W} height=${H}></video>`,
@@ -117,7 +128,7 @@ describe.skipIf(process.env.MG_E2E !== '1')('captured frames of real pages', () 
 	const make = (store: string, maxLanes = 2) =>
 		new WebCaptureService({
 			dir: join(dir, store),
-			browser: async () => ({ executable: SHELL!, controlled: true, gl: 'swangle' }),
+			browser: async () => ({ executable: SHELL!, controlled: true, gl: GL }),
 			maxLanes,
 			log: (l) => log.push(l),
 		});
@@ -152,10 +163,12 @@ describe.skipIf(process.env.MG_E2E !== '1')('captured frames of real pages', () 
 			executablePath: SHELL,
 			args: [
 				'--use-gl=angle',
-				'--use-angle=swiftshader',
+				`--use-angle=${GL === 'swangle' ? 'swiftshader' : 'gl-egl'}`,
 				'--force-color-profile=srgb',
 				'--font-render-hinting=slight',
 				'--disable-partial-raster',
+				'--disable-gpu-rasterization',
+				'--disable-accelerated-2d-canvas',
 			],
 		});
 	}, 120_000);
@@ -232,10 +245,22 @@ describe.skipIf(process.env.MG_E2E !== '1')('captured frames of real pages', () 
 		}
 	}, 120_000);
 
+	it('gives a page the same pixels whatever its browser drew before', async () => {
+		writeFileSync(join(dir, 'letters-before.html'), letters('308'));
+		const [fresh, used] = [make('fresh', 1), make('used', 1)];
+		try {
+			const alone = await fresh.capture(request('letters'));
+			await used.capture(request('letters-before'));
+			expectSame(await frames((await used.capture(request('letters'))).dir), await frames(alone.dir));
+		} finally {
+			await Promise.all([fresh.stop(), used.stop()]);
+		}
+	}, 120_000);
+
 	it('captures every frame, with the same pixels, in a browser that tells no changes', async () => {
 		const plain = new WebCaptureService({
 			dir: join(dir, 'plain'),
-			browser: async () => ({ executable: SHELL!, controlled: false, gl: 'swangle' }),
+			browser: async () => ({ executable: SHELL!, controlled: false, gl: GL }),
 			maxLanes: 1,
 		});
 		try {
