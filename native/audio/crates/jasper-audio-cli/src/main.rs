@@ -299,6 +299,7 @@ fn main() {
     let r = match a.first().map(|s| s.as_str()) {
 		Some("pass") if a.len() == 5 => pass(&a[1..]),
 		Some("encode") if a.len() == 5 => encode(&a[1..]),
+		Some("stems") if a.len() == 2 => stems(&a[1..]),
 		Some("export") if a.len() >= 2 => export(&a[1..]),
 		_ => Err("usage: jasper-audio export <job.json> [--wav <path>] | stems <job.json> | pass <in> <gainDb> <ceilingDb> <out> | encode <ffmpeg> <in> <kbps> <out>".into()),
 	};
