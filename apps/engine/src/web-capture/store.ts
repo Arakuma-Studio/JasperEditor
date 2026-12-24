@@ -260,8 +260,8 @@ export class FrameStore {
 		await f?.close();
 	}
 
-	/** The pixels of a picture: `w * h` RGBA, premultiplied. */
-	async pixels(n: number): Promise<Buffer> {
+	/** A picture as it is stored. */
+	async packed(n: number): Promise<PackedPicture> {
 		const p = this.index.pictures[n];
 		if (!p) throw new RangeError(`The store has no picture ${n}`);
 		const data = Buffer.alloc(p.size);
@@ -272,11 +272,18 @@ export class FrameStore {
 		} finally {
 			if (f !== this.file) await f.close();
 		}
+		const { x, y, w, h, codec } = p;
+		return { x, y, w, h, codec, data };
+	}
+
+	/** The pixels of a picture: `w * h` RGBA, premultiplied. */
+	async pixels(n: number): Promise<Buffer> {
+		const p = await this.packed(n);
 		const size = p.w * p.h * 4;
-		let out: Buffer = data;
+		let out = Buffer.from(p.data.buffer, p.data.byteOffset, p.data.length);
 		if (p.codec === 1) {
 			if (!zstdDecompress) throw new Error('This Node.js cannot read zstd (22.15 and newer can)');
-			out = await promisify(zstdDecompress)(data, { maxOutputLength: Math.max(1, size) });
+			out = await promisify(zstdDecompress)(p.data, { maxOutputLength: Math.max(1, size) });
 		}
 		if (out.length !== size) throw new Error('Damaged frame store: a picture has the wrong size');
 		return out;

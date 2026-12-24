@@ -16,7 +16,8 @@ export function remotionProgram(
 		compositionId: string;
 		inputProps: Record<string, unknown>;
 		fps: number;
-		durationInFrames?: number;
+		/** Length at `fps`; the composition must give the same one for these props. */
+		durationInFrames: number;
 	},
 ): PageProgram {
 	const props = JSON.stringify(p.inputProps);
@@ -54,10 +55,12 @@ export function remotionProgram(
 			await page.run(`window.remotion_setBundleMode({ type: 'evaluation' })`);
 			await ready(page, 'evaluate its compositions');
 			await page.evaluate(`window.remotion_calculateComposition(${id}).then((c) => {
+				const frames = Math.abs(c.fps - ${p.fps}) > 1e-3 ? Math.max(1, Math.round((c.durationInFrames * ${p.fps}) / c.fps)) : c.durationInFrames;
+				if (frames !== ${p.durationInFrames}) throw new Error('The composition has ' + frames + ' frames with these props, not ${p.durationInFrames}');
 				window.remotion_setBundleMode({
 					type: 'composition', compositionName: ${id},
 					serializedResolvedPropsWithSchema: c.serializedResolvedPropsWithCustomSchema,
-					compositionDurationInFrames: ${p.durationInFrames ?? 'c.durationInFrames'},
+					compositionDurationInFrames: ${p.durationInFrames},
 					compositionFps: ${p.fps}, compositionHeight: ${p.height}, compositionWidth: ${p.width},
 					compositionDefaultCodec: c.defaultCodec, compositionDefaultOutName: c.defaultOutName,
 					compositionDefaultVideoImageFormat: c.defaultVideoImageFormat,

@@ -14,6 +14,7 @@ import { JobError } from '../jobs/types.ts';
 import { serveHtmlPage } from '../mg-bundles/html.ts';
 import { serveBundleForMeasuring } from '../mg-bundles/text-measure.ts';
 import { BrowserPool, type PooledBrowser } from '../remotion/browser-pool.ts';
+import { atomicWriteJson } from '../tools/fs.ts';
 import { BrowserGoneError } from './cdp.ts';
 import { PageDriver, PageError, type PageProgram } from './driver.ts';
 import { PicturePacker } from './pack.ts';
@@ -80,6 +81,8 @@ export type WebCaptureOptions = {
 	/** Pages of all captures together (default: half the cores, at most 8). */
 	maxLanes?: number;
 	timeoutMs?: number;
+	/** A store is about to be used (cache bookkeeping). */
+	onUse?(dir: string): void;
 	log?(line: string): void;
 };
 
@@ -93,6 +96,8 @@ const PICTURES_PER_LANE = 3;
 const AUDIT_FRAMES = 120;
 /** Browsers lost during one capture before it fails. */
 const MAX_LOSSES = 3;
+/** Frames `read` prepares ahead of the one being written. */
+const READ_AHEAD = 4;
 const LANE_BYTES = 400 * 1024 * 1024;
 const PAGE_TIMEOUT_MS = 60_000;
 
@@ -178,6 +183,41 @@ export class WebCaptureService {
 		}
 	}
 
+	/**
+	 * Hands frames `[start, start + count)` of a store to `write` in order, as RGBA with straight alpha. The buffer of a
+	 * picture that lasts several frames is the same one each time.
+	 */
+	async read(
+		dir: string,
+		start: number,
+		count: number,
+		write: (frame: Uint8Array) => Promise<void>,
+		signal?: AbortSignal,
+	): Promise<void> {
+		const store = await FrameStore.load(dir);
+		if (!store) throw new JobError('MG_RENDER_FAILED', 'The captured frames cannot be read', true);
+		const { width, height, frames } = store.index;
+		const ahead = new Map<number, Promise<Uint8Array>>();
+		for (let f = start; f < start + count; f++) {
+			if (signal?.aborted) throw cancelled();
+			const wanted = new Set<number>();
+			for (let g = f; g < Math.min(start + count, f + READ_AHEAD); g++) wanted.add(frames[g]!);
+			for (const n of ahead.keys()) if (!wanted.has(n)) ahead.delete(n);
+			for (const n of wanted) {
+				if (ahead.has(n)) continue;
+				const p = store.packed(n).then((picture) => this.workers().straight(picture, width, height));
+				p.catch(() => undefined);
+				ahead.set(n, p);
+			}
+			await write(await ahead.get(frames[f]!)!);
+		}
+	}
+
+	private workers(): PicturePacker {
+		this.packer ??= new PicturePacker(Math.max(2, Math.min(8, Math.floor(availableParallelism() / 3))));
+		return this.packer;
+	}
+
 	async stop(): Promise<void> {
 		await Promise.all([this.pool.stop(), this.packer?.close()]);
 	}
@@ -228,6 +268,7 @@ export class WebCaptureService {
 		o: CaptureOptions,
 	): Promise<CaptureResult> {
 		const dir = join(this.o.dir, key);
+		this.o.onUse?.(dir);
 		const store = await FrameStore.open(dir, req);
 		const missing: number[] = [];
 		for (const s of normaliseSpans(req.spans, req.frameCount))
@@ -245,17 +286,15 @@ export class WebCaptureService {
 		if (missing.length === 0) return result(0, !browser.controlled);
 		if (o.signal?.aborted) throw cancelled();
 		const served = await serve(req);
-		const task = new CaptureTask(store, req, served.program, missing, !browser.controlled, o, {
+		const task = new CaptureTask(store, served.program, missing, !browser.controlled, o, {
 			acquire: () => this.pool.acquire({ key: JSON.stringify(browser), launch: () => launchShell(browser) }),
-			pack: (png) => {
-				this.packer ??= new PicturePacker(Math.max(2, Math.min(8, Math.floor(availableParallelism() / 3))));
-				return this.packer.pack(png, req.width, req.height);
-			},
+			pack: (png) => this.workers().pack(png, req.width, req.height),
 			timeoutMs: this.o.timeoutMs ?? PAGE_TIMEOUT_MS,
 		});
 		const onAbort = () => task.cancel();
 		o.signal?.addEventListener('abort', onAbort, { once: true });
 		const t0 = performance.now();
+		let unsaved = null as Error | null;
 		try {
 			const want = Math.min(
 				o.lanes ?? this.maxLanes,
@@ -274,11 +313,20 @@ export class WebCaptureService {
 			await task.settle();
 			await store
 				.flush()
-				.catch((e: Error) => o.log?.(`web-capture: the store was not written: ${e.message}`));
+				.then(() =>
+					atomicWriteJson(join(dir, 'meta.json'), {
+						kind: 'web-frames',
+						lastUsedAt: new Date().toISOString(),
+					}),
+				)
+				.catch((e: Error) => {
+					unsaved = e;
+				});
 			await store.close();
 			await served.close();
 		}
 		if (o.signal?.aborted) throw cancelled();
+		if (unsaved) throw new JobError('E_IO', `The captured frames were not written: ${unsaved.message}`, true);
 		o.log?.(
 			`web-capture: ${missing.length} frame(s) of ${req.width}x${req.height} in ${Math.round(performance.now() - t0)} ms: ${task.pictures} picture(s) taken, ${store.index.pictures.length} distinct in the store${task.every ? ', every frame captured' : ''}`,
 		);
@@ -402,7 +450,6 @@ class CaptureTask {
 
 	constructor(
 		private readonly store: FrameStore,
-		private readonly req: CaptureRequest,
 		private readonly program: PageProgram,
 		missing: readonly number[],
 		/** Every frame is captured: the browser tells no changes, or the page changed without telling. */

@@ -2,7 +2,9 @@
 // chrome-headless-shell, not in the full Chrome's headless mode; without the shell the capture takes a screenshot of
 // every frame in the browser there is.
 import { existsSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { ENV } from '@jasper/config';
+import { findRemotionHeadlessShell } from '../remotion/service.ts';
 import { CdpBrowser, type CdpObject } from './cdp.ts';
 
 export type ShellOptions = {
@@ -44,6 +46,28 @@ export function findHeadlessShell(roots: readonly string[]): string | null {
 		if (hit) return hit;
 	}
 	return null;
+}
+
+/**
+ * The browser of the engine's captures: `JASPER_CAPTURE_BROWSER`, a chrome-headless-shell in `<appdir>/browsers`, the one
+ * Remotion downloaded, or else the browser of the Remotion renders (`fallback`), whose every frame is captured.
+ */
+export function captureBrowser(
+	o: { appdir: string; fallback: string | null; gl: string },
+	env: Record<string, string | undefined> = process.env,
+): ShellOptions | null {
+	const explicit = env[ENV.CAPTURE_BROWSER];
+	const executable = explicit
+		? existsSync(explicit)
+			? explicit
+			: null
+		: (findHeadlessShell([join(o.appdir, 'browsers')]) ?? findRemotionHeadlessShell() ?? o.fallback);
+	if (!executable) return null;
+	return {
+		executable,
+		controlled: /headless-shell/.test(basename(executable)),
+		gl: o.gl === 'default' || o.gl === 'none' ? null : o.gl,
+	};
 }
 
 function glArgs(gl: string | null): string[] {

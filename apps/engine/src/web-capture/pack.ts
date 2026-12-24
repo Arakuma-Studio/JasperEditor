@@ -18,7 +18,10 @@ export type PackedPicture = {
 	data: Uint8Array;
 };
 
-type Reply = { ok: true; picture: PackedPicture } | { ok: false; message: string };
+type Request =
+	| { png: Uint8Array; width: number; height: number }
+	| { stored: PackedPicture; width: number; height: number };
+type Reply = { ok: true; picture?: PackedPicture; frame?: Uint8Array } | { ok: false; message: string };
 
 /**
  * Plain JS (a worker's `eval` source). Rows are unfiltered in 32-bit words where Chrome's fast encoder is used (filter
@@ -112,8 +115,33 @@ function pack(png, width, height) {
 	if (!ZSTD) return { x: x0, y: y0, w: cw, h: ch, codec: 0, data: new Uint8Array(crop) };
 	return { x: x0, y: y0, w: cw, h: ch, codec: 1, data: new Uint8Array(zlib.zstdCompressSync(crop, ZSTD)) };
 }
+/** A stored picture as a whole frame with straight alpha (what ffmpeg's encoders take). */
+function unpack(p, width, height) {
+	const frame = new Uint32Array(width * height);
+	const size = p.w * p.h * 4;
+	if (size === 0) return new Uint8Array(frame.buffer);
+	const data = p.codec === 1 ? zlib.zstdDecompressSync(p.data, { maxOutputLength: size }) : p.data;
+	if (data.length !== size) throw new Error('a picture has the wrong size');
+	const px = new Uint32Array(new Uint8Array(data).buffer);
+	for (let y = 0, i = 0; y < p.h; y++) {
+		let o = (p.y + y) * width + p.x;
+		for (let x = 0; x < p.w; x++, i++, o++) {
+			const v = px[i], a = v >>> 24;
+			if (a === 255 || a === 0) { frame[o] = v; continue; }
+			const half = a >> 1;
+			const r = ((v & 255) * 255 + half) / a | 0, g = (((v >> 8) & 255) * 255 + half) / a | 0, b = (((v >> 16) & 255) * 255 + half) / a | 0;
+			frame[o] = (a << 24) | (b << 16) | (g << 8) | r;
+		}
+	}
+	return new Uint8Array(frame.buffer);
+}
 parentPort.on('message', (m) => {
 	try {
+		if (m.stored) {
+			const frame = unpack(m.stored, m.width, m.height);
+			parentPort.postMessage({ ok: true, frame }, [frame.buffer]);
+			return;
+		}
 		const picture = pack(Buffer.from(m.png.buffer, m.png.byteOffset, m.png.byteLength), m.width, m.height);
 		parentPort.postMessage({ ok: true, picture }, [picture.data.buffer]);
 	} catch (e) {
@@ -123,7 +151,7 @@ parentPort.on('message', (m) => {
 `;
 
 export class PicturePacker {
-	private readonly pool: ExportWorkerPool<{ png: Uint8Array; width: number; height: number }, Reply>;
+	private readonly pool: ExportWorkerPool<Request, Reply>;
 
 	constructor(workers: number) {
 		const n = Math.max(1, Math.min(workers, availableParallelism()));
@@ -138,8 +166,17 @@ export class PicturePacker {
 		// (a copy: `png` is a view of the whole message it came in, which would go along)
 		const own = new Uint8Array(png);
 		const reply = await this.pool.run({ png: own, width, height }, [own.buffer]);
-		if (!reply.ok) throw new Error(`Chrome's picture cannot be read: ${reply.message}`);
+		if (!reply.ok || !reply.picture)
+			throw new Error(`Chrome's picture cannot be read: ${reply.ok ? 'no answer' : reply.message}`);
 		return reply.picture;
+	}
+
+	/** The whole `width` × `height` frame of a stored picture: RGBA with straight alpha, as Chrome's PNG had it. */
+	async straight(stored: PackedPicture, width: number, height: number): Promise<Uint8Array> {
+		const reply = await this.pool.run({ stored, width, height });
+		if (!reply.ok || !reply.frame)
+			throw new Error(`Damaged frame store: ${reply.ok ? 'no answer' : reply.message}`);
+		return reply.frame;
 	}
 
 	close(): Promise<void> {

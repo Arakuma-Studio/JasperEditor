@@ -332,10 +332,16 @@ export function splitFrames(first: number, n: number, parts: number): { start: n
 	return out;
 }
 
-/** PNG frames on stdin → ProRes 4444 (straight alpha, 10-bit, BT.709 limited range like Remotion's masters). */
-function proResArgs(rate: { num: number; den: number }, out: string): string[] {
+/** What the encoder reads: PNGs, or raw RGBA frames of a size. */
+type SinkInput = { rate: { num: number; den: number }; raw?: { width: number; height: number } };
+
+/** Frames on stdin → ProRes 4444 (straight alpha, 10-bit, BT.709 limited range like Remotion's masters). */
+function proResArgs({ rate, raw }: SinkInput, out: string): string[] {
 	return [
-		...['-f', 'image2pipe', '-framerate', `${rate.num}/${rate.den}`, '-c:v', 'png', '-i', 'pipe:0'],
+		...(raw
+			? ['-f', 'rawvideo', '-pix_fmt', 'rgba', '-video_size', `${raw.width}x${raw.height}`]
+			: ['-f', 'image2pipe', '-c:v', 'png']),
+		...['-framerate', `${rate.num}/${rate.den}`, '-i', 'pipe:0'],
 		...[
 			'-vf',
 			'scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=yuva444p10le',
@@ -348,8 +354,8 @@ function proResArgs(rate: { num: number; den: number }, out: string): string[] {
 }
 
 /** One encoder fed frame by frame; `end()` resolves when the file is complete. */
-function proResSink(ff: Ffmpeg, rate: { num: number; den: number }, out: string, o: SinkOptions) {
-	const child: ChildProcess = ff.spawnRaw(proResArgs(rate, out), {
+export function proResSink(ff: Ffmpeg, input: SinkInput, out: string, o: SinkOptions) {
+	const child: ChildProcess = ff.spawnRaw(proResArgs(input, out), {
 		stdin: 'pipe',
 		...(o.signal ? { signal: o.signal } : {}),
 		...(o.trackChild ? { onSpawn: o.trackChild } : {}),
@@ -384,10 +390,10 @@ function proResSink(ff: Ffmpeg, rate: { num: number; den: number }, out: string,
 	const stdin = child.stdin!;
 	stdin.on('error', () => undefined);
 	return {
-		write: (png: Buffer) =>
+		write: (frame: Uint8Array) =>
 			Promise.race([
 				new Promise<void>((resolve) => {
-					if (stdin.write(png)) resolve();
+					if (stdin.write(frame)) resolve();
 					else stdin.once('drain', resolve);
 				}),
 				gone,
@@ -448,7 +454,7 @@ export async function renderHtmlProRes(
 					timeout,
 					pages,
 				);
-				const sink = proResSink(ff, p.rate, segments[i]!, opts);
+				const sink = proResSink(ff, p, segments[i]!, opts);
 				sinks.push(sink);
 				for (let f = range.start; f < range.start + range.count; f++) {
 					if (opts.signal?.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
