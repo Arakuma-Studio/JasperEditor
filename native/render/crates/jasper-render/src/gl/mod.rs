@@ -7,5 +7,5 @@ pub mod targets;
 pub mod yuv;
 
 pub use context::{Context, Device};
-pub use program::{Programs, Value};
+pub use program::Programs;
 pub use targets::{Format, Target, Targets};

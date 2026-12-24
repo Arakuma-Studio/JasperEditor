@@ -1,5 +1,10 @@
 //! Reads a frame range (`packages/frame-program/src/transport.ts`) as it arrives: append-only tables, then one record per
 //! frame. Everything a record refers to is checked here, so the executor can index without looking.
+//!
+//! Two chunks of our own travel in the same stream, written by the process that starts the renderer:
+//!   16 SETUP    JSON, before HEAD: where the media lie and where the result goes (`pipeline::Setup`)
+//!   17 PICTURE  u32 bake, u32 index, then `width` x `height` premultiplied RGBA8: a picture of a baked source, some time
+//!               before the first frame that shows it
 use crate::error::{Error, Result};
 use serde::Deserialize;
 use std::io::Read;
@@ -339,8 +344,19 @@ fn size_ok(w: u32, h: u32) -> bool {
     (1..=MAX_SIZE).contains(&w) && (1..=MAX_SIZE).contains(&h)
 }
 
+/// A picture a producer made.
+pub struct Baked {
+    pub bake: usize,
+    pub index: u32,
+    pub rgba: Arc<[u8]>,
+}
+
 pub struct Reader<R> {
     input: R,
+    /// The SETUP chunk.
+    pub setup: Option<Vec<u8>>,
+    /// Pictures that arrived since they were last taken.
+    pub baked: Vec<Baked>,
     pub header: Header,
     pub tables: Tables,
     frames: u32,
@@ -357,6 +373,8 @@ fn chunk<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>)> {
         3 => MAX_DATA,
         4 => MAX_FRAME,
         5 => 4,
+        16 => MAX_JSON,
+        17 => MAX_DATA,
         _ => return Err(bad(format!("unknown chunk {kind}"))),
     };
     if len > limit {
@@ -374,7 +392,15 @@ fn chunk<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>)> {
 
 impl<R: Read> Reader<R> {
     pub fn new(mut input: R) -> Result<Self> {
-        let (1, head) = chunk(&mut input)? else { return Err(bad("no header")) };
+        let (mut kind, mut head) = chunk(&mut input)?;
+        let mut setup = None;
+        if kind == 16 {
+            setup = Some(head);
+            (kind, head) = chunk(&mut input)?;
+        }
+        if kind != 1 {
+            return Err(bad("no header"));
+        }
         let header: Header = serde_json::from_slice(&head).map_err(|e| bad(format!("header: {e}")))?;
         if header.version != VERSION {
             return Err(bad(format!("version {} (this build reads {VERSION})", header.version)));
@@ -382,7 +408,7 @@ impl<R: Read> Reader<R> {
         if !size_ok(header.width, header.height) || header.fps.num == 0 || header.fps.den == 0 || header.end < header.start {
             return Err(bad("size, frame rate or frames out of range"));
         }
-        Ok(Self { input, header, tables: Tables::default(), frames: 0, done: false })
+        Ok(Self { input, setup, baked: vec![], header, tables: Tables::default(), frames: 0, done: false })
     }
 
     /// The next frame, with every table entry it uses already in `tables`; `None` after the last one.
@@ -399,6 +425,15 @@ impl<R: Read> Reader<R> {
                     self.tables.data.push(Some(Data { bytes: data[4..].into(), transient: flags & 1 != 0 }));
                 }
                 4 => return self.frame(&data).map(Some),
+                17 => {
+                    let mut w = Words(&data);
+                    let (bake, index) = (w.u()? as usize, w.u()?);
+                    let b = self.tables.bakes.get(bake).ok_or_else(|| bad("a picture nobody asked for"))?;
+                    if w.0.len() as u64 != u64::from(b.width) * u64::from(b.height) * 4 {
+                        return Err(bad("a baked picture of another size"));
+                    }
+                    self.baked.push(Baked { bake, index, rgba: w.0.into() });
+                }
                 5 => {
                     if Words(&data).u()? != self.frames || i64::from(self.header.start) + i64::from(self.frames) != i64::from(self.header.end) {
                         return Err(bad("missing frames"));
@@ -406,7 +441,7 @@ impl<R: Read> Reader<R> {
                     self.done = true;
                     return Ok(None);
                 }
-                _ => return Err(bad("a second header")),
+                _ => return Err(bad("a header in the middle")),
             }
         }
     }

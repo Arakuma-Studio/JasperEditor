@@ -2,42 +2,21 @@
 use super::api::*;
 use super::context::Context;
 use crate::error::{Error, Result};
-use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::{CString, c_char};
-use std::ptr::null_mut;
 
-/// The vertex shader of `fx/host.ts`: one triangle over the target, `v_uv` (0,0) at the top left.
+/// The covering triangle of the frame-program contract (rule 5).
 const VERTEX: &str = "#version 300 es
-in vec2 a_pos;
-uniform float u_flipY;
 out vec2 v_uv;
 void main() {
-  vec2 uv = a_pos * 0.5 + 0.5;
-  v_uv = vec2(uv.x, mix(uv.y, 1.0 - uv.y, u_flipY));
-  gl_Position = vec4(a_pos, 0.0, 1.0);
+  vec2 p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+  v_uv = p;
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }
 ";
 
-/// A uniform value of a job: a number or a list of numbers.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum Value {
-    One(f32),
-    Many(Vec<f32>),
-}
-
-impl Value {
-    fn slice(&self) -> &[f32] {
-        match self {
-            Value::One(v) => std::slice::from_ref(v),
-            Value::Many(v) => v,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
-struct Uniform {
+pub struct Uniform {
     loc: i32,
     kind: u32,
     size: i32,
@@ -51,9 +30,8 @@ pub struct Sampler {
 
 pub struct Program {
     id: u32,
-    uniforms: HashMap<String, Uniform>,
+    pub uniforms: HashMap<String, Uniform>,
     pub samplers: Vec<Sampler>,
-    pub own_vertex: bool,
 }
 
 #[derive(Default)]
@@ -105,7 +83,6 @@ impl Programs {
             let id = (gl.CreateProgram)();
             (gl.AttachShader)(id, vs);
             (gl.AttachShader)(id, fs);
-            (gl.BindAttribLocation)(id, 0, c"a_pos".as_ptr());
             (gl.LinkProgram)(id);
             (gl.DeleteShader)(fs);
             (gl.DeleteShader)(vs);
@@ -131,7 +108,7 @@ impl Programs {
                 let loc = (gl.GetUniformLocation)(id, CString::new(name.as_str()).unwrap_or_default().as_ptr());
                 let name = name.strip_suffix("[0]").unwrap_or(&name).to_string();
                 let target = match kind {
-                    0x8B5E | 0x8DCA | 0x8DD2 => TEXTURE_2D,
+                    0x8B5E | 0x8DD2 => TEXTURE_2D,
                     0x8B5F => TEXTURE_3D,
                     0x8DC1 => TEXTURE_2D_ARRAY,
                     _ => {
@@ -146,7 +123,7 @@ impl Programs {
             for (unit, s) in samplers.iter().enumerate() {
                 (gl.Uniform1i)(s.loc, unit as i32);
             }
-            Program { id, uniforms, samplers, own_vertex: vertex.is_some() }
+            Program { id, uniforms, samplers }
         };
         cx.check("program")?;
         self.list.push(program);
@@ -165,93 +142,58 @@ impl Program {
         unsafe { (gl.UseProgram)(self.id) };
     }
 
-    /// Sets a uniform by its declared type; names the program does not use are ignored, like in WebGL.
+    /// Sets a uniform of the active program by name (own shaders only); one the compiler removed is ignored.
     pub fn set(&self, gl: &Gl, name: &str, value: &[f32]) -> Result<()> {
-        let Some(u) = self.uniforms.get(name) else { return Ok(()) };
-        let (width, int) = match u.kind {
-            FLOAT => (1, false),
-            0x8B50 => (2, false),
-            0x8B51 => (3, false),
-            0x8B52 => (4, false),
-            0x8B5B => (9, false),
-            0x1404 | 0x8B56 => (1, true),
-            0x8B53 | 0x8B57 => (2, true),
-            0x8B54 | 0x8B58 => (3, true),
-            0x8B55 | 0x8B59 => (4, true),
-            k => return Err(Error::new("E_JOB_INVALID", format!("uniform {name} has unsupported type {k:#x}"))),
-        };
-        if value.len() < width || value.len() % width != 0 {
-            return Err(Error::new("E_JOB_INVALID", format!("uniform {name} needs {width} numbers, got {}", value.len())));
-        }
-        let n = ((value.len() / width) as i32).min(u.size);
-        let l = u.loc;
-        // SAFETY: the program is active and at most `value.len()` numbers are read.
-        unsafe {
-            if int {
-                let v: Vec<i32> = value.iter().map(|x| *x as i32).collect();
-                let v = v.as_ptr();
-                match width {
-                    1 => (gl.Uniform1iv)(l, n, v),
-                    2 => (gl.Uniform2iv)(l, n, v),
-                    3 => (gl.Uniform3iv)(l, n, v),
-                    _ => (gl.Uniform4iv)(l, n, v),
-                }
-            } else {
-                let v = value.as_ptr();
-                match width {
-                    1 => (gl.Uniform1fv)(l, n, v),
-                    2 => (gl.Uniform2fv)(l, n, v),
-                    3 => (gl.Uniform3fv)(l, n, v),
-                    4 => (gl.Uniform4fv)(l, n, v),
-                    _ => (gl.UniformMatrix3fv)(l, n, 0, v),
-                }
+        match self.uniforms.get(name) {
+            Some(u) if u.words() == value.len() => {
+                let bits: Vec<u32> = value.iter().map(|x| if u.is_int() { (*x as i32).cast_unsigned() } else { x.to_bits() }).collect();
+                u.set(gl, &bits);
+                Ok(())
             }
+            None => Ok(()),
+            Some(_) => Err(Error::new("E_INTERNAL", format!("uniform {name} has another size"))),
         }
-        Ok(())
-    }
-
-    pub fn set_value(&self, gl: &Gl, name: &str, value: &Value) -> Result<()> {
-        self.set(gl, name, value.slice())
     }
 }
 
-/// Vertex arrays of the two draw kinds.
-pub struct Geometry {
-    full: u32,
-    empty: u32,
-}
-
-impl Geometry {
-    pub fn new(cx: &Context) -> Result<Self> {
-        let gl = &cx.gl;
-        let (mut v, mut b) = ([0u32; 2], 0);
-        let tri: [f32; 6] = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
-        // SAFETY: names written into arrays of the stated length; the triangle is copied by BufferData.
-        unsafe {
-            (gl.GenVertexArrays)(2, v.as_mut_ptr());
-            (gl.BindVertexArray)(v[0]);
-            (gl.GenBuffers)(1, &mut b);
-            (gl.BindBuffer)(0x8892, b);
-            (gl.BufferData)(0x8892, 24, tri.as_ptr().cast(), 0x88E4);
-            (gl.EnableVertexAttribArray)(0);
-            (gl.VertexAttribPointer)(0, 2, FLOAT, 0, 0, null_mut());
+impl Uniform {
+    pub fn is_int(self) -> bool {
+        !matches!(self.kind, FLOAT | 0x8B50..=0x8B52 | 0x8B5B)
+    }
+    /// 32-bit words of one element.
+    pub fn width(self) -> usize {
+        match self.kind {
+            0x8B50 | 0x8B53 | 0x8B57 => 2,
+            0x8B51 | 0x8B54 | 0x8B58 => 3,
+            0x8B52 | 0x8B55 | 0x8B59 => 4,
+            0x8B5B => 9,
+            _ => 1,
         }
-        cx.check("geometry")?;
-        Ok(Self { full: v[0], empty: v[1] })
+    }
+    pub fn words(self) -> usize {
+        self.width() * self.size.max(1) as usize
+    }
+    /// Whether values can be written at all (matrices of other sizes and unsigned numbers are not part of the contract).
+    pub fn known(self) -> bool {
+        matches!(self.kind, FLOAT | 0x1404 | 0x8B50..=0x8B59 | 0x8B5B)
     }
 
-    pub fn draw(&self, gl: &Gl, own_vertex: Option<(i32, i32)>) {
-        // SAFETY: vertex arrays of this context.
+    /// Writes whole elements (integers as their bits); the program must be active.
+    pub fn set(self, gl: &Gl, words: &[u32]) {
+        let n = ((words.len() / self.width()) as i32).min(self.size);
+        let (l, i, f) = (self.loc, words.as_ptr().cast::<i32>(), words.as_ptr().cast::<f32>());
+        // SAFETY: at most `words.len()` 32-bit values are read; u32, i32 and f32 have the same size and alignment.
         unsafe {
-            match own_vertex {
-                None => {
-                    (gl.BindVertexArray)(self.full);
-                    (gl.DrawArrays)(TRIANGLES, 0, 3);
-                }
-                Some((vertices, instances)) => {
-                    (gl.BindVertexArray)(self.empty);
-                    (gl.DrawArraysInstanced)(TRIANGLES, 0, vertices, instances);
-                }
+            match (self.width(), self.is_int()) {
+                (1, true) => (gl.Uniform1iv)(l, n, i),
+                (2, true) => (gl.Uniform2iv)(l, n, i),
+                (3, true) => (gl.Uniform3iv)(l, n, i),
+                (_, true) => (gl.Uniform4iv)(l, n, i),
+                (1, _) => (gl.Uniform1fv)(l, n, f),
+                (2, _) => (gl.Uniform2fv)(l, n, f),
+                (3, _) => (gl.Uniform3fv)(l, n, f),
+                (4, _) => (gl.Uniform4fv)(l, n, f),
+                _ => (gl.UniformMatrix3fv)(l, n, 0, f),
             }
         }
     }

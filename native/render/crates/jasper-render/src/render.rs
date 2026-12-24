@@ -1,45 +1,28 @@
-//! Draws frames: brings decoded pictures into textures, runs the passes of each frame and leaves NV12 pictures for the
-//! encoder. Everything here runs on the one thread that owns the OpenGL context.
+//! Draws planned frames: brings pictures into textures, runs the passes and leaves NV12 pictures for the encoder.
+//! Everything here runs on the one thread that owns the OpenGL context.
 use crate::cuda::{Cuda, GlResource, Stream, array_to_dev, dev_to_array};
 use crate::error::{Error, Result};
 use crate::gl::api::*;
-use crate::gl::program::Geometry;
+use crate::gl::program::{Program, Uniform};
 use crate::gl::{Context, Format, Programs, Target, Targets, yuv};
-use crate::job::{Blend, Frames, Header, Pass};
+use crate::plan::{Act, Plan};
 use crate::pool::{Frame, Layout, Pixels};
+use crate::transport::{self, Blend, Data, Dim, Filter, Pass, Ref, Shape, Source, SourceKind, Store, UniformType};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// Copies a unit square through `u_matrix` (to target pixels, top left origin): a layer with an affine transform.
-const LAYER_VERTEX: &str = "#version 300 es
-uniform mat3 u_matrix;
-uniform vec2 u_resolution;
-out vec2 v_uv;
-void main() {
-  vec2 q = vec2((gl_VertexID & 1) != 0 ? 1.0 : 0.0, (gl_VertexID >= 2 && gl_VertexID <= 4) ? 1.0 : 0.0);
-  v_uv = q;
-  vec2 p = (u_matrix * vec3(q, 1.0)).xy;
-  gl_Position = vec4(p / u_resolution * 2.0 - 1.0, 0.0, 1.0);
-}
-";
-const LAYER: &str = "#version 300 es
+const COPY: &str = "#version 300 es
 precision highp float;
-uniform sampler2D u_source;
-uniform float u_opacity;
+uniform highp sampler2D u_source;
 in vec2 v_uv;
 out vec4 o;
-void main() { o = texture(u_source, v_uv) * u_opacity; }
-";
-const PREMULTIPLY: &str = "#version 300 es
-precision highp float;
-uniform sampler2D u_source;
-out vec4 o;
-void main() { vec4 c = texelFetch(u_source, ivec2(gl_FragCoord.xy), 0); o = vec4(c.rgb * c.a, c.a); }
+void main() { o = vec4(texture(u_source, v_uv).rgb, 1.0); }
 ";
 
-/// Texture memory the renderer may use.
-const TEXTURE_LIMIT: u64 = 4 << 30;
+/// Texture memory for passes and video pictures, and for pictures that stay (stills, text).
+const TEXTURE_LIMIT: u64 = 5 << 30;
+const STATIC_LIMIT: u64 = 2 << 30;
 
 #[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct Timing {
@@ -50,6 +33,34 @@ pub struct Timing {
     pub draw: f64,
     pub download: f64,
     pub encode_wait: f64,
+}
+
+/// What a source use shows.
+#[derive(Clone)]
+pub enum Picture {
+    /// A frame of the decoder pool.
+    Video(Arc<Frame>),
+    /// RGBA in main memory: a still (straight) or a producer's picture (premultiplied).
+    Raw(Arc<[u8]>),
+    /// The tables hold everything (`solid`, `texels`, `lut3d`), or no drawn pass reads it.
+    None,
+}
+
+/// Table entries that arrived with a frame.
+#[derive(Default)]
+pub struct Grown {
+    pub programs: Vec<transport::Program>,
+    pub shapes: Vec<Shape>,
+    pub sources: Vec<Source>,
+    pub data: Vec<Option<Data>>,
+}
+
+/// One output frame ready to draw.
+pub struct Job {
+    pub grown: Grown,
+    pub frame: transport::Frame,
+    pub plan: Plan,
+    pub pictures: Vec<Picture>,
 }
 
 /// A single-channel texture shared with CUDA.
@@ -64,42 +75,84 @@ struct Interop {
     stream: Stream,
 }
 
+/// A pass shape tied to its compiled program.
+struct Bound {
+    program: usize,
+    /// Uniforms with the place of their words in a record, and the ones of the program the shape does not name.
+    uniforms: Vec<(Uniform, usize, usize)>,
+    zero: Vec<Uniform>,
+    samplers: Vec<BoundSampler>,
+}
+#[derive(Clone, Copy)]
+struct BoundSampler {
+    unit: u32,
+    dim: Dim,
+    /// First input of the record, and how many.
+    first: usize,
+    count: usize,
+    filter: Filter,
+    mips: bool,
+}
+
+struct Static {
+    tex: u32,
+    /// Pictures can also be drawn from (mipmaps, output); tables cannot.
+    target: Option<Target>,
+    bytes: u64,
+    used: u64,
+}
+
 pub struct Renderer {
-    /// By use: free input pictures by size and layout, and the encoder pictures.
+    /// Free input pictures by size and layout, and the encoder pictures.
     inputs: Vec<Shared>,
     outputs: Vec<Shared>,
+    /// Output picture of each frame of the last batch.
+    shown: Vec<usize>,
     interop: Option<Interop>,
-    cache: Vec<(Arc<Frame>, Target)>,
-    stills: HashMap<String, Target>,
+    videos: Vec<(Arc<Frame>, usize, Target)>,
+    statics: HashMap<(usize, i32), Static>,
+    static_bytes: u64,
+    arrays: HashMap<(u32, u32, u32, bool), u32>,
+    layer_fbo: u32,
+    held: HashMap<u64, Target>,
     targets: Targets,
     programs: Programs,
-    compiled: HashMap<String, usize>,
-    geometry: Geometry,
+    bound: Vec<Option<Bound>>,
+    /// The shape that last set the uniforms of each program.
+    last_shape: Vec<usize>,
     dummy: [u32; 3],
+    samplers: [[u32; 2]; 2],
+    tables: Grown,
     pbo: Option<(u32, usize)>,
     pub cx: Context,
     size: (u32, u32),
-    chroma: (yuv::Chroma, yuv::Chroma),
-    drawn: usize,
+    clock: u64,
 }
 
-/// One output frame ready to draw.
-pub struct Job {
-    pub inputs: Vec<(String, Arc<Frame>)>,
-    pub frames: Arc<Frames>,
+fn format(s: Store) -> Format {
+    match s {
+        Store::Rgba8 => Format::Rgba8,
+        Store::Rgba16f => Format::Rgba16f,
+        Store::Rgba32f => Format::Rgba32f,
+    }
+}
+
+/// The uniform a shape declares against the one the program has.
+fn fits(kind: UniformType, u: Uniform) -> bool {
+    let int = matches!(kind, UniformType::Int | UniformType::Bool | UniformType::Ivec2 | UniformType::Ivec3 | UniformType::Ivec4);
+    u.known() && u.width() == kind.words() && u.is_int() == int
 }
 
 impl Renderer {
-    pub fn new(cx: Context, cuda: Option<&Arc<Cuda>>, h: &Header) -> Result<Self> {
+    pub fn new(cx: Context, cuda: Option<&Arc<Cuda>>, size: (u32, u32)) -> Result<Self> {
         let interop = match cuda {
             Some(c) => Some(Interop { cuda: c.clone(), stream: c.stream()? }),
             None => None,
         };
-        let geometry = Geometry::new(&cx)?;
-        let mut dummy = [0u32; 3];
+        let (mut dummy, mut samplers, mut layer_fbo, mut vao) = ([0u32; 3], [[0u32; 2]; 2], 0, 0);
         let zero = [0u8; 4];
         let gl = &cx.gl;
-        // SAFETY: 1x1 textures from a 4-byte pixel.
+        // SAFETY: names written to locals; 1x1 textures from a 4-byte pixel.
         unsafe {
             (gl.GenTextures)(3, dummy.as_mut_ptr());
             (gl.BindTexture)(TEXTURE_2D, dummy[0]);
@@ -110,56 +163,101 @@ impl Renderer {
                 (gl.TexStorage3D)(t, 1, RGBA8, 1, 1, 1);
                 (gl.TexSubImage3D)(t, 0, 0, 0, 0, 1, 1, 1, RGBA, UNSIGNED_BYTE, zero.as_ptr().cast());
             }
-            (gl.Disable)(0x0B71);
+            for (nearest, row) in samplers.iter_mut().enumerate() {
+                (gl.GenSamplers)(2, row.as_mut_ptr());
+                let f = if nearest == 1 { NEAREST } else { LINEAR };
+                for (mips, s) in row.iter().enumerate() {
+                    let min = if mips == 1 { LINEAR_MIPMAP_LINEAR } else { f };
+                    for (p, v) in [(0x2801, min), (0x2800, f), (0x2802, 0x812F), (0x2803, 0x812F), (0x8072, 0x812F)] {
+                        (gl.SamplerParameteri)(*s, p, v);
+                    }
+                }
+            }
+            (gl.GenFramebuffers)(1, &mut layer_fbo);
+            (gl.GenVertexArrays)(1, &mut vao);
+            (gl.BindVertexArray)(vao);
+            (gl.Disable)(0x0B71); // depth
             (gl.Disable)(0x0BD0); // dithering
             (gl.PixelStorei)(0x0CF5, 1);
             (gl.PixelStorei)(0x0D05, 1);
+            (gl.ClearColor)(0.0, 0.0, 0.0, 0.0);
         }
         cx.check("setup")?;
-        Ok(Self { inputs: vec![], outputs: vec![], interop, cache: vec![], stills: HashMap::new(), targets: Targets::new(TEXTURE_LIMIT), programs: Programs::default(), compiled: HashMap::new(), geometry, dummy, pbo: None, cx, size: (h.width, h.height), chroma: (h.chroma_in, h.chroma_out), drawn: 0 })
+        Ok(Self {
+            inputs: vec![],
+            outputs: vec![],
+            shown: vec![],
+            interop,
+            videos: vec![],
+            statics: HashMap::new(),
+            static_bytes: 0,
+            arrays: HashMap::new(),
+            layer_fbo,
+            held: HashMap::new(),
+            targets: Targets::new(TEXTURE_LIMIT),
+            programs: Programs::default(),
+            bound: vec![],
+            last_shape: vec![],
+            dummy,
+            samplers,
+            tables: Grown::default(),
+            pbo: None,
+            cx,
+            size,
+            clock: 0,
+        })
     }
 
-    /// Uploads a picture (straight RGBA) that stays for the whole job.
-    pub fn add_still(&mut self, id: &str, width: u32, height: u32, rgba: &[u8]) -> Result<()> {
-        let t = self.upload_rgba(width, height, rgba)?;
-        self.stills.insert(id.to_string(), t);
-        Ok(())
-    }
-
-    fn upload_rgba(&mut self, w: u32, h: u32, rgba: &[u8]) -> Result<Target> {
-        if rgba.len() < w as usize * h as usize * 4 {
-            return Err(Error::new("E_INTERNAL", "short picture"));
-        }
-        let raw = self.targets.take(&self.cx, w, h, Format::Rgba8, false)?;
-        // SAFETY: the buffer holds w*h pixels (checked).
-        unsafe {
-            (self.cx.gl.ActiveTexture)(TEXTURE0);
-            (self.cx.gl.BindTexture)(TEXTURE_2D, raw.tex);
-            (self.cx.gl.TexSubImage2D)(TEXTURE_2D, 0, 0, 0, w as i32, h as i32, RGBA, UNSIGNED_BYTE, rgba.as_ptr().cast());
-        }
-        let out = self.targets.take(&self.cx, w, h, Format::Rgba8, false)?;
-        let p = self.programs.get(&self.cx, PREMULTIPLY, None)?;
-        self.quick(p, &out, raw.tex, |_| Ok(()))?;
-        self.targets.give(raw);
-        Ok(out)
-    }
-
-    /// One internal full-target draw from one texture.
-    fn quick(&self, program: usize, out: &Target, tex: u32, set: impl FnOnce(&crate::gl::program::Program) -> Result<()>) -> Result<()> {
+    /// Draws a program over the whole target, blending off; samplers read exact texels or as set by the caller.
+    fn quick(&self, program: usize, out: &Target, tex: u32, set: impl FnOnce(&Program) -> Result<()>) -> Result<()> {
         let gl = &self.cx.gl;
         let p = self.programs.at(program);
         // SAFETY: names of this context.
         unsafe {
             (gl.BindFramebuffer)(FRAMEBUFFER, out.fbo);
             (gl.Viewport)(0, 0, out.width as i32, out.height as i32);
-            (gl.Disable)(0x0BE2);
+            (gl.Disable)(BLEND);
+            (gl.Disable)(SCISSOR_TEST);
             (gl.ActiveTexture)(TEXTURE0);
             (gl.BindTexture)(TEXTURE_2D, tex);
+            (gl.BindSampler)(0, 0);
         }
         p.activate(gl);
         set(p)?;
-        self.geometry.draw(gl, None);
+        // SAFETY: a program without vertex attributes.
+        unsafe { (gl.DrawArrays)(TRIANGLES, 0, 3) };
         Ok(())
+    }
+
+    fn upload(&mut self, w: u32, h: u32, kind: Format, bytes: &[u8]) -> Result<Target> {
+        let (layout, element) = match kind {
+            Format::Rgba16ui => (RGBA_INTEGER, UNSIGNED_SHORT),
+            Format::Rgba32f => (RGBA, FLOAT),
+            Format::Rgba8 => (RGBA, UNSIGNED_BYTE),
+            _ => (RED, UNSIGNED_BYTE),
+        };
+        if (bytes.len() as u64) < u64::from(w) * u64::from(h) * kind.bytes() {
+            return Err(Error::new("E_INTERNAL", "short picture"));
+        }
+        let t = self.targets.take(&self.cx, w, h, kind, false)?;
+        // SAFETY: the buffer holds the whole picture (checked).
+        unsafe {
+            (self.cx.gl.ActiveTexture)(TEXTURE0);
+            (self.cx.gl.BindTexture)(TEXTURE_2D, t.tex);
+            (self.cx.gl.TexSubImage2D)(TEXTURE_2D, 0, 0, 0, w as i32, h as i32, layout, element, bytes.as_ptr().cast());
+        }
+        Ok(t)
+    }
+
+    /// Uploads stored RGBA and makes it an upright premultiplied picture.
+    fn ingest(&mut self, size: (u32, u32), deep: bool, bytes: &[u8], shader: &str, rotation: u32, store: Format) -> Result<Target> {
+        let raw = self.upload(size.0, size.1, if deep { Format::Rgba16ui } else { Format::Rgba8 }, bytes)?;
+        let (w, h) = if rotation % 180 == 90 { (size.1, size.0) } else { size };
+        let out = self.targets.take(&self.cx, w, h, store, false)?;
+        let p = self.programs.get(&self.cx, shader, None)?;
+        self.quick(p, &out, raw.tex, |p| p.set(&self.cx.gl, "u_size", &[size.0 as f32, size.1 as f32]))?;
+        self.targets.give(raw);
+        Ok(out)
     }
 
     fn shared(cx: &Context, interop: Option<&Interop>, w: u32, h: u32, format: Format, write: bool) -> Result<Shared> {
@@ -169,35 +267,43 @@ impl Renderer {
         Ok(Shared { res, tex })
     }
 
-    /// Makes every input of the batch available as an RGBA texture.
-    fn bring_in(&mut self, jobs: &[Job]) -> Result<()> {
+    /// Makes every video picture of the batch available as an RGBA texture.
+    fn bring_in(&mut self, jobs: &[&Job]) -> Result<()> {
         // The copies of the last batch must have ended before its frame buffers go back to the decoders.
         if let Some(io) = &self.interop {
             io.stream.sync()?;
         }
-        let used = |f: &Arc<Frame>| jobs.iter().any(|j| j.inputs.iter().any(|i| Arc::ptr_eq(&i.1, f)));
+        let mut wanted: Vec<(Arc<Frame>, usize)> = Vec::new();
+        for j in jobs {
+            for (u, p) in j.frame.sources.iter().zip(&j.pictures) {
+                if let Picture::Video(f) = p {
+                    if !wanted.iter().any(|x| x.1 == u.source && Arc::ptr_eq(&x.0, f)) {
+                        wanted.push((f.clone(), u.source));
+                    }
+                }
+            }
+        }
         let mut k = 0;
-        while k < self.cache.len() {
-            if used(&self.cache[k].0) {
+        while k < self.videos.len() {
+            let v = &self.videos[k];
+            if let Some(i) = wanted.iter().position(|x| x.1 == v.1 && Arc::ptr_eq(&x.0, &v.0)) {
+                wanted.swap_remove(i);
                 k += 1;
             } else {
-                let (_, t) = self.cache.swap_remove(k);
+                let (_, _, t) = self.videos.swap_remove(k);
                 self.targets.give(t);
             }
         }
-        let mut fresh: Vec<Arc<Frame>> = Vec::new();
-        for (_, f) in jobs.iter().flat_map(|j| &j.inputs) {
-            if !fresh.iter().chain(self.cache.iter().map(|c| &c.0)).any(|x| Arc::ptr_eq(x, f)) {
-                fresh.push(f.clone());
-            }
-        }
         // Planar pictures go through one shared texture each; RGBA ones are uploaded directly.
-        let mut planar: Vec<(Arc<Frame>, Shared)> = Vec::new();
-        for f in fresh {
-            if f.layout == Layout::Rgba {
+        let mut planar: Vec<(Arc<Frame>, usize, Shared)> = Vec::new();
+        for (f, source) in wanted {
+            let SourceKind::Video { alpha, invert_alpha, rotation, store, .. } = &self.tables.sources[source].kind else { return Err(Error::new("E_INTERNAL", "a picture without a video source")) };
+            if matches!(f.layout, Layout::Rgba | Layout::Rgba16) {
+                let deep = f.layout == Layout::Rgba16;
+                let (shader, rotation, store) = (yuv::from_rgba(deep, *alpha, *invert_alpha, *rotation), *rotation, format(*store));
                 if let Pixels::Host(v) = f.pixels() {
-                    let t = self.upload_rgba(f.width, f.height, v)?;
-                    self.cache.push((f, t));
+                    let t = self.ingest((f.width, f.height), deep, v, &shader, rotation, store)?;
+                    self.videos.push((f, source, t));
                 }
                 continue;
             }
@@ -218,9 +324,9 @@ impl Renderer {
                     (self.cx.gl.TexSubImage2D)(TEXTURE_2D, 0, 0, 0, w as i32, h as i32, RED, UNSIGNED_BYTE, v.as_ptr().cast());
                 }
             }
-            planar.push((f, s));
+            planar.push((f, source, s));
         }
-        let mapped: Vec<_> = planar.iter().filter_map(|(f, s)| match f.pixels() { Pixels::Device(b) => s.res.as_ref().map(|r| (f, b, r)), Pixels::Host(_) => None }).collect();
+        let mapped: Vec<_> = planar.iter().filter_map(|(f, _, s)| match f.pixels() { Pixels::Device(b) => s.res.as_ref().map(|r| (f, b, r)), Pixels::Host(_) => None }).collect();
         if let (Some(io), false) = (&self.interop, mapped.is_empty()) {
             let list: Vec<_> = mapped.iter().map(|m| m.2).collect();
             io.cuda.with_mapped(&list, &io.stream, |arrays| {
@@ -231,157 +337,468 @@ impl Renderer {
                 Ok(())
             })?;
         }
-        for (f, s) in planar {
-            let p = self.programs.get(&self.cx, &yuv::to_rgb(f.layout == Layout::P016, self.chroma.0), None)?;
-            let out = self.targets.take(&self.cx, f.width, f.height, Format::Rgba8, false)?;
+        for (f, source, s) in planar {
+            let SourceKind::Video { color, rotation, store, .. } = &self.tables.sources[source].kind else { continue };
+            let p = self.programs.get(&self.cx, &yuv::to_rgb(f.layout == Layout::P016, color, *rotation), None)?;
+            let (w, h) = if rotation % 180 == 90 { (f.height, f.width) } else { (f.width, f.height) };
+            let out = self.targets.take(&self.cx, w, h, format(*store), false)?;
             let gl = &self.cx.gl;
             self.quick(p, &out, s.tex.tex, |p| {
                 p.set(gl, "u_size", &[f.width as f32, f.height as f32])?;
-                p.set(gl, "u_range", &yuv::range(f.color.is_some_and(|c| c.full_range)))?;
-                p.set(gl, "u_k", &yuv::matrix(f.color.map(|c| c.matrix), f.height))
+                p.set(gl, "u_range", &yuv::range(color))?;
+                p.set(gl, "u_k", &yuv::matrix(color.matrix))
             })?;
             self.inputs.push(s);
-            self.cache.push((f, out));
+            self.videos.push((f, source, out));
         }
         self.cx.check("input frames")
     }
 
-    fn program(&mut self, h: &Header, name: &str) -> Result<usize> {
-        if let Some(&i) = self.compiled.get(name) {
-            return Ok(i);
+    /// A picture or table that stays between frames.
+    fn fixed(&mut self, source: usize, index: i32, picture: &Picture) -> Result<(u32, Option<Target>)> {
+        let clock = self.clock;
+        if let Some(s) = self.statics.get_mut(&(source, index)) {
+            s.used = clock;
+            return Ok((s.tex, s.target));
         }
-        let i = match name {
-            "@layer" => self.programs.get(&self.cx, LAYER, Some(LAYER_VERTEX)),
-            _ => {
-                let s = h.programs.get(name).ok_or_else(|| Error::new("E_JOB_INVALID", format!("unknown program {name}")))?;
-                self.programs.get(&self.cx, &s.fragment, s.vertex.as_deref())
+        let s = &self.tables.sources[source];
+        let (w, h) = (s.width, s.height);
+        let block = |d: usize| self.tables.data.get(d).cloned().flatten().ok_or_else(|| Error::new("E_INTERNAL", "a data block is gone"));
+        let (tex, target, bytes) = match (&s.kind, picture) {
+            (SourceKind::Image { .. }, Picture::Raw(b)) => {
+                let t = self.ingest((w, h), false, &b.clone(), &yuv::from_rgba(false, transport::Alpha::Straight, false, 0), 0, Format::Rgba8)?;
+                (t.tex, Some(t), t.bytes())
             }
+            (SourceKind::Baked { .. }, Picture::Raw(b)) => {
+                let t = self.upload(w, h, Format::Rgba8, &b.clone())?;
+                (t.tex, Some(t), t.bytes())
+            }
+            (SourceKind::Solid { color }, _) => {
+                let t = self.upload(1, 1, Format::Rgba8, &color.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as u8))?;
+                (t.tex, Some(t), t.bytes())
+            }
+            (SourceKind::Texels { format: f, data }, _) => {
+                let (f, d) = (format(*f), block(*data)?);
+                let t = self.upload(w, h, f, &d.bytes)?;
+                (t.tex, Some(t), t.bytes())
+            }
+            (SourceKind::Lut3d { size, data }, _) => {
+                let (n, d) = (*size as i32, block(*data)?);
+                let (gl, mut tex) = (&self.cx.gl, 0);
+                // SAFETY: the block holds size^3 RGB floats (checked by the reader).
+                unsafe {
+                    (gl.GenTextures)(1, &mut tex);
+                    (gl.ActiveTexture)(TEXTURE0);
+                    (gl.BindTexture)(TEXTURE_3D, tex);
+                    (gl.TexStorage3D)(TEXTURE_3D, 1, RGB32F, n, n, n);
+                    (gl.TexSubImage3D)(TEXTURE_3D, 0, 0, 0, 0, n, n, n, RGB, FLOAT, d.bytes.as_ptr().cast());
+                }
+                self.cx.check("3D table")?;
+                (tex, None, d.bytes.len() as u64)
+            }
+            _ => return Err(Error::new("E_INTERNAL", "a source without its picture")),
+        };
+        self.static_bytes += bytes;
+        self.statics.insert((source, index), Static { tex, target, bytes, used: clock });
+        while self.static_bytes > STATIC_LIMIT {
+            // The one unused for longest; never one of this frame.
+            let Some(k) = self.statics.iter().filter(|s| s.1.used < clock).min_by_key(|s| s.1.used).map(|s| *s.0) else { break };
+            self.forget(k);
         }
-        .map_err(|mut e| {
-            e.message = format!("program {name}: {}", e.message);
+        Ok((tex, target))
+    }
+
+    fn forget(&mut self, key: (usize, i32)) {
+        let Some(s) = self.statics.remove(&key) else { return };
+        self.static_bytes -= s.bytes;
+        match s.target {
+            Some(t) => self.targets.give(t),
+            // SAFETY: own texture, deleted once.
+            None => unsafe { (self.cx.gl.DeleteTextures)(1, &s.tex) },
+        }
+    }
+
+    fn bind(&mut self, shape: usize) -> Result<()> {
+        if self.bound.len() <= shape {
+            self.bound.resize_with(self.tables.shapes.len(), || None);
+        }
+        if self.bound[shape].is_some() {
+            return Ok(());
+        }
+        let s = &self.tables.shapes[shape];
+        let named = |mut e: Error| {
+            e.message = format!("{}: {}", s.label, e.message);
             e
-        })?;
-        self.compiled.insert(name.to_string(), i);
-        Ok(i)
-    }
-
-    /// Runs the passes of one frame and returns its picture.
-    fn draw(&mut self, h: &Header, job: &Job) -> Result<Target> {
-        let mut named: HashMap<&str, Target> = HashMap::new();
-        let mut out: Option<Target> = None;
-        for pass in &job.frames.passes {
-            let pi = self.program(h, &pass.program)?;
-            let (fresh, t) = match pass.target.as_deref() {
-                Some(n) => match named.get(n) {
-                    Some(t) => (false, *t),
-                    None => {
-                        let (w, hh) = (if pass.width == 0 { h.width } else { pass.width }, if pass.height == 0 { h.height } else { pass.height });
-                        let t = self.targets.take(&self.cx, w, hh, pass.format, pass.mipmaps)?;
-                        t.filter(&self.cx.gl, pass.nearest);
-                        named.insert(n, t);
-                        (true, t)
-                    }
-                },
-                None => match out {
-                    Some(t) => (false, t),
-                    None => {
-                        let t = self.targets.take(&self.cx, h.width, h.height, Format::Rgba8, false)?;
-                        out = Some(t);
-                        (true, t)
-                    }
-                },
-            };
-            self.pass(pass, pi, &t, fresh, |name| {
-                named.get(name).or_else(|| self.stills.get(name)).copied().or_else(|| {
-                    let f = &job.inputs.iter().find(|i| i.0 == name)?.1;
-                    self.cache.iter().find(|c| Arc::ptr_eq(&c.0, f)).map(|c| c.1)
-                })
-            })?;
-        }
-        named.into_values().for_each(|t| self.targets.give(t));
-        self.cx.check("passes")?;
-        out.ok_or_else(|| Error::new("E_JOB_INVALID", "a frame without an output pass"))
-    }
-
-    fn pass(&self, pass: &Pass, program: usize, t: &Target, fresh: bool, find: impl Fn(&str) -> Option<Target>) -> Result<()> {
-        let gl = &self.cx.gl;
+        };
+        let source = &self.tables.programs[s.program];
+        let program = self.programs.get(&self.cx, &source.fragment, source.vertex.as_deref()).map_err(named)?;
+        self.last_shape.resize(self.last_shape.len().max(program + 1), usize::MAX);
         let p = self.programs.at(program);
-        // SAFETY: names of this context; counts were limited when the job was read.
-        unsafe {
-            (gl.BindFramebuffer)(FRAMEBUFFER, t.fbo);
-            (gl.Viewport)(0, 0, t.width as i32, t.height as i32);
-            if pass.clear || (fresh && (pass.blend != Blend::Replace || p.own_vertex)) {
-                (gl.ClearColor)(0.0, 0.0, 0.0, 0.0);
-                (gl.Clear)(0x4000);
+        let (mut uniforms, mut at) = (vec![], 0);
+        for u in &s.uniforms {
+            let words = u.kind.words() * u.count as usize;
+            if let Some(real) = p.uniforms.get(&u.name) {
+                if !fits(u.kind, *real) {
+                    return Err(named(Error::new("E_SHADER", format!("uniform {} is declared with another type", u.name))));
+                }
+                uniforms.push((*real, at, words));
             }
-            if pass.blend == Blend::Replace {
-                (gl.Disable)(0x0BE2);
-            } else {
-                (gl.Enable)(0x0BE2);
-                (gl.BlendEquation)(match pass.blend { Blend::Max => 0x8008, Blend::Min => 0x8007, _ => 0x8006 });
-                (gl.BlendFunc)(1, if pass.blend == Blend::Over { 0x0303 } else { 1 });
-            }
+            at += words;
         }
-        p.activate(gl);
-        let (w, h) = (t.width as f32, t.height as f32);
-        p.set(gl, "u_flipY", &[0.0])?;
-        p.set(gl, "u_resolution", &[w, h])?;
-        p.set(gl, "u_texel", &[1.0 / w, 1.0 / h])?;
-        for (name, v) in &pass.uniforms {
-            p.set_value(gl, name, v)?;
-        }
-        for (unit, s) in p.samplers.iter().enumerate() {
-            let tex = match (s.target, pass.textures.get(&s.name)) {
-                (TEXTURE_2D, Some(n)) => find(n).map(|t| t.tex).ok_or_else(|| Error::new("E_JOB_INVALID", format!("no texture {n}")))?,
-                (TEXTURE_2D, None) => self.dummy[0],
-                (TEXTURE_2D_ARRAY, _) => self.dummy[1],
-                _ => self.dummy[2],
+        let zero = p.uniforms.iter().filter(|(n, _)| !s.uniforms.iter().any(|u| u.name == **n)).map(|(_, u)| *u).collect();
+        let (mut samplers, mut first) = (vec![], 0);
+        for x in &s.samplers {
+            let target = match x.dim {
+                Dim::D2 => TEXTURE_2D,
+                Dim::D3 => TEXTURE_3D,
+                Dim::Array => TEXTURE_2D_ARRAY,
             };
-            // SAFETY: as above.
-            unsafe {
-                (gl.ActiveTexture)(TEXTURE0 + unit as u32);
-                (gl.BindTexture)(s.target, tex);
+            if let Some(unit) = p.samplers.iter().position(|r| r.name == x.name) {
+                if p.samplers[unit].target != target {
+                    return Err(named(Error::new("E_SHADER", format!("sampler {} is declared with another kind", x.name))));
+                }
+                samplers.push(BoundSampler { unit: unit as u32, dim: x.dim, first, count: x.inputs(), filter: x.filter, mips: x.mips });
             }
+            first += x.inputs();
         }
-        self.geometry.draw(gl, p.own_vertex.then_some((if pass.vertices == 0 { 6 } else { pass.vertices as i32 }, pass.instances as i32)));
-        if t.mipmaps {
-            // SAFETY: as above.
-            unsafe {
-                (gl.ActiveTexture)(TEXTURE0);
-                (gl.BindTexture)(TEXTURE_2D, t.tex);
-                (gl.GenerateMipmap)(TEXTURE_2D);
-            }
+        if let Some(r) = p.samplers.iter().find(|r| !s.samplers.iter().any(|x| x.name == r.name)) {
+            return Err(named(Error::new("E_SHADER", format!("nothing is given for sampler {}", r.name))));
         }
+        self.bound[shape] = Some(Bound { program, uniforms, zero, samplers });
         Ok(())
     }
 
-    /// Pictures of the last batch.
-    pub fn last_batch(&self) -> usize {
-        self.drawn
+    /// Runs the passes of one frame; returns the finished picture and whether it goes back to the pool.
+    fn draw(&mut self, job: &Job) -> Result<(Target, bool)> {
+        let (f, plan) = (&job.frame, &job.plan);
+        let n = f.passes.len();
+        let mut done: Vec<Option<Target>> = vec![None; n];
+        for (i, p) in f.passes.iter().enumerate() {
+            match plan.acts[i] {
+                Act::Held => done[i] = Some(self.held.remove(&p.key).ok_or_else(|| Error::new("E_INTERNAL", "a kept result is gone"))?),
+                Act::Draw => {
+                    let t = self.pass(job, i, &mut done)?;
+                    done[i] = Some(t);
+                }
+                Act::Skip | Act::Same(_) => continue,
+            }
+            // Results read for the last time by this pass.
+            for r in p.inputs.iter().chain([&p.base]) {
+                if let (Ref::Pass(j), Act::Draw) = (*r, plan.acts[i]) {
+                    let j = if let Act::Same(k) = plan.acts[j] { k } else { j };
+                    if plan.last[j] == i && !plan.keep[j] {
+                        if let Some(t) = done[j].take() {
+                            self.targets.give(t);
+                        }
+                    }
+                }
+            }
+        }
+        let (out, owned) = match f.output {
+            Ref::Pass(p) => {
+                let p = if let Act::Same(k) = plan.acts[p] { k } else { p };
+                (done[p].ok_or_else(|| Error::new("E_INTERNAL", "a frame without its picture"))?, false)
+            }
+            Ref::Source(s) => {
+                let (tex, t) = self.source(job, s)?;
+                match t {
+                    Some(t) if (t.width, t.height) == self.size => (t, false),
+                    _ => (self.cover(tex)?, true),
+                }
+            }
+            Ref::Empty => (self.cover(self.dummy[0])?, true),
+        };
+        for (i, t) in done.into_iter().enumerate() {
+            let Some(t) = t else { continue };
+            if plan.keep[i] {
+                self.held.insert(f.passes[i].key, t);
+            } else {
+                // Used only by commands already sent: the pool may hand it out again.
+                self.targets.give(t);
+            }
+        }
+        Ok((out, owned))
     }
 
-    /// Draws a batch: one NV12 picture per frame, for `copy_out` or `read_back`.
-    pub fn batch(&mut self, h: &Header, jobs: &[Job], time: &mut Timing) -> Result<()> {
+    /// A picture brought to the output size, opaque.
+    fn cover(&mut self, tex: u32) -> Result<Target> {
+        let t = self.targets.take(&self.cx, self.size.0, self.size.1, Format::Rgba8, false)?;
+        let p = self.programs.get(&self.cx, COPY, None)?;
+        // SAFETY: a texture of this context; both filters exist for every colour texture.
+        unsafe {
+            (self.cx.gl.ActiveTexture)(TEXTURE0);
+            (self.cx.gl.BindTexture)(TEXTURE_2D, tex);
+            (self.cx.gl.TexParameteri)(TEXTURE_2D, 0x2801, LINEAR);
+            (self.cx.gl.TexParameteri)(TEXTURE_2D, 0x2800, LINEAR);
+        }
+        self.quick(p, &t, tex, |_| Ok(()))?;
+        Ok(t)
+    }
+
+    fn source(&mut self, job: &Job, i: usize) -> Result<(u32, Option<Target>)> {
+        let (u, p) = (&job.frame.sources[i], &job.pictures[i]);
+        if let Picture::Video(f) = p {
+            let t = self.videos.iter().find(|v| v.1 == u.source && Arc::ptr_eq(&v.0, f)).ok_or_else(|| Error::new("E_INTERNAL", "a video picture is gone"))?.2;
+            return Ok((t.tex, Some(t)));
+        }
+        self.fixed(u.source, u.index, p)
+    }
+
+    /// The same picture with a mipmap chain, made once.
+    fn with_mips(&mut self, job: &Job, r: Ref, done: &mut [Option<Target>], t: Target) -> Result<Target> {
+        let mut m = t;
+        if !t.mipmaps {
+            m = self.targets.take(&self.cx, t.width, t.height, t.format, true)?;
+            self.blit(&t, &m);
+        }
+        let gl = &self.cx.gl;
+        // SAFETY: a texture of this context with its whole chain allocated.
+        unsafe {
+            (gl.ActiveTexture)(TEXTURE0);
+            (gl.BindTexture)(TEXTURE_2D, m.tex);
+            (gl.GenerateMipmap)(TEXTURE_2D);
+        }
+        m.fresh_mips = true;
+        // It takes the place of the plain one.
+        match r {
+            Ref::Pass(p) => done[p] = Some(m),
+            Ref::Source(s) => {
+                let source = job.frame.sources[s];
+                if let Some(v) = self.videos.iter_mut().find(|v| v.2.tex == t.tex) {
+                    v.2 = m;
+                } else if let Some(x) = self.statics.get_mut(&(source.source, source.index)) {
+                    self.static_bytes += m.bytes() - x.bytes;
+                    (x.tex, x.target, x.bytes) = (m.tex, Some(m), m.bytes());
+                }
+            }
+            Ref::Empty => {}
+        }
+        if m.tex != t.tex {
+            self.targets.give(t);
+        }
+        Ok(m)
+    }
+
+    fn blit(&self, from: &Target, to: &Target) {
+        let gl = &self.cx.gl;
+        let (w, h) = (from.width as i32, from.height as i32);
+        // SAFETY: framebuffers of this context with the same size and format.
+        unsafe {
+            (gl.Disable)(SCISSOR_TEST);
+            (gl.BindFramebuffer)(FRAMEBUFFER, to.fbo);
+            (gl.BindFramebuffer)(READ_FRAMEBUFFER, from.fbo);
+            (gl.BlitFramebuffer)(0, 0, w, h, 0, 0, w, h, COLOR_BUFFER_BIT, NEAREST as u32);
+        }
+    }
+
+    /// The layers of an array sampler, copied into one array texture.
+    fn array(&mut self, job: &Job, s: BoundSampler, inputs: &[Ref], done: &[Option<Target>]) -> Result<u32> {
+        let mut layers = Vec::with_capacity(s.count);
+        for r in &inputs[s.first..s.first + s.count] {
+            layers.push(self.picture(job, *r, done)?.1);
+        }
+        let Some(size) = layers.iter().flatten().map(|t| (t.width, t.height)).next() else { return Ok(self.dummy[1]) };
+        if layers.iter().flatten().any(|t| (t.width, t.height) != size || t.format != Format::Rgba8) {
+            return Err(Error::new("E_JOB_INVALID", "the layers of an array sampler have different sizes or formats"));
+        }
+        let gl = &self.cx.gl;
+        let (w, h, n) = (size.0 as i32, size.1 as i32, layers.len() as u32);
+        let tex = *self.arrays.entry((size.0, size.1, n, s.mips)).or_insert_with(|| {
+            let mut t = 0;
+            let levels = if s.mips { 32 - size.0.max(size.1).leading_zeros() } else { 1 };
+            // SAFETY: a name written to a local; at most 8 layers of a size that exists as a texture already.
+            unsafe {
+                (gl.GenTextures)(1, &mut t);
+                (gl.ActiveTexture)(TEXTURE0);
+                (gl.BindTexture)(TEXTURE_2D_ARRAY, t);
+                (gl.TexStorage3D)(TEXTURE_2D_ARRAY, levels as i32, RGBA8, w, h, n as i32);
+            }
+            t
+        });
+        // SAFETY: names of this context; layer indices below the count of the texture.
+        unsafe {
+            (gl.Disable)(SCISSOR_TEST);
+            (gl.BindFramebuffer)(FRAMEBUFFER, self.layer_fbo);
+            for (i, t) in layers.iter().enumerate() {
+                (gl.FramebufferTextureLayer)(FRAMEBUFFER, COLOR_ATTACHMENT0, tex, 0, i as i32);
+                match t {
+                    Some(t) => {
+                        (gl.BindFramebuffer)(READ_FRAMEBUFFER, t.fbo);
+                        (gl.BlitFramebuffer)(0, 0, w, h, 0, 0, w, h, COLOR_BUFFER_BIT, NEAREST as u32);
+                        (gl.BindFramebuffer)(FRAMEBUFFER, self.layer_fbo);
+                    }
+                    None => (gl.Clear)(COLOR_BUFFER_BIT),
+                }
+            }
+            if s.mips {
+                (gl.ActiveTexture)(TEXTURE0);
+                (gl.BindTexture)(TEXTURE_2D_ARRAY, tex);
+                (gl.GenerateMipmap)(TEXTURE_2D_ARRAY);
+            }
+        }
+        self.cx.check("array layers")?;
+        Ok(tex)
+    }
+
+    fn picture(&mut self, job: &Job, r: Ref, done: &[Option<Target>]) -> Result<(u32, Option<Target>)> {
+        match r {
+            Ref::Empty => Ok((self.dummy[0], None)),
+            Ref::Pass(p) => done[p].map(|t| (t.tex, Some(t))).ok_or_else(|| Error::new("E_INTERNAL", "a pass result is gone")),
+            Ref::Source(s) => self.source(job, s),
+        }
+    }
+
+    fn pass(&mut self, job: &Job, i: usize, done: &mut [Option<Target>]) -> Result<Target> {
+        let p: &Pass = &job.frame.passes[i];
+        let plan = &job.plan;
+        self.bind(p.shape)?;
+        let real = |r: Ref| match r {
+            Ref::Pass(j) => Ref::Pass(if let Act::Same(k) = plan.acts[j] { k } else { j }),
+            r => r,
+        };
+        let inputs: Vec<Ref> = p.inputs.iter().map(|r| real(*r)).collect();
+        // Everything it reads, before the target is chosen (making mipmaps or arrays binds other framebuffers).
+        let samplers = self.bound[p.shape].as_ref().map(|b| b.samplers.clone()).unwrap_or_default();
+        let mut textures = Vec::with_capacity(samplers.len());
+        for s in &samplers {
+            let tex = match s.dim {
+                Dim::Array => self.array(job, *s, &inputs, done)?,
+                Dim::D3 if inputs[s.first] == Ref::Empty => self.dummy[2],
+                _ => {
+                    let (tex, t) = self.picture(job, inputs[s.first], done)?;
+                    match t {
+                        Some(t) if s.mips && !t.fresh_mips => self.with_mips(job, inputs[s.first], done, t)?.tex,
+                        _ => tex,
+                    }
+                }
+            };
+            textures.push(tex);
+        }
+        let shape = &self.tables.shapes[p.shape];
+        let (fmt, blend, own_vertex) = (format(shape.format), shape.blend, self.tables.programs[shape.program].vertex.is_some());
+        let whole = p.region == [0, 0, p.width, p.height];
+        let base = real(p.base);
+        let t = match base {
+            Ref::Pass(b) => {
+                let old = done[b].ok_or_else(|| Error::new("E_INTERNAL", "a base is gone"))?;
+                if plan.last[b] == i && !plan.keep[b] && !inputs.contains(&base) {
+                    done[b] = None;
+                    old
+                } else {
+                    let t = self.targets.take(&self.cx, p.width, p.height, fmt, false)?;
+                    self.blit(&old, &t);
+                    t
+                }
+            }
+            _ => {
+                let t = self.targets.take(&self.cx, p.width, p.height, fmt, false)?;
+                if !(whole && blend == Blend::Replace && !own_vertex) {
+                    // SAFETY: a framebuffer of this context.
+                    unsafe {
+                        (self.cx.gl.Disable)(SCISSOR_TEST);
+                        (self.cx.gl.BindFramebuffer)(FRAMEBUFFER, t.fbo);
+                        (self.cx.gl.Clear)(COLOR_BUFFER_BIT);
+                    }
+                }
+                t
+            }
+        };
+        let t = Target { fresh_mips: false, ..t };
+        let Some(bound) = &self.bound[p.shape] else { return Err(Error::new("E_INTERNAL", "an unbound shape")) };
+        let gl = &self.cx.gl;
+        // SAFETY: names of this context; counts and regions were checked by the reader.
+        unsafe {
+            (gl.BindFramebuffer)(FRAMEBUFFER, t.fbo);
+            (gl.Viewport)(0, 0, p.width as i32, p.height as i32);
+            if whole {
+                (gl.Disable)(SCISSOR_TEST);
+            } else {
+                (gl.Enable)(SCISSOR_TEST);
+                (gl.Scissor)(p.region[0] as i32, p.region[1] as i32, p.region[2] as i32, p.region[3] as i32);
+            }
+            if blend == Blend::Replace {
+                (gl.Disable)(BLEND);
+            } else {
+                (gl.Enable)(BLEND);
+                (gl.BlendEquation)(match blend { Blend::Max => 0x8008, Blend::Min => 0x8007, _ => 0x8006 });
+                (gl.BlendFunc)(1, if blend == Blend::Over { 0x0303 } else { 1 });
+            }
+        }
+        self.programs.at(bound.program).activate(gl);
+        if self.last_shape[bound.program] != p.shape {
+            // What another shape left behind must not reach this one.
+            for u in &bound.zero {
+                u.set(gl, &vec![0; u.words()]);
+            }
+            self.last_shape[bound.program] = p.shape;
+        }
+        for (u, at, words) in &bound.uniforms {
+            u.set(gl, &p.values[*at..at + words]);
+        }
+        // SAFETY: as above.
+        unsafe {
+            for (s, tex) in bound.samplers.iter().zip(textures) {
+                (gl.ActiveTexture)(TEXTURE0 + s.unit);
+                (gl.BindTexture)(match s.dim { Dim::D2 => TEXTURE_2D, Dim::D3 => TEXTURE_3D, Dim::Array => TEXTURE_2D_ARRAY }, tex);
+                (gl.BindSampler)(s.unit, self.samplers[usize::from(s.filter == Filter::Nearest)][usize::from(s.mips)]);
+            }
+            (gl.DrawArraysInstanced)(TRIANGLES, 0, if own_vertex { p.draw.0 as i32 } else { 3 }, if own_vertex { p.draw.1 as i32 } else { 1 });
+        }
+        Ok(t)
+    }
+
+    /// Draws a batch: `None` repeats the frame before it.
+    pub fn batch(&mut self, jobs: &mut [Option<Job>], time: &mut Timing) -> Result<()> {
         let t0 = Instant::now();
-        self.bring_in(jobs)?;
+        for j in jobs.iter_mut().flatten() {
+            let g = std::mem::take(&mut j.grown);
+            self.tables.programs.extend(g.programs);
+            self.tables.shapes.extend(g.shapes);
+            self.tables.sources.extend(g.sources);
+            self.tables.data.extend(g.data);
+        }
+        let list: Vec<&Job> = jobs.iter().flatten().collect();
+        self.bring_in(&list)?;
         let t1 = Instant::now();
-        let to_nv12 = self.programs.get(&self.cx, &yuv::from_rgb(self.chroma.1), None)?;
+        let to_nv12 = self.programs.get(&self.cx, yuv::FROM_RGB, None)?;
+        // The picture before this batch, in case it begins with a repetition.
+        if let Some(&last) = self.shown.last() {
+            self.outputs.swap(0, last);
+        }
+        let mut at = 0;
+        self.shown.clear();
         for (i, job) in jobs.iter().enumerate() {
-            let rgb = self.draw(h, job)?;
-            if self.outputs.len() <= i {
+            let Some(job) = job else {
+                self.shown.push(at);
+                continue;
+            };
+            self.clock += 1;
+            let (rgb, owned) = self.draw(job).map_err(|mut e| {
+                e.message = format!("frame {}: {}", job.frame.frame, e.message);
+                e
+            })?;
+            at = if i == 0 { 0 } else { at + 1 };
+            if self.outputs.len() <= at {
                 self.outputs.push(Self::shared(&self.cx, self.interop.as_ref(), self.size.0, self.size.1, Format::R8, true)?);
             }
-            let gl = &self.cx.gl;
-            self.quick(to_nv12, &self.outputs[i].tex, rgb.tex, |p| {
-                p.set(gl, "u_size", &[self.size.0 as f32, self.size.1 as f32])?;
-                p.set(gl, "u_k", &yuv::matrix(Some(1), 1080))
-            })?;
-            self.targets.give(rgb);
+            self.quick(to_nv12, &self.outputs[at].tex, rgb.tex, |p| p.set(&self.cx.gl, "u_size", &[self.size.0 as f32, self.size.1 as f32]))?;
+            self.shown.push(at);
+            if owned {
+                self.targets.give(rgb);
+            }
+            for u in &job.frame.sources {
+                // Numbers that only this frame reads.
+                if let SourceKind::Texels { data, .. } | SourceKind::Lut3d { data, .. } = self.tables.sources[u.source].kind {
+                    if self.tables.data[data].as_ref().is_some_and(|d| d.transient) {
+                        self.tables.data[data] = None;
+                        self.forget((u.source, u.index));
+                    }
+                }
+            }
+            self.cx.check("passes")?;
         }
         // SAFETY: no arguments.
         unsafe { (self.cx.gl.Flush)() };
-        self.cx.check("batch")?;
-        self.drawn = jobs.len();
         time.upload += (t1 - t0).as_secs_f64();
         time.draw += t1.elapsed().as_secs_f64();
         Ok(())
@@ -390,10 +807,11 @@ impl Renderer {
     /// Copies the pictures of the last batch into device buffers (address, pitch), queued on `stream`.
     pub fn copy_out(&self, to: &[(u64, usize)], stream: &Stream) -> Result<()> {
         let Some(io) = &self.interop else { return Err(Error::new("E_INTERNAL", "no CUDA")) };
-        let list: Vec<_> = self.outputs.iter().take(to.len()).filter_map(|o| o.res.as_ref()).collect();
+        let used = self.shown.last().map_or(0, |l| l + 1);
+        let list: Vec<_> = self.outputs[..used].iter().filter_map(|o| o.res.as_ref()).collect();
         io.cuda.with_mapped(&list, stream, |arrays| {
-            for (a, &(ptr, pitch)) in arrays.iter().zip(to) {
-                io.cuda.copy(&array_to_dev(*a, ptr, pitch, self.size.0 as usize, self.size.1 as usize * 3 / 2), Some(stream))?;
+            for (o, &(ptr, pitch)) in self.shown.iter().zip(to) {
+                io.cuda.copy(&array_to_dev(arrays[*o], ptr, pitch, self.size.0 as usize, self.size.1 as usize * 3 / 2), Some(stream))?;
             }
             Ok(())
         })
@@ -411,7 +829,7 @@ impl Renderer {
         let gl = &self.cx.gl;
         // SAFETY: the pixel buffer holds w*h bytes (RED) or w*h*4 (RGBA); the mapping is copied before unmapping.
         unsafe {
-            (gl.BindFramebuffer)(FRAMEBUFFER, self.outputs[i].tex.fbo);
+            (gl.BindFramebuffer)(FRAMEBUFFER, self.outputs[self.shown[i]].tex.fbo);
             let mut fmt = 0;
             (gl.GetIntegerv)(0x8B9B, &mut fmt);
             let (fmt, n) = if fmt as u32 == RED { (RED, 1) } else { (RGBA, 4) };

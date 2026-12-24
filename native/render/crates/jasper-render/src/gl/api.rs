@@ -93,6 +93,12 @@ gl_api! {
     DrawArraysInstanced(mode: c_uint, first: c_int, n: c_int, instances: c_int);
     Flush();
     Finish();
+    Scissor(x: c_int, y: c_int, w: c_int, h: c_int);
+    BlitFramebuffer(x0: c_int, y0: c_int, x1: c_int, y1: c_int, dx0: c_int, dy0: c_int, dx1: c_int, dy1: c_int, mask: c_uint, filter: c_uint);
+    FramebufferTextureLayer(target: c_uint, at: c_uint, t: c_uint, level: c_int, layer: c_int);
+    GenSamplers(n: c_int, s: *mut c_uint);
+    SamplerParameteri(s: c_uint, p: c_uint, v: c_int);
+    BindSampler(unit: c_uint, s: c_uint);
 }
 
 pub const TEXTURE_2D: u32 = 0x0DE1;
@@ -114,6 +120,15 @@ pub const R16UI: u32 = 0x8234;
 pub const RGBA8: u32 = 0x8058;
 pub const RGBA16F: u32 = 0x881A;
 pub const RGBA32F: u32 = 0x8814;
+pub const RGB32F: u32 = 0x8815;
+pub const RGBA16UI: u32 = 0x8D76;
+pub const RGB: u32 = 0x1907;
+pub const RGBA_INTEGER: u32 = 0x8D99;
+pub const READ_FRAMEBUFFER: u32 = 0x8CA8;
+pub const COLOR_ATTACHMENT0: u32 = 0x8CE0;
+pub const COLOR_BUFFER_BIT: u32 = 0x4000;
+pub const BLEND: u32 = 0x0BE2;
+pub const SCISSOR_TEST: u32 = 0x0C11;
 pub const TRIANGLES: u32 = 4;
 pub const PIXEL_PACK_BUFFER: u32 = 0x88EB;
 pub const PIXEL_UNPACK_BUFFER: u32 = 0x88EC;

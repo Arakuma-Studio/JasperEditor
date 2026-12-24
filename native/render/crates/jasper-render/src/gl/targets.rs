@@ -14,6 +14,8 @@ pub enum Format {
     /// Planar video data.
     R8,
     R16ui,
+    /// Deep pictures from ffmpeg.
+    Rgba16ui,
 }
 
 impl Format {
@@ -24,6 +26,7 @@ impl Format {
             Format::Rgba32f => RGBA32F,
             Format::R8 => R8,
             Format::R16ui => R16UI,
+            Format::Rgba16ui => RGBA16UI,
         }
     }
     pub fn bytes(self) -> u64 {
@@ -31,7 +34,7 @@ impl Format {
             Format::R8 => 1,
             Format::R16ui => 2,
             Format::Rgba8 => 4,
-            Format::Rgba16f => 8,
+            Format::Rgba16f | Format::Rgba16ui => 8,
             Format::Rgba32f => 16,
         }
     }
@@ -45,6 +48,8 @@ pub struct Target {
     pub height: u32,
     pub format: Format,
     pub mipmaps: bool,
+    /// The mipmap chain belongs to the present picture.
+    pub fresh_mips: bool,
 }
 
 impl Target {
@@ -70,7 +75,7 @@ impl Target {
             for (p, v) in [(0x2801, f), (0x2800, f), (0x2802, 0x812F), (0x2803, 0x812F)] {
                 (gl.TexParameteri)(TEXTURE_2D, p, v);
             }
-            if format != Format::R16ui {
+            if !matches!(format, Format::R16ui | Format::Rgba16ui) {
                 (gl.GenFramebuffers)(1, &mut fbo);
                 (gl.BindFramebuffer)(FRAMEBUFFER, fbo);
                 (gl.FramebufferTexture2D)(FRAMEBUFFER, 0x8CE0, TEXTURE_2D, tex, 0);
@@ -84,20 +89,7 @@ impl Target {
             }
         }
         cx.check("texture")?;
-        Ok(Self { tex, fbo, width, height, format, mipmaps })
-    }
-
-    /// Sets the sampling filter of the texture.
-    pub fn filter(&self, gl: &Gl, nearest: bool) {
-        let mag = if nearest || self.format == Format::Rgba32f { NEAREST } else { LINEAR };
-        let min = if self.mipmaps { LINEAR_MIPMAP_LINEAR } else { mag };
-        // SAFETY: own texture.
-        unsafe {
-            (gl.ActiveTexture)(TEXTURE0);
-            (gl.BindTexture)(TEXTURE_2D, self.tex);
-            (gl.TexParameteri)(TEXTURE_2D, 0x2801, min);
-            (gl.TexParameteri)(TEXTURE_2D, 0x2800, mag);
-        }
+        Ok(Self { tex, fbo, width, height, format, mipmaps, fresh_mips: false })
     }
 
     pub fn delete(self, gl: &Gl) {
@@ -142,6 +134,6 @@ impl Targets {
     }
 
     pub fn give(&mut self, t: Target) {
-        self.free.push(t);
+        self.free.push(Target { fresh_mips: false, ..t });
     }
 }

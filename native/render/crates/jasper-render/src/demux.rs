@@ -15,6 +15,8 @@ pub enum Codec {
     Hevc,
     Av1,
     Vp9,
+    /// Only the index is of use (ProRes…): ffmpeg decodes the file.
+    Other,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -51,6 +53,10 @@ pub struct Video {
     /// Parameter sets in Annex B form, sent before the first sample of every run.
     pub headers: Vec<u8>,
     nal_len: usize,
+    /// Bits per sample of a 4:2:0 H.264 or HEVC stream; 0 = something else.
+    pub depth: u32,
+    /// Some frames last a tick more than others.
+    uneven: bool,
 }
 
 fn bad(msg: impl Into<String>) -> Error {
@@ -199,7 +205,7 @@ impl Video {
             b"hvc1" | b"hev1" => Codec::Hevc,
             b"av01" => Codec::Av1,
             b"vp09" => Codec::Vp9,
-            _ => return Err(Error::new("E_MEDIA_UNSUPPORTED", format!("codec {}", String::from_utf8_lossy(&fourcc)))),
+            _ => Codec::Other,
         };
         let mut e = Reader(entry);
         e.take(24)?;
@@ -209,11 +215,12 @@ impl Video {
         }
         e.take(50)?;
         let boxes = e.0;
-        let (mut headers, mut nal_len) = (Vec::new(), 0);
+        let (mut headers, mut nal_len, mut depth) = (Vec::new(), 0, 0);
         match codec {
             Codec::H264 => {
                 let mut c = Reader(need(boxes, &[b"avcC"])?);
-                c.take(4)?;
+                let profile = c.take(4)?[1];
+                depth = if matches!(profile, 66 | 77 | 88 | 100) { 8 } else { 0 };
                 nal_len = (c.u8()? & 3) as usize + 1;
                 for mask in [0x1f, 0xff] {
                     for _ in 0..c.u8()? & mask {
@@ -225,7 +232,8 @@ impl Video {
             }
             Codec::Hevc => {
                 let mut c = Reader(need(boxes, &[b"hvcC"])?);
-                c.take(21)?;
+                let head = c.take(21)?;
+                depth = if head[16] & 3 == 1 { 8 + u32::from(head[17] & 7) } else { 0 };
                 nal_len = (c.u8()? & 3) as usize + 1;
                 for _ in 0..c.u8()? {
                     c.u8()?;
@@ -237,7 +245,7 @@ impl Video {
                 }
             }
             Codec::Av1 => headers.extend_from_slice(need(boxes, &[b"av1C"])?.get(4..).unwrap_or_default()),
-            Codec::Vp9 => {}
+            Codec::Vp9 | Codec::Other => {}
         }
         let color = match find(boxes, &[b"colr"])? {
             Some(c) if matches!(c.get(..4), Some(b"nclx" | b"nclc")) => {
@@ -347,7 +355,37 @@ impl Video {
         for (f, &s) in order.iter().enumerate() {
             frame_of[s as usize] = f as u32;
         }
-        Ok(Self { file, codec, width, height, timescale, color, samples, order, frame_of, headers, nal_len })
+        let gap = |w: &[u32]| samples[w[1] as usize].pts - samples[w[0] as usize].pts;
+        let uneven = order.windows(2).any(|w| gap(w) != gap(&order[..2]));
+        Ok(Self { file, codec, width, height, timescale, color, samples, order, frame_of, headers, nal_len, depth, uneven })
+    }
+
+    /// The picture a source use names, by integer time (flicks from the first picture): the nearest one, the earlier on a
+    /// tie; or with `at` the last one that has started, half a tick of tolerance included when the duration of a frame
+    /// is not a whole number of ticks.
+    pub fn frame_at(&self, time: i64, at: bool) -> u32 {
+        let first = self.pts(0);
+        let (scale, count) = (i128::from(self.timescale), self.frames());
+        // Twice the time in ticks, times the flicks of a second.
+        let flicks = i128::from(crate::transport::FLICKS);
+        let want = 2 * i128::from(time) * scale;
+        let start = |f: u32| 2 * i128::from(self.pts(f) - first) * flicks;
+        let slack = if at && self.uneven { flicks } else { 0 };
+        let next = self.order.partition_point(|&s| 2 * i128::from(self.samples[s as usize].pts - first) * flicks <= want + slack) as u32;
+        let f = next.saturating_sub(1);
+        if at || next == 0 || next >= count {
+            return f;
+        }
+        if start(next) - want < want - start(f) { next } else { f }
+    }
+
+    /// Seconds from the first picture.
+    pub fn time(&self, frame: u32) -> f64 {
+        (self.pts(frame) - self.pts(0)) as f64 / f64::from(self.timescale)
+    }
+
+    fn pts(&self, frame: u32) -> i64 {
+        self.samples[self.order[frame as usize] as usize].pts
     }
 
     pub fn frames(&self) -> u32 {

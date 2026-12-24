@@ -86,6 +86,7 @@ fn codec_id(c: Codec) -> i32 {
         Codec::Hevc => cudaVideoCodec_HEVC,
         Codec::Av1 => cudaVideoCodec_AV1,
         Codec::Vp9 => cudaVideoCodec_VP9,
+        Codec::Other => return -1, // never a pool video; the driver refuses it
     }) as i32
 }
 

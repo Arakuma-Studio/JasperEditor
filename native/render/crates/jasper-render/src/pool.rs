@@ -5,13 +5,12 @@
 //! No deadlock: each lane has its own stock of frame buffers, runs are finished in the order of their first need, and
 //! before the feeder blocks it tells the lanes (`kick`) to give out what they hold back for reordering.
 use crate::cuda::{Buffer, Cuda, Stream, dev_to_dev};
-use crate::demux::{Color, Video};
+use crate::demux::Video;
 use crate::error::{Error, Result};
 use crate::ff;
 use crate::nvdec::{Decoder, Nvdec, Picture, Sink};
 use std::collections::{BTreeSet, VecDeque};
 use std::io::{Read, Write};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -25,6 +24,8 @@ pub enum Layout {
     Nv12,
     P016,
     Rgba,
+    /// 16-bit integers.
+    Rgba16,
 }
 
 enum Data {
@@ -37,7 +38,6 @@ pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub layout: Layout,
-    pub color: Option<Color>,
     data: Option<Data>,
     stock: Arc<Stock>,
 }
@@ -110,19 +110,26 @@ fn cancelled() -> Error {
     Error::new("E_CANCELLED", "the render was stopped")
 }
 
-/// A promised frame.
-#[derive(Default)]
-pub struct Slot {
-    value: Mutex<Option<Result<Arc<Frame>>>>,
+/// Something promised by another thread.
+pub struct Later<T: ?Sized> {
+    value: Mutex<Option<Result<Arc<T>>>>,
     wake: Condvar,
 }
+/// A promised frame.
+pub type Slot = Later<Frame>;
 
-impl Slot {
-    fn put(&self, v: Result<Arc<Frame>>) {
+impl<T: ?Sized> Default for Later<T> {
+    fn default() -> Self {
+        Self { value: Mutex::default(), wake: Condvar::new() }
+    }
+}
+
+impl<T: ?Sized> Later<T> {
+    pub fn put(&self, v: Result<Arc<T>>) {
         lock(&self.value).get_or_insert(v);
         self.wake.notify_all();
     }
-    pub fn wait(&self) -> Result<Arc<Frame>> {
+    pub fn wait(&self) -> Result<Arc<T>> {
         let mut v = lock(&self.value);
         loop {
             if let Some(r) = &*v {
@@ -136,8 +143,8 @@ impl Slot {
 #[derive(Clone)]
 pub enum Media {
     Video(Arc<Video>),
-    /// Decoded by ffmpeg from the file itself.
-    Rgba { path: PathBuf, size: (u32, u32), fps: (u32, u32) },
+    /// Decoded by ffmpeg from the file itself; the index tells the time of each frame.
+    File(Arc<ff::FileSource>),
 }
 
 type Need = (u32, Arc<Slot>);
@@ -247,9 +254,15 @@ pub struct Stats {
 }
 
 impl Pool {
-    pub fn new(cuda: Option<(Arc<Cuda>, Arc<Nvdec>)>, media: Vec<Media>, cfg: Config, cancel: Arc<AtomicBool>) -> Self {
+    pub fn new(cuda: Option<(Arc<Cuda>, Arc<Nvdec>)>, cfg: Config, cancel: Arc<AtomicBool>) -> Self {
         let shared = Shared { cuda, gpu: Queue::default(), cpu: Queue::default(), cancel, open: Mutex::new(0), closed: Condvar::new(), cfg, decoded: AtomicU64::new(0), wanted: AtomicU64::new(0), runs: AtomicU64::new(0) };
-        Self { shared: Arc::new(shared), media, active: vec![], lanes: vec![], made: (0, 0) }
+        Self { shared: Arc::new(shared), media: vec![], active: vec![], lanes: vec![], made: (0, 0) }
+    }
+
+    /// Adds a file; returns its number for `need`.
+    pub fn add(&mut self, m: Media) -> usize {
+        self.media.push(m);
+        self.media.len() - 1
     }
 
     pub fn stats(&self) -> Stats {
@@ -261,11 +274,6 @@ impl Pool {
     /// different frames this output frame needs.
     pub fn need(&mut self, source: usize, frame: u32, time: u64, inputs: usize) -> Result<Arc<Slot>> {
         let media = self.media.get(source).ok_or_else(|| Error::new("E_INTERNAL", "unknown media"))?.clone();
-        if let Media::Video(v) = &media {
-            if frame >= v.frames() {
-                return Err(Error::new("E_JOB_INVALID", format!("frame {frame} is past the end of a source with {} frames", v.frames())));
-            }
-        }
         let near = self.active.iter().enumerate().filter(|(_, a)| a.source == source && a.last <= frame).max_by_key(|(_, a)| a.last).map(|(i, _)| i);
         if let Some(i) = near {
             let a = &mut self.active[i];
@@ -276,7 +284,7 @@ impl Pool {
             let same = match &media {
                 // A key frame in between: another lane can start there at no extra cost.
                 Media::Video(v) => v.key_before(frame) <= v.order[a.last as usize],
-                Media::Rgba { .. } => frame - a.last < 120,
+                Media::File(_) => frame - a.last < 120,
             };
             let mut s = lock(&a.run.state);
             if same && !s.closed {
@@ -411,7 +419,6 @@ struct LaneSink {
     cuda: Arc<Cuda>,
     stock: Arc<Stock>,
     expected: VecDeque<Need>,
-    color: Option<Color>,
 }
 
 impl Sink for LaneSink {
@@ -433,7 +440,7 @@ impl Sink for LaneSink {
             // The renderer reads the buffer from another stream.
             stream.sync()?;
         }
-        let f = Frame { width: p.width, height: p.height, layout, color: self.color, data: Some(data), stock: self.stock.clone() };
+        let f = Frame { width: p.width, height: p.height, layout, data: Some(data), stock: self.stock.clone() };
         if let Some(n) = self.expected.pop_front() {
             n.1.put(Ok(Arc::new(f)));
         }
@@ -470,7 +477,7 @@ fn lane(s: &Arc<Shared>, gpu: bool, stock: &Arc<Stock>) {
         let r = match &run.media {
             Media::Video(v) if gpu => gpu_run(s, v, &run, stock, &mut decoder),
             Media::Video(v) => cpu_run(s, v, &run, carried, stock),
-            Media::Rgba { path, size, fps } => file_run(s, path, *size, *fps, &run, stock),
+            Media::File(f) => file_run(s, f, &run, stock),
         };
         q.backlog.fetch_sub(1, SeqCst);
         if let Err(e) = r {
@@ -497,11 +504,10 @@ fn lane(s: &Arc<Shared>, gpu: bool, stock: &Arc<Stock>) {
 fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut Option<(crate::demux::Codec, Decoder<LaneSink>)>) -> Result<()> {
     let Some((cuda, nvdec)) = &s.cuda else { return Err(Error::new("E_INTERNAL", "no GPU")) };
     if dec.as_ref().is_none_or(|d| d.0 != v.codec) {
-        let sink = LaneSink { cuda: cuda.clone(), stock: stock.clone(), expected: VecDeque::new(), color: None };
+        let sink = LaneSink { cuda: cuda.clone(), stock: stock.clone(), expected: VecDeque::new() };
         *dec = Some((v.codec, Decoder::new(nvdec, v.codec, sink)?));
     }
     let Some((_, d)) = dec else { return Err(Error::new("E_INTERNAL", "no decoder")) };
-    d.sink().color = v.color;
     // Next sample to feed; None = the decoder must start at a key frame.
     let mut at: Option<u32> = None;
     // Display number of the key frame it started at: leading pictures before it cannot be decoded.
@@ -559,9 +565,9 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
     }
 }
 
-fn host_frame(stock: &Arc<Stock>, size: (u32, u32), layout: Layout, color: Option<Color>, bytes: usize, fill: impl FnOnce(&mut Vec<u8>) -> Result<bool>) -> Result<Option<Arc<Frame>>> {
+fn host_frame(stock: &Arc<Stock>, size: (u32, u32), layout: Layout, bytes: usize, fill: impl FnOnce(&mut Vec<u8>) -> Result<bool>) -> Result<Option<Arc<Frame>>> {
     let data = stock.take((size.0, size.1, layout), || Ok(Data::Host(vec![0; bytes])))?;
-    let mut f = Frame { width: size.0, height: size.1, layout, color, data: Some(data), stock: stock.clone() };
+    let mut f = Frame { width: size.0, height: size.1, layout, data: Some(data), stock: stock.clone() };
     if let Some(Data::Host(v)) = &mut f.data {
         if !fill(v)? {
             return Ok(None);
@@ -579,7 +585,7 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
         expected: VecDeque<Need>,
     }
     let size = (v.width & !1, v.height & !1);
-    let bytes = ff::Pixels::Nv12.frame_bytes(size.0, size.1);
+    let bytes = size.0 as usize * size.1 as usize * 3 / 2;
     let mut carried = VecDeque::from(carried);
     let mut waiting: Option<Need> = None;
     loop {
@@ -616,11 +622,10 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
         let mut dec = ff::UnitDecoder::start(v.codec, skip, s.cfg.cpu_threads)?;
         let (Some(mut input), Some(mut output)) = (dec.input.take(), dec.output.take()) else { return Err(Error::new("E_FFMPEG", "ffmpeg without pipes")) };
         let fed = Mutex::new(fed);
-        let color = v.color;
         std::thread::scope(|sc| -> Result<()> {
             let reader = sc.spawn(|| -> Result<()> {
                 loop {
-                    let f = host_frame(stock, size, Layout::Nv12, color, bytes, |b| match output.read_exact(b) {
+                    let f = host_frame(stock, size, Layout::Nv12, bytes, |b| match output.read_exact(b) {
                         Ok(()) => Ok(true),
                         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
                         Err(e) => Err(e.into()),
@@ -693,8 +698,8 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
 }
 
 /// Frames ffmpeg decodes from the file (ProRes, alpha…), as RGBA.
-fn file_run(s: &Shared, path: &std::path::Path, size: (u32, u32), fps: (u32, u32), run: &Run, stock: &Arc<Stock>) -> Result<()> {
-    let bytes = ff::Pixels::Rgba.frame_bytes(size.0, size.1);
+fn file_run(s: &Shared, src: &ff::FileSource, run: &Run, stock: &Arc<Stock>) -> Result<()> {
+    let layout = if src.deep { Layout::Rgba16 } else { Layout::Rgba };
     let mut open: Option<(ff::FileReader, u32)> = None;
     loop {
         let need = match run.next(&s.cancel, true)? {
@@ -703,13 +708,11 @@ fn file_run(s: &Shared, path: &std::path::Path, size: (u32, u32), fps: (u32, u32
             Next::Drain => continue,
         };
         if open.as_ref().is_none_or(|o| need.0 < o.1 || need.0 - o.1 > 60) {
-            // Half a frame early, so that rounding cannot skip the wanted frame.
-            let start = (need.0 as f64 - 0.5).max(0.0) * fps.1 as f64 / fps.0 as f64;
-            open = Some((ff::FileReader::open(path, start, ff::Pixels::Rgba, size, None, s.cfg.cpu_threads)?, need.0));
+            open = Some((src.reader(need.0, s.cfg.cpu_threads)?, need.0));
         }
         let Some((reader, at)) = &mut open else { continue };
         loop {
-            let f = host_frame(stock, size, Layout::Rgba, None, bytes, |b| reader.next(b));
+            let f = host_frame(stock, src.size, layout, src.frame_bytes(), |b| reader.next(b));
             s.decoded.fetch_add(1, SeqCst);
             match f {
                 Ok(Some(f)) => {

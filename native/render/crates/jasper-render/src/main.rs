@@ -6,10 +6,10 @@ use std::path::Path;
 
 const USAGE: &str = "usage:
   jasper-render probe                                     what this machine can do, as JSON
-  jasper-render render [options] < job.jsonl              renders a job (see src/job.rs)
+  jasper-render render [options] < range                  renders a frame range (see src/transport.rs)
       --device auto|nvidia|any|software  --batch N  --window N  --gpu-lanes N  --cpu-lanes N  --cpu-threads N  --stock N  --discard 1
   jasper-render compile < programs.jsonl                  compiles {id, fragment, vertex} lines, reports failures
-  jasper-render convert rgba|nv12 <w> <h> center|left|nearest < raw > raw   converts one picture to that layout
+  jasper-render convert rgba|nv12 <w> <h> < raw > raw   converts one picture to that layout
   jasper-render bench decode <sessions> <frames> <file>...
   jasper-render bench encode <sessions> <frames> <pool frames> <file> <settings json> [out.mp4]";
 
@@ -21,10 +21,9 @@ fn run(a: &[String]) -> Result<serde_json::Value> {
     let usage = || Error::new("E_USAGE", USAGE);
     match (a.first().map(String::as_str), a.get(1).map(String::as_str)) {
         (Some("convert"), Some(to)) => {
-            let chroma = serde_json::from_value(serde_json::json!(a.get(4).ok_or_else(usage)?)).map_err(|_| usage())?;
             let mut data = Vec::new();
             std::io::stdin().take(1 << 30).read_to_end(&mut data)?;
-            let out = jasper_render::gl::yuv::convert(&Context::new(Device::Any)?, to == "nv12", (num(a.get(2))?, num(a.get(3))?), chroma, &data)?;
+            let out = jasper_render::gl::yuv::convert(&Context::new(Device::Any)?, to == "nv12", (num(a.get(2))?, num(a.get(3))?), &data)?;
             std::io::stdout().write_all(&out)?;
             std::process::exit(0);
         }

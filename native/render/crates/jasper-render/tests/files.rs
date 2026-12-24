@@ -1,6 +1,5 @@
-//! Files and jobs without a GPU: the MP4 writer and reader agree, and damaged input ends in an error, never a panic.
+//! Files without a GPU: the MP4 writer and reader agree, and damaged input ends in an error, never a panic.
 use jasper_render::demux::{Codec, Video};
-use jasper_render::job;
 use jasper_render::mux::Mp4Writer;
 use std::path::PathBuf;
 
@@ -86,30 +85,5 @@ fn damaged_files_never_panic() {
                 let _ = v.read(f, &mut vec![]);
             }
         }
-    }
-}
-
-#[test]
-fn jobs_are_checked_before_use() {
-    let head = r#"{"version":1,"width":1920,"height":1080,"fps":[60,1],"output":"o.mp4","sources":{"a":{"path":"a.mp4"},"s":{"path":"s.png","kind":"still","width":8,"height":8}},"programs":{"p":{"fragment":""}}}"#;
-    let h = job::parse_header(head).unwrap();
-    assert!(job::parse_frames(r#"{"inputs":{"i":{"source":"a","frame":3}},"passes":[{"program":"p","target":"t","textures":{"u":"i"}},{"program":"p","textures":{"u":"t"}}]}"#, &h).is_ok());
-    for bad in [
-        r#"{"passes":[]}"#,
-        r#"{"passes":[{"program":"q"}]}"#,
-        r#"{"passes":[{"program":"p","target":"t"}]}"#,
-        r#"{"passes":[{"program":"p","textures":{"u":"later"}}]}"#,
-        r#"{"passes":[{"program":"p","target":"t"},{"program":"p","target":"t","textures":{"u":"t"}},{"program":"p"}]}"#,
-        r#"{"inputs":{"i":{"source":"b","frame":0}},"passes":[{"program":"p"}]}"#,
-        r#"{"inputs":{"i":{"source":"s","frame":0}},"passes":[{"program":"p"}]}"#,
-        r#"{"inputs":{"i":{"source":"a","frame":0,"step":-1}},"passes":[{"program":"p"}]}"#,
-        r#"{"count":0,"passes":[{"program":"p"}]}"#,
-        r#"{"passes":[{"program":"p","vertices":4000000,"instances":60000}]}"#,
-        "[]",
-    ] {
-        assert_eq!(job::parse_frames(bad, &h).unwrap_err().code, "E_JOB_INVALID", "{bad}");
-    }
-    for bad in [head.replace("1920", "1921"), head.replace("[60,1]", "[60,0]"), head.replace("\"version\":1", "\"version\":9")] {
-        assert_eq!(job::parse_header(&bad).unwrap_err().code, "E_JOB_INVALID");
     }
 }

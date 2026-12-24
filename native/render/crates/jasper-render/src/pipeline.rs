@@ -1,21 +1,25 @@
-//! A whole render: job lines in, an encoded file out. Threads: the feeder (parses and announces needs), the decoder
+//! A whole render: a frame range in, an encoded file out. Threads: the feeder (parses and announces needs), the decoder
 //! lanes, this thread (OpenGL), and the encoder's output thread (muxing).
 use crate::cuda::Cuda;
+use crate::demux::Video;
 use crate::error::{Error, Result};
-use crate::ff;
+use crate::ff::{self, FileSource};
 use crate::gl::{Context, Device};
-use crate::job::{Frames, Header, SourceKind, parse_frames, parse_header};
 use crate::mux::Mp4Writer;
 use crate::nvdec::Nvdec;
-use crate::nvenc::{Encoder, Nvenc};
-use crate::pool::{Config, Media, Pool, Slot, Stats};
-use crate::render::{Job, Renderer, Timing};
-use crate::demux::Video;
+use crate::nvenc::{Encoder, Nvenc, Settings};
+use crate::plan::{Plan, Planner};
+use crate::pool::{Config, Later, Media, Pool, Slot, Stats};
+use crate::render::{Grown, Job, Picture, Renderer, Timing};
+use crate::transport::{self, Alpha, Baked, Matrix, Reader, Source, SourceKind, Store, VideoColor};
+use serde::Deserialize;
 use std::collections::HashMap;
-use std::io::BufRead;
+use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy)]
@@ -49,45 +53,205 @@ pub struct Report {
     pub timing: Timing,
 }
 
-struct Pending {
-    inputs: Vec<(String, Arc<Slot>)>,
-    frames: Arc<Frames>,
+/// What the starting process says before the range (chunk 16): everything the frame program leaves to the host.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Setup {
+    pub output: PathBuf,
+    #[serde(default)]
+    pub encoder: Settings,
+    /// Arguments of an ffmpeg encoder used when there is no NVENC, e.g. `["-c:v","libopenh264","-b:v","12M"]`.
+    #[serde(default)]
+    pub fallback_encoder: Vec<String>,
+    /// Paths by `mediaId`, and of derived files by `file`.
+    #[serde(default)]
+    pub media: HashMap<String, PathBuf>,
+    #[serde(default)]
+    pub files: HashMap<String, PathBuf>,
 }
 
-/// Reads the job and announces its frames; the channel is the look-ahead window.
-fn feed(input: &mut dyn BufRead, h: &Header, ids: &HashMap<String, usize>, pool: &mut Pool, tx: &SyncSender<Result<Pending>>) -> Result<()> {
-    let mut time = 0u64;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        if input.read_line(&mut line)? == 0 {
-            return Ok(());
-        }
-        if line.trim().is_empty() {
-            continue;
-        }
-        let frames = Arc::new(parse_frames(&line, h)?);
-        for i in 0..frames.count {
-            let mut inputs = Vec::with_capacity(frames.inputs.len());
-            for (name, src) in &frames.inputs {
-                let f = src.frame as f64 + (i as f64 * src.step).floor();
-                if f > u32::MAX as f64 {
-                    return Err(Error::new("E_JOB_INVALID", "source frame out of range"));
-                }
-                inputs.push((name.clone(), pool.need(ids[&src.source], f as u32, time, frames.inputs.len())?));
+enum Message {
+    Frame(Box<Announced>),
+    /// The picture before it, again.
+    Same,
+}
+
+struct Announced {
+    job: Job,
+    /// Pictures still being decoded, by source use.
+    video: Vec<(usize, Arc<Slot>)>,
+    raw: Vec<(usize, Arc<Later<[u8]>>)>,
+}
+
+/// Where the pictures of a source come from.
+enum Origin {
+    Video(usize, Arc<Video>),
+    Image(Arc<Later<[u8]>>),
+    /// By picture; `None` until it arrives.
+    Baked(Vec<Option<Arc<[u8]>>>),
+    Table,
+}
+
+/// Reads the range and announces its frames; the channel is the look-ahead window.
+struct Feeder<'a> {
+    setup: &'a Setup,
+    pool: &'a mut Pool,
+    gpu: bool,
+    origins: Vec<Origin>,
+    /// Files already open, with how they are read.
+    files: Vec<(PathBuf, Option<VideoColor>, bool, usize, Arc<Video>)>,
+    /// Pictures of bakes no source names yet.
+    early: Vec<Baked>,
+    stills: Vec<JoinHandle<()>>,
+    planner: Planner,
+    /// Table entries sent already.
+    sent: [usize; 4],
+    time: u64,
+}
+
+impl Feeder<'_> {
+    fn run<R: Read>(&mut self, r: &mut Reader<R>, tx: &SyncSender<Result<Message>>) -> Result<()> {
+        // A frame waits for the next different one: that tells which results are worth keeping.
+        let mut waiting: Option<(transport::Frame, Grown)> = None;
+        let mut repeats = 0u32;
+        loop {
+            let f = r.next()?;
+            for b in std::mem::take(&mut r.baked) {
+                self.baked(b);
             }
-            time += 1;
-            match tx.try_send(Ok(Pending { inputs, frames: frames.clone() })) {
-                Ok(()) => {}
-                Err(TrySendError::Full(p)) => {
-                    pool.kick();
-                    if tx.send(p).is_err() {
+            if f.as_ref().is_some_and(|f| f.same) {
+                repeats += 1;
+                continue;
+            }
+            let grown = self.grown(r)?;
+            if let Some((now, g)) = waiting.take() {
+                let plan = self.planner.plan(&now, f.as_ref());
+                let m = Message::Frame(Box::new(self.announce(now, g, plan, &r.tables)?));
+                if !self.send(tx, m)? {
+                    return Ok(());
+                }
+                for _ in 0..std::mem::take(&mut repeats) {
+                    self.time += 1;
+                    if !self.send(tx, Message::Same)? {
                         return Ok(());
                     }
                 }
-                Err(TrySendError::Disconnected(_)) => return Ok(()),
+            }
+            r.drop_transient();
+            match f {
+                Some(f) => waiting = Some((f, grown)),
+                None => return Ok(()),
             }
         }
+    }
+
+    /// False: the renderer has stopped.
+    fn send(&mut self, tx: &SyncSender<Result<Message>>, m: Message) -> Result<bool> {
+        match tx.try_send(Ok(m)) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(m)) => {
+                self.pool.kick();
+                Ok(tx.send(m).is_ok())
+            }
+            Err(TrySendError::Disconnected(_)) => Ok(false),
+        }
+    }
+
+    fn baked(&mut self, b: Baked) {
+        self.early.push(b);
+    }
+
+    /// The table entries the renderer has not seen, and where their pictures come from.
+    fn grown<R: Read>(&mut self, r: &Reader<R>) -> Result<Grown> {
+        let t = &r.tables;
+        let g = Grown { programs: t.programs[self.sent[0]..].to_vec(), shapes: t.shapes[self.sent[1]..].to_vec(), sources: t.sources[self.sent[2]..].to_vec(), data: t.data[self.sent[3]..].to_vec() };
+        self.sent = [t.programs.len(), t.shapes.len(), t.sources.len(), t.data.len()];
+        for s in &g.sources {
+            let o = self.origin(s)?;
+            self.origins.push(o);
+        }
+        for b in std::mem::take(&mut self.early) {
+            let mut taken = false;
+            for (s, o) in t.sources.iter().zip(&mut self.origins) {
+                if let (SourceKind::Baked { bake, .. }, Origin::Baked(list)) = (&s.kind, o) {
+                    if let (true, Some(p)) = (*bake == b.bake, list.get_mut(b.index as usize)) {
+                        *p = Some(b.rgba.clone());
+                        taken = true;
+                    }
+                }
+            }
+            if !taken {
+                self.early.push(b);
+            }
+        }
+        Ok(g)
+    }
+
+    fn origin(&mut self, s: &Source) -> Result<Origin> {
+        let path = |id: &str, file: Option<&String>| {
+            let p = file.map_or_else(|| self.setup.media.get(id), |f| self.setup.files.get(f));
+            p.cloned().ok_or_else(|| Error::new("E_MEDIA_MISSING", format!("no file was given for {}", file.map_or(id, String::as_str))))
+        };
+        match &s.kind {
+            SourceKind::Video { media_id, file, color, alpha, deinterlace, store, .. } => {
+                if deinterlace.is_some() {
+                    return Err(Error::new("E_UNSUPPORTED", "interlaced footage is not deinterlaced by this renderer"));
+                }
+                let path = path(media_id, file.as_ref())?;
+                let deep = *store == Store::Rgba16f && color.bit_depth > 8;
+                let video = match self.files.iter().find(|f| f.0 == path) {
+                    Some(f) => f.4.clone(),
+                    None => Arc::new(Video::open(&path)?),
+                };
+                // 4:2:0 goes to the GPU; the software decoder next to it gives 8 bits only.
+                let planar = *alpha == Alpha::None && color.matrix != Matrix::Rgb && (video.depth == 8 || video.depth > 8 && self.gpu);
+                let how = (!planar).then_some(*color);
+                if let Some(f) = self.files.iter().find(|f| f.0 == path && f.1 == how && (planar || f.2 == deep)) {
+                    return Ok(Origin::Video(f.3, video));
+                }
+                let id = self.pool.add(if planar {
+                    Media::Video(video.clone())
+                } else {
+                    Media::File(Arc::new(FileSource { path: path.clone(), size: (video.width, video.height), deep, color: how, index: Some(video.clone()) }))
+                });
+                self.files.push((path, how, deep, id, video.clone()));
+                Ok(Origin::Video(id, video))
+            }
+            SourceKind::Image { media_id } => {
+                let f = FileSource { path: path(media_id, None)?, size: (s.width, s.height), deep: false, color: None, index: None };
+                let later = Arc::new(Later::default());
+                let l = later.clone();
+                self.stills.retain(|t| !t.is_finished());
+                if self.stills.len() >= 8 {
+                    let _ = self.stills.remove(0).join();
+                }
+                self.stills.push(std::thread::Builder::new().name("still".into()).spawn(move || l.put(f.picture()))?);
+                Ok(Origin::Image(later))
+            }
+            SourceKind::Baked { frames, .. } => Ok(Origin::Baked(vec![None; *frames as usize])),
+            _ => Ok(Origin::Table),
+        }
+    }
+
+    fn announce(&mut self, frame: transport::Frame, grown: Grown, plan: Plan, _: &transport::Tables) -> Result<Announced> {
+        let inputs = plan.sources.iter().filter(|s| **s).count();
+        let (mut pictures, mut video, mut raw) = (vec![Picture::None; frame.sources.len()], vec![], vec![]);
+        for (i, u) in frame.sources.iter().enumerate().filter(|x| plan.sources[x.0]) {
+            match &self.origins[u.source] {
+                Origin::Video(id, v) => {
+                    let f = v.frame_at(u.time, u.at);
+                    video.push((i, self.pool.need(*id, f, self.time, inputs)?));
+                }
+                Origin::Image(l) => raw.push((i, l.clone())),
+                Origin::Baked(list) => match list.get(u.index as usize) {
+                    Some(Some(p)) => pictures[i] = Picture::Raw(p.clone()),
+                    _ => return Err(Error::new("E_JOB_INVALID", format!("frame {}: picture {} of source {} never arrived", frame.frame, u.index, u.source))),
+                },
+                Origin::Table => {}
+            }
+        }
+        self.time += 1;
+        Ok(Announced { job: Job { grown, frame, plan, pictures }, video, raw })
     }
 }
 
@@ -97,11 +261,15 @@ enum Out {
     Nothing,
 }
 
-pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report> {
-    let mut line = String::new();
-    input.read_line(&mut line)?;
-    let h = parse_header(&line)?;
-    let h = &h;
+pub fn render(input: &mut (dyn Read + Send), opt: &Options) -> Result<Report> {
+    let mut reader = Reader::new(input)?;
+    let setup = reader.setup.take().ok_or_else(|| Error::new("E_JOB_INVALID", "the setup chunk is missing"))?;
+    let setup: Setup = serde_json::from_slice(&setup).map_err(|e| Error::new("E_JOB_INVALID", format!("setup: {e}")))?;
+    let h = reader.header.clone();
+    let (size, fps) = ((h.width, h.height), (h.fps.num, h.fps.den));
+    if h.width % 2 != 0 || h.height % 2 != 0 || h.width < 64 || h.height < 64 || h.width > 8192 || h.height > 8192 {
+        return Err(Error::new("E_JOB_INVALID", format!("output size {}x{} is out of range", h.width, h.height)));
+    }
 
     let cuda = match opt.device {
         None | Some(Device::Cuda(_)) => match Cuda::open(if let Some(Device::Cuda(o)) = opt.device { o } else { 0 }) {
@@ -117,41 +285,23 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
     let device = opt.device.unwrap_or(if cuda.is_some() { Device::Cuda(0) } else { Device::Any });
     let cx = Context::new(device)?;
     let renderer_name = format!("{} ({})", cx.renderer, cx.version);
-    let mut r = Renderer::new(cx, cuda.as_ref(), h)?;
+    let mut r = Renderer::new(cx, cuda.as_ref(), size)?;
     let nvdec = cuda.as_ref().map(|c| Nvdec::open(c).map(|d| (c.clone(), d))).transpose()?;
-
-    let (mut media, mut ids) = (vec![], HashMap::new());
-    for (id, s) in &h.sources {
-        let m = match s.kind {
-            SourceKind::Video => Media::Video(Arc::new(Video::open(&s.path)?)),
-            SourceKind::Rgba => Media::Rgba { path: s.path.clone(), size: (s.width, s.height), fps: s.fps.unwrap_or((25, 1)) },
-            SourceKind::Still => {
-                let mut buf = Vec::new();
-                if !ff::FileReader::open(&s.path, 0.0, ff::Pixels::Rgba, (s.width, s.height), None, 1)?.next(&mut buf)? {
-                    return Err(Error::new("E_MEDIA_INVALID", format!("still {id} has no picture")));
-                }
-                r.add_still(id, s.width, s.height, &buf)?;
-                continue;
-            }
-        };
-        ids.insert(id.clone(), media.len());
-        media.push(m);
-    }
 
     let mut out = match cuda.as_ref().map(Nvenc::open) {
         _ if opt.discard => Out::Nothing,
         Some(Ok(nv)) => {
             let writer = Arc::new(Mutex::new(None::<Mp4Writer>));
             let w = writer.clone();
-            let e = Encoder::new(&nv, h.width, h.height, h.fps, &h.encoder, move |p| match &mut *w.lock().unwrap_or_else(PoisonError::into_inner) {
+            let e = Encoder::new(&nv, h.width, h.height, fps, &setup.encoder, move |p| match &mut *w.lock().unwrap_or_else(PoisonError::into_inner) {
                 Some(w) => w.packet(p.data, p.ts, p.key),
                 None => Err(Error::new("E_INTERNAL", "no output file")),
             })?;
-            *writer.lock().unwrap_or_else(PoisonError::into_inner) = Some(Mp4Writer::create(&h.output, h.encoder.codec()?, (h.width, h.height), h.fps, e.headers.clone())?);
+            *writer.lock().unwrap_or_else(PoisonError::into_inner) = Some(Mp4Writer::create(&setup.output, setup.encoder.codec()?, size, fps, e.headers.clone())?);
             Out::Nvenc(e, writer)
         }
-        _ if h.fallback_encoder.is_empty() => return Err(Error::new("E_NO_ENCODER", "no NVENC and the job names no fallback encoder")),
-        _ => Out::Ffmpeg(ff::FileWriter::create(&h.output, (h.width, h.height), h.fps, &h.fallback_encoder)?, vec![]),
+        _ if setup.fallback_encoder.is_empty() => return Err(Error::new("E_NO_ENCODER", "no NVENC and the setup names no fallback encoder")),
+        _ => Out::Ffmpeg(ff::FileWriter::create(&setup.output, size, fps, &setup.fallback_encoder)?, vec![]),
     };
     let encoder = match out {
         Out::Nvenc(..) => "nvenc",
@@ -163,14 +313,19 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
     let batch = opt.batch.clamp(1, 16);
     // Two batches of one source can be alive at once; with fewer buffers the renderer would wait for itself.
     let cfg = Config { stock: opt.pool.stock.max(2 * batch + 2), gpu_lanes: opt.pool.gpu_lanes.max(1), ..opt.pool };
-    let mut pool = Pool::new(nvdec, media, cfg, cancel.clone());
+    let mut pool = Pool::new(nvdec, cfg, cancel.clone());
     let start = Instant::now();
     let mut time = Timing::default();
-    let (tx, rx) = sync_channel::<Result<Pending>>(opt.window.max(1));
+    let (tx, rx) = sync_channel::<Result<Message>>(opt.window.max(1));
     let (count, stats) = std::thread::scope(|sc| -> Result<(u64, Stats)> {
         let feeder = sc.spawn(|| {
             let tx = tx;
-            if let Err(e) = feed(input, h, &ids, &mut pool, &tx) {
+            let mut feeder = Feeder { setup: &setup, gpu: cuda.is_some(), pool: &mut pool, origins: vec![], files: vec![], early: vec![], stills: vec![], planner: Planner::default(), sent: [0; 4], time: 0 };
+            let end = feeder.run(&mut reader, &tx);
+            for t in feeder.stills {
+                let _ = t.join();
+            }
+            if let Err(e) = end {
                 pool.kick();
                 let _ = tx.send(Err(e));
             }
@@ -179,7 +334,7 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
             drop(tx);
             pool
         });
-        let r = draw_all(&mut r, h, &rx, &mut out, batch, &mut time);
+        let r = draw_all(&mut r, &rx, &mut out, batch, &mut time);
         if r.is_err() {
             cancel.store(true, SeqCst);
         }
@@ -203,7 +358,20 @@ pub fn render(input: &mut (dyn BufRead + Send), opt: &Options) -> Result<Report>
     Ok(Report { frames: count, seconds, fps: count as f64 / seconds, renderer: renderer_name, encoder, decode: stats, timing: time })
 }
 
-fn draw_all(r: &mut Renderer, h: &Header, rx: &Receiver<Result<Pending>>, out: &mut Out, batch: usize, time: &mut Timing) -> Result<u64> {
+/// Waits for the pictures of an announced frame.
+fn ready(m: Message) -> Result<Option<Job>> {
+    let Message::Frame(a) = m else { return Ok(None) };
+    let Announced { mut job, video, raw } = *a;
+    for (i, s) in video {
+        job.pictures[i] = Picture::Video(s.wait()?);
+    }
+    for (i, s) in raw {
+        job.pictures[i] = Picture::Raw(s.wait()?);
+    }
+    Ok(Some(job))
+}
+
+fn draw_all(r: &mut Renderer, rx: &Receiver<Result<Message>>, out: &mut Out, batch: usize, time: &mut Timing) -> Result<u64> {
     let mut count = 0u64;
     loop {
         let t = Instant::now();
@@ -219,17 +387,14 @@ fn draw_all(r: &mut Renderer, h: &Header, rx: &Receiver<Result<Pending>>, out: &
                 Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
             }
         }
-        let jobs = list
-            .into_iter()
-            .map(|p| Ok(Job { inputs: p.inputs.into_iter().map(|(n, s)| Ok((n, s.wait()?))).collect::<Result<_>>()?, frames: p.frames }))
-            .collect::<Result<Vec<Job>>>()?;
+        let mut jobs = list.into_iter().map(ready).collect::<Result<Vec<_>>>()?;
         time.decode_wait += t.elapsed().as_secs_f64();
-        r.batch(h, &jobs, time)?;
+        r.batch(&mut jobs, time)?;
+        let n = jobs.len();
         drop(jobs);
         match out {
             Out::Nvenc(e, _) => {
                 let t = Instant::now();
-                let n = r.last_batch();
                 let slots = (0..n).map(|_| e.acquire()).collect::<Result<Vec<_>>>()?;
                 let t2 = Instant::now();
                 let to: Vec<_> = slots.iter().map(|s| (s.1, s.2)).collect();
@@ -244,10 +409,10 @@ fn draw_all(r: &mut Renderer, h: &Header, rx: &Receiver<Result<Pending>>, out: &
             }
             Out::Nothing => {
                 r.wait_idle();
-                count += r.last_batch() as u64;
+                count += n as u64;
             }
             Out::Ffmpeg(w, buf) => {
-                for i in 0..r.last_batch() {
+                for i in 0..n {
                     let t = Instant::now();
                     r.read_back(i, buf)?;
                     time.download += t.elapsed().as_secs_f64();

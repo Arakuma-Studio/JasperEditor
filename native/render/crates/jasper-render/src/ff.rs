@@ -1,10 +1,12 @@
 //! ffmpeg as a separate process: decoding what the GPU cannot (ProRes, PNG, alpha), software decoding of compressed
 //! access units next to NVDEC, and encoding when there is no NVENC. Frames travel as raw video through pipes.
-use crate::demux::Codec;
+use crate::demux::{Codec, Video};
 use crate::error::{Error, Result};
+use crate::transport::{Matrix, Range, VideoColor};
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 fn tool(var: &str, name: &str) -> String {
@@ -78,24 +80,64 @@ impl Drop for Process {
     }
 }
 
-/// Pixel layouts read from ffmpeg.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Pixels {
-    Nv12,
-    Rgba,
+/// A file ffmpeg decodes to RGBA: what NVDEC and the 4:2:0 path cannot take.
+pub struct FileSource {
+    pub path: PathBuf,
+    /// Stored size (before rotation).
+    pub size: (u32, u32),
+    /// 16-bit integers instead of bytes.
+    pub deep: bool,
+    /// `None`: a still in the colours its own tags describe.
+    pub color: Option<VideoColor>,
+    /// Knows the time of every frame.
+    pub index: Option<Arc<Video>>,
 }
 
-impl Pixels {
-    pub fn frame_bytes(self, w: u32, h: u32) -> usize {
-        let n = w as usize * h as usize;
-        if self == Pixels::Nv12 { n * 3 / 2 } else { n * 4 }
+impl FileSource {
+    pub fn frame_bytes(&self) -> usize {
+        self.size.0 as usize * self.size.1 as usize * if self.deep { 8 } else { 4 }
     }
-    fn name(self) -> &'static str {
-        if self == Pixels::Nv12 { "nv12" } else { "rgba" }
+
+    /// Reads the frames from `frame` on.
+    pub fn reader(&self, frame: u32, threads: u32) -> Result<FileReader> {
+        let mut c = command();
+        c.args(["-threads", &threads.to_string(), "-noautorotate"]);
+        if let (Some(v), 1..) = (&self.index, frame) {
+            // Half a frame early, so that rounding cannot skip the wanted one.
+            let (a, b) = (v.time(frame - 1), v.time(frame));
+            c.args(["-ss", &format!("{:.6}", f64::midpoint(a, b))]);
+        }
+        c.arg("-i").arg(&self.path).args(["-map", "0:v:0", "-an", "-sn"]);
+        let input = match self.color {
+            Some(c) => format!(
+                "in_color_matrix={}:in_range={}:",
+                match c.matrix {
+                    Matrix::Bt601 => "bt601",
+                    Matrix::Bt2020 => "bt2020nc",
+                    Matrix::Bt709 | Matrix::Rgb => "bt709",
+                },
+                if c.range == Range::Tv && c.matrix != Matrix::Rgb { "tv" } else { "pc" }
+            ),
+            None => String::new(),
+        };
+        c.args(["-vf", &format!("scale={}:{}:{input}flags=bilinear+accurate_rnd+full_chroma_int", self.size.0, self.size.1)]);
+        c.args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", if self.deep { "rgba64le" } else { "rgba" }, "-"]);
+        let (process, _, out) = Process::start(c, false, true)?;
+        let out = out.ok_or_else(|| Error::new("E_FFMPEG", "ffmpeg without output"))?;
+        Ok(FileReader { process: Some(process), out, bytes: self.frame_bytes() })
+    }
+
+    /// The first picture.
+    pub fn picture(&self) -> Result<Arc<[u8]>> {
+        let mut buf = Vec::new();
+        if !self.reader(0, 1)?.next(&mut buf)? {
+            return Err(Error::new("E_MEDIA_INVALID", "a still without a picture"));
+        }
+        Ok(buf.into())
     }
 }
 
-/// Decodes a file from `start` seconds; frames are read one after the other.
+/// Frames read one after the other.
 pub struct FileReader {
     process: Option<Process>,
     out: ChildStdout,
@@ -103,22 +145,6 @@ pub struct FileReader {
 }
 
 impl FileReader {
-    pub fn open(path: &Path, start: f64, pixels: Pixels, size: (u32, u32), fps: Option<(u32, u32)>, threads: u32) -> Result<Self> {
-        let mut c = command();
-        c.args(["-threads", &threads.to_string()]);
-        if start > 0.0 {
-            c.args(["-ss", &format!("{start:.6}")]);
-        }
-        c.arg("-i").arg(path).args(["-map", "0:v:0", "-an", "-sn"]);
-        let rate = fps.map(|f| format!("fps={}/{},", f.0, f.1)).unwrap_or_default();
-        // Exact conversion of tagged material; untagged HD is BT.709.
-        c.args(["-vf", &format!("{rate}scale={}:{}:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp", size.0, size.1)]);
-        c.args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", pixels.name(), "-"]);
-        let (process, _, out) = Process::start(c, false, true)?;
-        let out = out.ok_or_else(|| Error::new("E_FFMPEG", "ffmpeg without output"))?;
-        Ok(Self { process: Some(process), out, bytes: pixels.frame_bytes(size.0, size.1) })
-    }
-
     /// The next frame, or `None` at the end of the file.
     pub fn next(&mut self, buf: &mut Vec<u8>) -> Result<bool> {
         buf.resize(self.bytes, 0);
