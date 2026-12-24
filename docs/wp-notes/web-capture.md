@@ -9,8 +9,11 @@ these pictures; the native renderer reads them directly.
 | --- | --- |
 | `cdp.ts` | A browser over Chrome's debugging pipe in CBOR: pictures arrive as bytes |
 | `shell.ts` | Which browser, and its flags |
+| `shell-download.ts` | Fetches that browser when a capture first misses it |
 | `driver.ts` | One page: its clock, "did anything change?", the picture |
 | `sources.ts` | How each kind of page is loaded and put at a frame |
+| `offthread.ts` | Video frames for pages that show files a browser cannot decode |
+| `intra-frames.ts` | The same for ProRes files, many frames at a time |
 | `pack.ts` | PNG → painted box, premultiplied, compressed (worker threads) |
 | `store.ts` | The frame store |
 | `service.ts` | A capture: missing frames, lanes, retries, limits |
@@ -21,7 +24,17 @@ these pictures; the native renderer reads them directly.
 `HeadlessExperimental.beginFrame` draws a frame when we say so and answers whether anything had to be redrawn. Only
 `chrome-headless-shell` has it. It is looked for in `JASPER_CAPTURE_BROWSER`, `<appdir>/browsers/` and Remotion's own
 download. Without it the browser of the Remotion renders is used: every frame is captured with a screenshot, and equal
-pictures are still stored once. The WebGL back end is the one the engine's probe found.
+pictures are still stored once. The WebGL back end is the one the engine's probe found. Chrome refuses `beginFrame` on
+macOS (`headless/lib/browser/protocol/target_handler.cc`), so there every frame is captured.
+
+When a capture finds no shell, a `browser-download` job fetches one in the background and the capture goes on with the
+installed Chrome. The version is pinned to the one Remotion tests its renders with (149): Chrome changed HTML-in-Canvas
+later, and in 159 every layer whose effects are drawn through it fails (`drawElementImage` returns nothing). The archive
+comes from Chrome for Testing (Linux and Windows, x64), is checked against a pinned SHA-256 (computed from the files whose
+MD5 Google publishes in `x-goog-hash`; checked by hand when the pin changes), unpacked, started once and moved into
+`<appdir>/browsers/<version>`. A failed download is tried again after 30 minutes, a cancelled one after a restart; a build
+this computer cannot start leaves `<version>.unusable` and is not fetched again. Preferences ▸ Privacy & Network switches
+the download off; `render.webCapture` of the capabilities, shown in Engine Status, says which browser is in use.
 
 Text is hinted as the full Chrome does with fontconfig's defaults (`--font-render-hinting=slight`). The captured frames of a
 real card were then the bytes of Remotion's own render in the full Chrome of the same back end (CPU: 4 of 4 frames; GPU: 3
@@ -128,13 +141,39 @@ compress, 0.8–1.8 ms to decompress, 171–205 KB. LZ4: 1.2–2.2 ms, 1.3–1.5
 `path` is a `pictures.bin`, `index` the position in `BakeRequest.frames`. A picture is announced once its bytes can be
 read; announced bytes never change. Several messages about one key add up.
 
+## Video in pages
+
+H.264, VP9 and AV1 files play through `@remotion/media` in the page itself. Files a browser cannot decode come through
+`<OffthreadVideo>`, which asks a local server for each frame. In a Remotion render that server is part of the renderer;
+here it is `offthread.ts`, with two differences.
+
+- ProRes files are read by FFmpeg in stretches of up to 16 frames, by up to three processes. Remotion's extractor decodes and
+  compresses one picture at a time: 69 ms for a 1080p ProRes 4444 frame in order and 230–650 ms when several pages read
+  different places; FFmpeg with four threads took 9.8 ms (user's PC, `pc job`, load 8–24). The pixels are the extractor's, byte
+  for byte (`web-capture-frames.e2e.test.ts`): bilinear swscale to RGBA, or BGR without alpha; the frame nearest to the
+  time. Files with uneven frames, HDR or other codecs are left to the extractor.
+- Pictures carry no colour tags. The extractor writes gamma 2.2 into its PNGs (the ones with alpha), and Chrome converts
+  them: (26, 26, 30) is shown as (19, 19, 24). The preview shows the same footage as (27, 26, 31) and the native export as
+  (26, 26, 30). So ProRes footage with alpha that goes through GPU effects is no longer darkened. What Remotion still renders
+  (below) still is.
+
+A layer with video, effects and alpha is otherwise what Remotion renders: with the tags left in, 7 of 7 compared frames were
+within 1/255; a layer with an H.264 file, one with a still and one with text through HTML-in-Canvas were within 1/255 as well.
+
 ## Limits
 
-- `OffthreadVideo` in a Remotion bundle needs the proxy of Remotion's renderer. Such a page fails here and is rendered by
-  Remotion, as is any other page that cannot be captured; the job's log says so. Baked layers with media are not tried.
+- Chrome 159 also breaks the renders Remotion does with the installed Chrome: an effect on text fails there with "Cannot read
+  properties of undefined (reading 'toString')" in Remotion 4.0.499's `defaultOnPaint` (measured with shell 159; Chrome 156
+  works). The pinned browser keeps captures working; the compositions or Remotion need a fix for the rest.
+- Remotion still renders: stills of layers and sheets of them, Program stills, bakes at another size than the page's,
+  exports on the Remotion path, previews of compositions without a master, and every page that fails here (the job's log
+  says why).
+
 - Masters are still ProRes 4444 for the ffmpeg path: up to four encoders write a part each. For a still card that costs as
   much as the capture. The native renderer needs no master.
-- Previews of Remotion compositions without a master are still rendered by Remotion.
 - `bakeFrames` captures at the size of the page. Half-size requests are refused.
 - Chrome has no raw picture output: a changed 1080p frame costs its PNG encoder 20–60 ms. Lanes divide it, nothing here
-  removes it.
+  removes it; more than four to eight lanes of full-change 1080p pages slow each other down. Tried instead (shell 159, GPU,
+  one page, 1080p, user's PC, load 4–8): eight bands of the frame encoded side by side, 27 ms against 35 ms; the page drawn
+  into a canvas with `drawElementImage`, read back and posted, 105 ms and other pixels; tab capture with
+  `getDisplayMedia`, which the shell cannot start.

@@ -3,7 +3,7 @@
 // extractor a Remotion render starts, so the pixels are the same, with one difference: Remotion downloads the whole
 // source file from the engine first, and here a file of this computer is read where it is. ProRes files are read many
 // frames at a time instead (intra-frames.ts), with the same pixels.
-import { createServer, get, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
@@ -122,13 +122,10 @@ export class FrameExtractor {
 			throw e;
 		});
 		if (file === null) {
-			await new Promise<void>((resolve, reject) => {
-				get(`http://localhost:${frames.offthreadPort}${url.pathname}${url.search}`, (from) => {
-					res.writeHead(from.statusCode ?? 502, { 'content-type': from.headers['content-type'] ?? '' });
-					from.pipe(res);
-					from.once('error', reject).once('end', resolve);
-				}).once('error', reject);
-			});
+			const from = await fetch(`http://localhost:${frames.offthreadPort}${url.pathname}${url.search}`);
+			const body = Buffer.from(await from.arrayBuffer());
+			if (from.ok) send(res, untagged(body));
+			else res.writeHead(from.status, { 'content-type': from.headers.get('content-type') ?? '' }).end(body);
 			return;
 		}
 		const picture = await frames.compositor.executeCommand('ExtractFrame', {
@@ -147,7 +144,7 @@ export class FrameExtractor {
  * them: (26, 26, 30) is shown as (19, 19, 24), darker than in the preview, in the native export and in the same footage
  * without alpha.
  */
-export function untagged(png: Buffer): Buffer {
+function untagged(png: Buffer): Buffer {
 	if (png[0] !== 0x89) return png;
 	const parts = [png.subarray(0, 8)];
 	for (let at = 8; at + 12 <= png.length; ) {
