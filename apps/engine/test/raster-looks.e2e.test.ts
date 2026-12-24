@@ -18,13 +18,13 @@ import { decodePng } from '@jasper/testkit/png';
 import { type Browser, chromium, type Page } from '@playwright/test';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type RunningEngine, startEngine } from '../src/index.ts';
-import { resolveRasterBinary } from '../src/raster/binary.ts';
 import type { RasterService } from '../src/raster/service.ts';
+import { resolveNativeBinary } from '../src/tools/native-binary.ts';
 import { coreServices } from '../src/tools/services.ts';
 import { DocBuilder, tempAppdir } from './helpers.ts';
 import { compare } from './raster/draw.ts';
 
-const enabled = process.env.REMOTION_E2E === '1' && resolveRasterBinary().path !== null;
+const enabled = process.env.REMOTION_E2E === '1' && resolveNativeBinary('raster').path !== null;
 const EXECUTOR = '../../../packages/compositions/test/frame-program-gl/entry.ts';
 const BACKDROP = { type: 'clip.addSolid', at: 0, duration: 150, track: 'V1', color: [0.12, 0.14, 0.2, 1] };
 /** Its lines leave from the middle of the letters' alpha: one faint edge pixel moves all of them by up to a pixel. */
