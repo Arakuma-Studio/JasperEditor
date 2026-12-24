@@ -79,6 +79,7 @@ export class GpuRenderService {
 			{
 				measure: (items) => Promise.all(items.map((i) => o.raster.size(i.scene, i.pieces))),
 				fonts: (names) => o.raster.fontFiles(names),
+				drawnFile: (media) => o.raster.drawnFile(media),
 			},
 			LANES,
 			o.env,

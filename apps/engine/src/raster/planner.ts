@@ -3,14 +3,14 @@
 import type { BakePlanner, BakeRequest } from '@jasper/frame-program';
 import type { RenderSnapshot, RenderVisualClip } from '@jasper/project';
 import {
-	type FontId,
-	type MeasureScene,
+	type FileId,
+	isDrawnMedia,
+	payloadFiles,
 	type RasterFrame,
 	type RasterPayload,
 	type RasterPicture,
 	type RasterRefused,
 	rasterKey,
-	rasterPicture,
 	type Scene,
 	sceneKey,
 	scenesOf,
@@ -25,13 +25,15 @@ export type BakedScenes = Pick<BakeRequest, 'width' | 'height' | 'rect' | 'scale
 export type RasterPlanner = BakePlanner & {
 	/** What the rasteriser does not draw, by clip: another producer has to. */
 	refused: ReadonlyMap<string, RasterRefused>;
+	/** Fonts of this computer that draw letters the document's fonts lack, by clip: elsewhere they look different. */
+	installed: ReadonlyMap<string, readonly string[]>;
 	/** Files of every font the pictures use. */
 	fonts: FontFiles;
 };
 
 type Host = {
-	measure: MeasureScene;
-	fonts: { load(names: Iterable<string>): Promise<FontFiles>; id: FontId };
+	picture(clip: RenderVisualClip, doc: RenderSnapshot): Promise<RasterPicture | RasterRefused>;
+	fonts: { load(names: Iterable<string>): Promise<FontFiles>; id: FileId };
 };
 
 /** Clips of a snapshot and of the sequences nested in it. */
@@ -47,28 +49,24 @@ export function* clipsOf(doc: RenderSnapshot): Generator<{ clip: RenderVisualCli
 export async function planRaster(doc: RenderSnapshot, host: Host): Promise<RasterPlanner> {
 	const found = new Map<RenderVisualClip, RasterPicture | RasterRefused>();
 	const refused = new Map<string, RasterRefused>();
+	const installed = new Map<string, readonly string[]>();
 	await Promise.all(
 		[...clipsOf(doc)].map(async ({ clip, doc }) => {
 			const s = clip.source;
-			if (!('text' in s || 'captions' in s || 'shape' in s)) return;
-			const p = await rasterPicture(clip, {
-				fonts: doc.fonts,
-				fps: doc.settings.fps,
-				measure: host.measure,
-			});
+			const drawn = 'mediaId' in s && isDrawnMedia(doc.media[s.mediaId]);
+			if (!('text' in s || 'captions' in s || 'shape' in s || drawn)) return;
+			const p = await host.picture(clip, doc);
 			found.set(clip, p);
 			if ('refused' in p) refused.set(clip.clipId, p);
+			else if (p.payload.installed) installed.set(clip.clipId, p.payload.installed);
 		}),
 	);
 	const names = new Set<string>();
-	for (const p of found.values())
-		if ('payload' in p) {
-			const own = p.payload.kind === 'still' ? p.payload.scene : p.payload;
-			if ('fonts' in own) for (const f of own.fonts) names.add(f);
-		}
+	for (const p of found.values()) if ('payload' in p) for (const f of payloadFiles(p.payload)) names.add(f);
 	const fonts = await host.fonts.load(names);
 	return {
 		refused,
+		installed,
 		fonts,
 		picture(clip) {
 			const p = found.get(clip);
@@ -88,7 +86,7 @@ export async function planRaster(doc: RenderSnapshot, host: Host): Promise<Raste
 }
 
 /** The scenes of a baked request with the names their pictures are stored under. */
-export function expandBake(r: BakedScenes, font: FontId): Expanded {
+export function expandBake(r: BakedScenes, font: FileId): Expanded {
 	const { scenes, at } = scenesOf(r.payload as RasterPayload, r.frames, r.scale);
 	return { pictures: scenes.map((scene) => ({ scene, key: sceneKey(r, scene, font) })), at };
 }

@@ -12,6 +12,16 @@ export default async function rasterRoutes(app: FastifyInstance): Promise<void> 
 	const core = coreServices(app);
 	const { raster } = core;
 	app.jasper.services.raster = raster;
+	core.exports.registerInstalledFonts(async (doc) => {
+		if (raster.unavailable()) return new Map();
+		try {
+			return (await raster.planner(doc)).installed;
+		} catch (e) {
+			// A warning must not stop an export; the drawing itself reports what fails.
+			app.log.warn(`raster: the fonts of the texts are unknown (${(e as Error).message})`);
+			return new Map();
+		}
+	});
 	const unregister = core.registerCapabilityProvider(() => {
 		const reason = raster.unavailable();
 		return { features: { raster: reason ? { state: 'unavailable', reason } : { state: 'ready' } } };

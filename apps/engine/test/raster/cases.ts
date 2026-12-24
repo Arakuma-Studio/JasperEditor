@@ -217,6 +217,7 @@ function animatorCase(
 	seconds: number,
 	style: Style = {},
 	text = 'Characters fly, one by one',
+	source: Record<string, unknown> = {},
 ) {
 	let n = 0;
 	const p = getTextAnimatorPreset(preset)!;
@@ -225,10 +226,10 @@ function animatorCase(
 		start: 0,
 		flicksPerSecond: FLICKS,
 		snap: Math.round,
-		threeD: false,
+		threeD: !!source.perCharacter3d,
 	} as Parameters<typeof buildPresetAnimators>[1]);
 	return {
-		...textCase(name, text, { sizePx: 80, ...style }, { width: 700, source: { animators } }),
+		...textCase(name, text, { sizePx: 80, ...style }, { width: 700, source: { animators, ...source } }),
 		...at(Math.round(seconds * FPS)),
 	};
 }
@@ -238,6 +239,18 @@ export const animators: OracleCase[] = [
 	animatorCase('bounce-stroked', 'bounce-in-words', 0.4, {
 		strokes: [outline(8)],
 		shadow: shadow(10, 60, 10),
+	}),
+	animatorCase('camera-3d', 'flip-in-3d', 0.5, { strokes: [outline(4)] }, undefined, {
+		perCharacter3d: true,
+	}),
+	animatorCase('flown-3d', 'fly-in-3d', 0.6, { fill: RED }, undefined, { perCharacter3d: true }),
+	animatorCase('blended', 'bounce-in-words', 0.4, { trackingEm: -0.2, fill: RED }, undefined, {
+		moreOptions: {
+			anchorPointGrouping: 'character',
+			groupingAlignment: { value: [0, 0], keyframes: [] },
+			fillAndStroke: 'perCharacter',
+			interCharacterBlending: 'multiply',
+		},
 	}),
 	animatorCase('fade-inside', 'fade-up-characters', 0.5, {
 		fill: [1, 1, 1, 0.5],
@@ -258,6 +271,16 @@ export const typography: OracleCase[] = [
 		},
 	),
 	textCase('faux', 'Faux bold and italic', { weight: 400, fauxBold: true, fauxItalic: true }),
+	textCase('small-caps', 'Small Caps über 47 lines', {
+		fontId: 'lato',
+		weight: 700,
+		sizePx: 81,
+		smallCaps: true,
+	}),
+	textCase('all-small-caps', 'All Small Caps 47', {
+		openType: { allSmallCaps: true },
+		strokes: [outline(6)],
+	}),
 	textCase('no-ligatures', 'office affine', { fontId: 'lato', weight: 400, ligatures: false }),
 	textCase(
 		'paragraphs',

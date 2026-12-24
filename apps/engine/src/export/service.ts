@@ -161,6 +161,7 @@ import {
 	isAnimeTemplate,
 	mediaKeyOf,
 	type PlanCapabilities,
+	type PlanDeps,
 	PlanError,
 	type PlannedExport,
 	planExport,
@@ -340,6 +341,12 @@ export class ExportService {
 	private rotoSet: ((key: string) => Promise<{ start: number; end: number } | null>) | null = null;
 	registerRotoSets(fn: (key: string) => Promise<{ start: number; end: number } | null>): void {
 		this.rotoSet = fn;
+	}
+
+	/** Fonts of this computer that draw letters the document's fonts lack, by clip (registered by the raster's routes). */
+	private installedFonts: PlanDeps['installedFonts'];
+	registerInstalledFonts(fn: NonNullable<PlanDeps['installedFonts']>): void {
+		this.installedFonts = fn;
 	}
 
 	/** Phases and pipeline of each running export job (result `timings` / `pipeline`). */
@@ -3459,6 +3466,7 @@ export class ExportService {
 			capabilities: caps,
 			extensions: this.nativeExtensions.all(),
 			...(this.rotoSet ? { rotoSet: this.rotoSet } : {}),
+			...(this.installedFonts ? { installedFonts: this.installedFonts } : {}),
 			...(this.deps.encoders
 				? {
 						selectEncoder: (r) => this.deps.encoders!.select(r),

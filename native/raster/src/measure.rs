@@ -2,10 +2,10 @@
 use crate::layout::{layout, GlyphRun, Line, Metrics};
 use crate::paint::{self, stroke_extent, MITER};
 use crate::scene::{Scene, Style, TextScene};
-use crate::{draw, units, Refusal};
+use crate::{caps, draw, svg, units, Refusal};
 use serde::{Deserialize, Serialize};
 use skia_safe::Rect;
-use std::{cell::RefCell, collections::HashMap};
+use std::{cell::RefCell, collections::{BTreeSet, HashMap}};
 
 #[derive(Deserialize)]
 pub struct Item {
@@ -30,8 +30,9 @@ pub struct Measured {
     pub cells: Vec<Option<[f32; 8]>>,
     /// Per style `[ascent, descent]`.
     pub metrics: Vec<[f32; 2]>,
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub system_fonts: bool,
+    /// Fonts of this computer that stand in for missing letters; the scene has to name them to be drawn.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub installed: BTreeSet<String>,
 }
 
 pub fn measure(item: &Item) -> Result<Measured, Refusal> {
@@ -39,8 +40,13 @@ pub fn measure(item: &Item) -> Result<Measured, Refusal> {
     match &item.scene {
         Scene::Text(t) => text(t, &item.pieces),
         Scene::Units(u) => {
-            let (ink, system_fonts) = units::ink(u)?;
-            Ok(Measured { ink: ink.map(list), system_fonts, ..Default::default() })
+            let (ink, installed) = units::ink(u)?;
+            Ok(Measured { ink: ink.map(list), installed, ..Default::default() })
+        }
+        Scene::Svg(s) => {
+            svg::read(s)?.fit(s)?;
+            let ink = Some([0.0, 0.0, s.width, s.height]);
+            Ok(Measured { ink, width: s.width, height: s.height, ..Default::default() })
         }
         Scene::Draw(d) => Ok(Measured { ink: draw::ink(d)?.map(list), ..Default::default() }),
     }
@@ -126,6 +132,8 @@ fn text(t: &TextScene, pieces: &[Vec<[usize; 2]>]) -> Result<Measured, Refusal> 
     if pieces.iter().any(|b| b.windows(2).any(|w| w[1].start < w[0].start)) {
         return Err(Refusal::new("invalid-request", "text pieces out of order"));
     }
+    let asked = t.styles.len();
+    let t = &*caps::resolve(t)?;
     let lay = layout(t, &pieces)?;
     let mut ink = None;
     if let Some(b) = &t.background {
@@ -151,8 +159,8 @@ fn text(t: &TextScene, pieces: &[Vec<[usize; 2]>]) -> Result<Measured, Refusal> 
         height: lay.height,
         lines: lay.lines.iter().map(row).collect(),
         cells,
-        metrics: lay.metrics.iter().map(|m: &Metrics| [m.ascent, m.descent]).collect(),
-        system_fonts: lay.system_fonts,
+        metrics: lay.metrics.iter().take(asked).map(|m: &Metrics| [m.ascent, m.descent]).collect(),
+        installed: lay.installed,
     })
 }
 

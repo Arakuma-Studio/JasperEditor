@@ -350,7 +350,7 @@ type PlanInput = {
 	withoutGpu?: boolean;
 };
 
-type PlanDeps = {
+export type PlanDeps = {
 	registry: MediaRegistry;
 	fonts: FontCatalogService;
 	capabilities: PlanCapabilities;
@@ -364,9 +364,35 @@ type PlanDeps = {
 	effects?: EffectRegistry;
 	/** parity (roto): frames a matte set holds on this engine (null = gone, e.g. cleaned from the cache). */
 	rotoSet?: (key: string) => Promise<{ start: number; end: number } | null>;
+	/** Fonts of this computer that draw letters the document's fonts lack, by clip (`RasterPlanner.installed`). */
+	installedFonts?: (doc: RenderSnapshot) => Promise<ReadonlyMap<string, readonly string[]>>;
 	/** spec 13 AS-074: memory the native composite may use (bytes); default `compositeMemoryBudget()`. */
 	memoryBudget?: number;
 };
+
+/** Letters the document's fonts lack: another computer has other fonts to draw them with, or none. */
+function installedFontWarnings(byClip: ReadonlyMap<string, readonly string[]>): RenderPlan['warnings'] {
+	const family = (f: string) => f.slice(0, f.lastIndexOf('#'));
+	const clips = (has: (f: string) => boolean) => [...byClip].filter(([, l]) => l.some(has)).map(([id]) => id);
+	const drawn = clips((f) => !!family(f));
+	const empty = clips((f) => !family(f));
+	const families = [...new Set([...byClip.values()].flat().map(family).filter(Boolean))].sort();
+	const out: RenderPlan['warnings'] = [];
+	if (drawn.length)
+		out.push({
+			code: 'INSTALLED_FONT',
+			message: `The chosen fonts lack some characters, drawn with fonts of this computer instead: ${families.join(', ')}. Another computer may draw them differently; choose a font that has them, or add one in Preferences ▸ Fonts`,
+			itemIds: drawn,
+		});
+	if (empty.length)
+		out.push({
+			code: 'MISSING_CHARACTERS',
+			message:
+				'No font on this computer has some characters: they are drawn as empty boxes. Choose a font that has them, or add one in Preferences ▸ Fonts',
+			itemIds: empty,
+		});
+	return out;
+}
 
 /** Font ids a text or captions layer draws with: its style, styled runs and Source Text keys. */
 function clipFontIds(c: RenderVisualClip): string[] {
@@ -841,6 +867,8 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 			itemIds: ids,
 		});
 	}
+	const standIns = await deps.installedFonts?.(snapshot);
+	if (standIns?.size) warnings.push(...installedFontWarnings(standIns));
 	for (const w of snapshot.warnings) warnings.push({ code: w.code, message: w.message, itemIds: [w.clipId] });
 	// spec 13 SH-004: estimated text boxes export as the Program monitor shows them; the editor measures them.
 	const pendingText = visual.filter((c) => 'text' in c.source && c.source.layoutPending).map((c) => c.clipId);

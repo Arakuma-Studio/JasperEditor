@@ -124,7 +124,7 @@ impl Shared {
                         self.send(&head, if job.batch.pixels { &pixels } else { &[] });
                         // After the answer: someone may be typing. A full disk only costs the reuse.
                         if let Some((s, dir)) = store.zip(job.batch.cache.as_deref()) {
-                            if let Err(e) = cache::write(dir, &s.key, s.width, s.height, &pixels, s.system_fonts) {
+                            if let Err(e) = cache::write(dir, &s.key, s.width, s.height, &pixels) {
                                 eprintln!("a picture was not stored: {e}");
                             }
                         }
@@ -161,7 +161,6 @@ struct Store {
     key: String,
     width: u32,
     height: u32,
-    system_fonts: bool,
 }
 
 fn run(job: &Job) -> Result<Answer, Refusal> {
@@ -185,7 +184,7 @@ fn run(job: &Job) -> Result<Answer, Refusal> {
             let mut p: picture::Picture = parse(v)?;
             p.scene.locate(&job.batch.fonts)?;
             let d = picture::draw(&p)?;
-            let store = key.map(|key| Store { key, width: p.width, height: p.height, system_fonts: d.system_fonts });
+            let store = key.map(|key| Store { key, width: p.width, height: p.height });
             Ok(Answer { head: head(p.width, p.height, "drawn"), pixels: d.pixels, store })
         }
     }

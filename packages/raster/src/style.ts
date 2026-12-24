@@ -45,7 +45,6 @@ function features(s: TextStyle): Record<string, number> {
 
 /** Refuses the settings the rasteriser does not draw like a browser. */
 function refuse(s: TextStyle): void {
-	if (s.smallCaps || s.openType?.allSmallCaps) throw new RasterRefusal('small-caps', 'small caps');
 	if (s.kerning === 'optical') throw new RasterRefusal('optical-kerning', 'optical kerning');
 	if (typeof s.kerning === 'number' && s.kerning !== 0)
 		throw new RasterRefusal('manual-kerning', 'manual kerning');
@@ -96,6 +95,11 @@ export function styleScene(s: TextStyle, fonts: FontTable): StyleScene {
 		...(up ? { rise: tidy(up) } : {}),
 		...(s.fauxBold ? { embolden: tidy(fauxBoldWidth(size)) } : {}),
 		...(s.fauxItalic ? { slant: FAUX_ITALIC_SLANT } : {}),
+		...(s.openType?.allSmallCaps
+			? { caps: 'allSmall' as const }
+			: s.smallCaps
+				? { caps: 'small' as const }
+				: {}),
 	};
 }
 

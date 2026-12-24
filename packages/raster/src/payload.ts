@@ -4,29 +4,36 @@ import {
 	appearanceWantsTextSpans,
 	buildTextSpans,
 	clipPictureTime,
-	expressionBindingOf,
 	type FxTextSpans,
 	fpsOf,
-	hasActiveExpression,
+	invertMatrix,
 	legacyAnimators,
+	type MediaHandle,
 	needsTypeset,
 	type Rational,
 	type RenderVisualClip,
+	resolveLayerProps,
+	sourceTextContentAt,
+	type TextContent,
 	type TextRun,
+	type TextSelectorExpressionHost,
 	TITLE_LOOK_EFFECT_ID,
 	textRunAt,
 } from '@jasper/project';
 import { type CaptionsPayload, captionsAt, captionsPayload } from './captions.ts';
 import type { FaceList } from './fonts.ts';
+import { expressionsIn, type FramesPayload, framesPayload } from './frames.ts';
 import { type LegacyPayload, legacyAt, legacyBoxes, legacyPayload } from './legacy.ts';
 import type { MeasureScene } from './measure.ts';
+import { isDrawnMedia, type LottiePayload, lottieAt, mediaPayload } from './media.ts';
 import { RasterRefusal } from './refusal.ts';
-import type { Box4, Measured, Scene } from './scene.ts';
+import type { Box4, Installed, Measured, Scene } from './scene.ts';
 import { type ShapePayload, shapeAt } from './shapes.ts';
 
 import { textScene } from './text.ts';
 import {
 	type Letter,
+	type Live,
 	type Missing,
 	type TypesetPayload,
 	typesetAt,
@@ -36,15 +43,36 @@ import {
 
 export type RasterPayload =
 	/** The picture does not change with time. */
-	{ kind: 'still'; scene: Scene } | TypesetPayload | LegacyPayload | CaptionsPayload | ShapePayload;
+	(
+		| { kind: 'still'; scene: Scene }
+		| TypesetPayload
+		| LegacyPayload
+		| CaptionsPayload
+		| ShapePayload
+		| LottiePayload
+		| FramesPayload
+	) & {
+		/** Fonts of this computer the pictures need (`Installed`). */
+		installed?: Installed;
+	};
 
 /** A clip-local frame and the content time (flicks) it shows. */
 export type RasterFrame = { local: number; content: number };
 
-export type RasterContext = { fonts: FaceList; fps: Rational; measure: MeasureScene };
+export type RasterContext = {
+	fonts: FaceList;
+	fps: Rational;
+	measure: MeasureScene;
+	/** The frame, which the camera of characters in 3D looks at. */
+	frame: { width: number; height: number };
+	/** The media of a clip, and the name of the file to draw (`filesOf`); null = it is not there. */
+	media?(mediaId: string): Promise<{ handle: MediaHandle; file: string | null } | null>;
+	/** Evaluates the expressions of a clip's text selectors; null = the expression engine is not there. */
+	expressions?(clipId: string): TextSelectorExpressionHost | null;
+};
 
 export type RasterPicture = {
-	producer: 'text' | 'captions' | 'shape';
+	producer: 'text' | 'captions' | 'shape' | 'vector' | 'lottie';
 	payload: RasterPayload;
 	/** Whole layer pixels that hold everything of every frame. */
 	rect: Box4;
@@ -59,6 +87,11 @@ const MAX_FRAMES = 20_000;
 
 /** The scene of a payload at a frame. `scale`: picture pixels per layer pixel. */
 export function sceneAt(p: RasterPayload, f: RasterFrame, scale: number): Scene {
+	const scene = drawnAt(p, f, scale);
+	return p.installed && 'fonts' in scene ? { ...scene, installed: p.installed } : scene;
+}
+
+function drawnAt(p: RasterPayload, f: RasterFrame, scale: number): Scene {
 	switch (p.kind) {
 		case 'still':
 			return p.scene;
@@ -70,6 +103,10 @@ export function sceneAt(p: RasterPayload, f: RasterFrame, scale: number): Scene 
 			return captionsAt(p, f.local);
 		case 'shape':
 			return shapeAt(p, f.content, scale);
+		case 'lottie':
+			return lottieAt(p, f.content);
+		case 'frames':
+			return p.scenes[p.at[Math.min(p.at.length - 1, Math.max(0, f.local - p.first))]!]!;
 	}
 }
 
@@ -103,53 +140,68 @@ export async function rasterPicture(
 	clip: RenderVisualClip,
 	ctx: RasterContext,
 ): Promise<RasterPicture | RasterRefused> {
+	const installed = new Set<string>();
+	const measure: MeasureScene = async (scene, pieces) => {
+		const m = await ctx.measure(scene, pieces);
+		for (const f of m.installed ?? []) installed.add(f);
+		return m;
+	};
 	try {
-		return await pictureOf(clip, ctx);
+		const p = await pictureOf(clip, { ...ctx, measure });
+		return installed.size ? { ...p, payload: { ...p.payload, installed: [...installed].sort() } } : p;
 	} catch (e) {
 		if (e instanceof RasterRefusal) return { refused: e.code, detail: e.message };
 		throw e;
 	}
 }
 
-/** An expression decides values only its own engine can compute. */
-function refuseExpressions(v: unknown): void {
-	if (!v || typeof v !== 'object') return;
-	if (expressionBindingOf(v) || hasActiveExpression(v as Parameters<typeof hasActiveExpression>[0]))
-		throw new RasterRefusal('expression', 'a value driven by an expression');
-	for (const x of Object.values(v)) refuseExpressions(x);
-}
-
 async function pictureOf(clip: RenderVisualClip, ctx: RasterContext): Promise<RasterPicture> {
 	const { source } = clip;
 	let list: RasterFrame[] | undefined;
 	const frames = () => (list ??= framesOf(clip, ctx.fps));
-	if ('text' in source) {
-		refuseExpressions([source.text, source.animators, source.pathOptions, source.moreOptions]);
-		const fps = fpsOf(ctx.fps);
-		const animated = (source.animation?.in?.frames ?? 0) > 0 || (source.animation?.out?.frames ?? 0) > 0;
-		let payload: RasterPayload | null = null;
-		if (needsTypeset(source) || source.sourceTextKeyframes?.length) {
-			const animators = [
-				...legacyAnimators(clip as Parameters<typeof legacyAnimators>[0], source.animation, fps),
-				...(source.animators ?? []),
-			];
-			refuseExpressions(clip.masks);
-			payload = await withWidths(
-				await typesetPayload(clip, source, animators, ctx.fonts, ctx.measure),
-				frames(),
-				ctx.measure,
-			);
-		} else if (animated)
-			payload = await legacyPayload(
-				clip,
-				{ text: source.text, box: source.box, animation: source.animation! },
-				fps,
-				ctx.fonts,
-				ctx.measure,
-			);
-		payload ??= { kind: 'still', scene: textScene(source, ctx.fonts) };
-		const look = clip.effects.find((fx) => fx.effectId === TITLE_LOOK_EFFECT_ID)?.appearance;
-		const wants = appearanceWantsTextSpans(look, source.text.runs);
+	if ('text' in source) return textPicture(clip, source, frames, ctx);
+	if ('captions' in source) {
+		const payload = captionsPayload(source.captions, clip.intrinsicBox, ctx.fonts);
+		return { producer: 'captions', ...(await covered(payload, frames, ctx.measure)) };
+	}
+	if ('shape' in source) {
+		const { width, height } = clip.intrinsicBox;
+		const shape: ShapePayload = { kind: 'shape', shape: source.shape, box: { width, height } };
+		// What an expression answers is not in the shape's data: its frames are.
+		const payload = expressionsIn(source.shape)
+			? framesPayload(frames(), (f) => shapeAt(shape, f.content, 1))
+			: shape;
+		return { producer: 'shape', ...(await covered(payload, frames, ctx.measure)) };
+	}
+	const media = 'mediaId' in source ? await ctx.media?.(source.mediaId) : null;
+	if (media && isDrawnMedia(media.handle)) {
+		const payload = mediaPayload(clip, media.handle, media.file);
+		const drawn = await covered(payload, frames, ctx.measure);
+		return { producer: payload.kind === 'lottie' ? 'lottie' : 'vector', ...drawn };
+	}
+	throw new RasterRefusal('unsupported-kind', `${clip.kind} clips`);
+}
+
+type TextSource = Extract<RenderVisualClip['source'], { text: unknown }>;
+
+async function textPicture(
+	clip: RenderVisualClip,
+	source: TextSource,
+	frames: () => RasterFrame[],
+	ctx: RasterContext,
+): Promise<RasterPicture> {
+	const look = clip.effects.find((fx) => fx.effectId === TITLE_LOOK_EFFECT_ID)?.appearance;
+	const wants = appearanceWantsTextSpans(look, source.text.runs);
+	const selectors = (source.animators ?? []).some((a) =>
+		a.selectors.some((s) => s.kind === 'expression' && s.enabled),
+	);
+	const host = (selectors && ctx.expressions?.(clip.clipId)) || undefined;
+	const bound = expressionsIn(
+		[source.text, source.animators, source.pathOptions, source.moreOptions, source.pathOptions && clip.masks],
+		!!host,
+	);
+	if (!bound && !source.perCharacter3d) {
+		const payload = await textPayload(clip, source, frames, ctx);
 		const spans = wants ? await spansOf(payload, clip, source, ctx) : undefined;
 		return {
 			producer: 'text',
@@ -157,17 +209,95 @@ async function pictureOf(clip: RenderVisualClip, ctx: RasterContext): Promise<Ra
 			...(spans ? { spans } : {}),
 		};
 	}
-	if ('captions' in source) {
-		const payload = captionsPayload(source.captions, clip.intrinsicBox, ctx.fonts);
-		return { producer: 'captions', ...(await covered(payload, frames, ctx.measure)) };
+	// Every text the clip shows is laid out once; what moves is evaluated for every frame here, since neither an
+	// expression nor the camera is in the clip's data.
+	const all = frames();
+	const texts = new Map<
+		string,
+		{ content: TextContent; typeset: TypesetPayload | null; other: RasterPayload | null }
+	>();
+	const eye = source.perCharacter3d ? cameraOf(clip, ctx) : undefined;
+	const live = { ...(host ? { expressions: host } : {}), ...(eye ? { camera: eye } : {}) };
+	const states: { key: string; f: RasterFrame }[] = [];
+	for (const f of all) {
+		const content = expressionsIn(source.text) ? sourceTextContentAt(source, f.content) : null;
+		const key = content ? JSON.stringify(content) : '';
+		states.push({ key, f });
+		if (texts.has(key)) continue;
+		const own = content ? { ...source, text: { ...content }, sourceTextKeyframes: undefined } : source;
+		const payload = await textPayload(clip, own as TextSource, () => all, ctx, live);
+		texts.set(key, {
+			content: content ?? source.text,
+			typeset: payload.kind === 'typeset' ? payload : null,
+			other: payload.kind === 'typeset' ? null : payload,
+		});
 	}
-	if ('shape' in source) {
-		refuseExpressions(source.shape);
-		const { width, height } = clip.intrinsicBox;
-		const payload: ShapePayload = { kind: 'shape', shape: source.shape, box: { width, height } };
-		return { producer: 'shape', ...(await covered(payload, frames, ctx.measure)) };
+	const at = new Map(states.map((s) => [s.f.local, s]));
+	const payload = framesPayload(all, (f) => {
+		const t = texts.get(at.get(f.local)!.key)!;
+		return t.typeset ? typesetAt(t.typeset, f.content, live) : sceneAt(t.other!, f, 1);
+	});
+	const spans = new Map<string, (local: number) => FxTextSpans | undefined>();
+	if (wants)
+		for (const [key, t] of texts)
+			spans.set(
+				key,
+				await spansOf(t.typeset ?? t.other!, clip, { ...source, text: t.content } as TextSource, ctx, live),
+			);
+	return {
+		producer: 'text',
+		...(await covered(payload, frames, ctx.measure)),
+		...(wants ? { spans: (local: number) => spans.get(at.get(local)?.key ?? '')?.(local) } : {}),
+	};
+}
+
+/** The composition's camera (After Effects' default lens) as the layer sees it at a content time. */
+function cameraOf(clip: RenderVisualClip, ctx: RasterContext): Live['camera'] {
+	const { width, height } = ctx.frame;
+	const still = { ...clip, effects: [] };
+	return (time) => {
+		const inv = invertMatrix(resolveLayerProps(still, time).matrix);
+		const at: [number, number] = inv
+			? [
+					inv.a * (width / 2) + inv.c * (height / 2) + inv.e,
+					inv.b * (width / 2) + inv.d * (height / 2) + inv.f,
+				]
+			: [clip.intrinsicBox.width / 2, clip.intrinsicBox.height / 2];
+		return { distance: (width * 2666.67) / 1920, at };
+	};
+}
+
+async function textPayload(
+	clip: RenderVisualClip,
+	source: TextSource,
+	frames: () => RasterFrame[],
+	ctx: RasterContext,
+	live?: Live,
+): Promise<RasterPayload> {
+	const fps = fpsOf(ctx.fps);
+	const animated = (source.animation?.in?.frames ?? 0) > 0 || (source.animation?.out?.frames ?? 0) > 0;
+	if (needsTypeset(source) || source.sourceTextKeyframes?.length) {
+		const animators = [
+			...legacyAnimators(clip as Parameters<typeof legacyAnimators>[0], source.animation, fps),
+			...(source.animators ?? []),
+		];
+		return withWidths(
+			await typesetPayload(clip, source, animators, ctx.fonts, ctx.measure),
+			frames(),
+			ctx.measure,
+			live,
+		);
 	}
-	throw new RasterRefusal('unsupported-kind', `${clip.kind} clips`);
+	const moving =
+		animated &&
+		(await legacyPayload(
+			clip,
+			{ text: source.text, box: source.box, animation: source.animation! },
+			fps,
+			ctx.fonts,
+			ctx.measure,
+		));
+	return moving || { kind: 'still', scene: textScene(source, ctx.fonts) };
 }
 
 /** Every frame the clip can show, handles included. */
@@ -223,9 +353,10 @@ async function withWidths(
 	p: TypesetPayload,
 	frames: readonly RasterFrame[],
 	measure: MeasureScene,
+	live?: Live,
 ): Promise<TypesetPayload> {
 	const missing = new Map<string, Missing>();
-	for (const f of frames) typesetAt(p, f.content, missing);
+	for (const f of frames) typesetAt(p, f.content, live, missing);
 	await Promise.all(
 		[...missing.values()].map(async ({ name, style, text }) => {
 			const m = await measure({
@@ -244,8 +375,9 @@ async function withWidths(
 async function spansOf(
 	payload: RasterPayload,
 	clip: RenderVisualClip,
-	source: Extract<RenderVisualClip['source'], { text: unknown }>,
+	source: TextSource,
 	ctx: RasterContext,
+	live?: Live,
 ): Promise<(local: number) => FxTextSpans | undefined> {
 	const finish = (offset: number) => {
 		const f = source.text.runs?.length ? textRunAt(source.text.runs as TextRun[], offset)?.finish : undefined;
@@ -254,7 +386,7 @@ async function spansOf(
 	if (payload.kind === 'typeset')
 		return memo((local) =>
 			buildTextSpans(
-				typesetLetters(payload, clipPictureTime(clip, clip.start + local, ctx.fps)).map(
+				typesetLetters(payload, clipPictureTime(clip, clip.start + local, ctx.fps), live).map(
 					({ offset, ...l }) => ({ ...l, ...finish(offset) }),
 				),
 			),

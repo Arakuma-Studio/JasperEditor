@@ -1,12 +1,16 @@
 // Pictures of text, captions and shapes without a browser (docs/wp-notes/raster.md): plans what clips need, draws it with
 // jasper-raster, and keeps it in memory and on disk under names that only depend on what the pictures show.
 import { availableParallelism } from 'node:os';
+import { textSelectorExpressionHost } from '@jasper/expressions';
 import type { BakeRequest } from '@jasper/frame-program';
-import type { RenderSnapshot, RenderVisualClip } from '@jasper/project';
+import type { MediaHandle, RenderSnapshot, RenderVisualClip } from '@jasper/project';
 import {
 	type Box4,
+	filesOf,
+	isDrawnMedia,
 	type Measured,
 	type MeasureScene,
+	type PdfScene,
 	type RasterPicture,
 	RasterRefusal,
 	type RasterRefused,
@@ -18,6 +22,9 @@ import {
 } from '@jasper/raster';
 import { resolveRasterBinary } from './binary.ts';
 import type { RasterFonts } from './fonts.ts';
+import type { HelperRefusal } from './helper.ts';
+import { lottieFrames } from './lottie.ts';
+import { pdfPages } from './pdf.ts';
 import {
 	type BakedScenes,
 	clipsOf,
@@ -35,6 +42,8 @@ export type Refused = { refused: { code: string; detail: string } };
 export type PictureRequest = { rect: Box4; scale: number; scene: Scene };
 type Options = {
 	fonts: RasterFonts;
+	/** The file that holds the picture or the animation of a drawn media. */
+	document?(media: MediaHandle): Promise<string | null>;
 	/** Folder of finished pictures; null = keep them in memory only. */
 	cacheDir: string | null;
 	binary?: string;
@@ -44,6 +53,9 @@ type Options = {
 	log?(message: string): void;
 };
 
+/** Scenes the process draws itself. */
+type Plain = Exclude<Scene, { type: 'lottie' | 'pdf' }>;
+
 const MEMORY = 256 * 1024 * 1024;
 const MEASURES = 20_000;
 /** Work for one message: enough to keep the threads busy, small enough that something urgent gets its turn. */
@@ -51,13 +63,15 @@ const BATCH = 256;
 
 const fontsOf = (scenes: Iterable<Scene>) => {
 	const out = new Set<string>();
-	for (const s of scenes) if ('fonts' in s) for (const f of s.fonts) out.add(f);
+	for (const s of scenes) for (const f of filesOf(s)) out.add(f);
 	return out;
 };
 export class RasterService {
 	private process: RasterProcess | null = null;
 	private readonly pictures = new Map<string, Picture>();
 	private bytes = 0;
+	private readonly lottie = lottieFrames();
+	private readonly pdf = pdfPages();
 	private readonly sizes = new Map<string, Measured | Refused>();
 	private readonly drawing = new Map<string, Promise<Picture | Refused>>();
 	private waiting: {
@@ -99,6 +113,12 @@ export class RasterService {
 		const key = JSON.stringify([this.o.fonts.changes, scene, pieces]);
 		const hit = this.sizes.get(key);
 		if (hit) return Promise.resolve(hit);
+		if (scene.type === 'pdf')
+			return this.page(scene, null).then((p) => {
+				const { width, height } = scene;
+				if (p && 'refused' in p) return p;
+				return { ink: [0, 0, width, height], width, height, lines: [], cells: [], metrics: [] };
+			});
 		return new Promise((resolve, reject) => {
 			if (!this.waiting.length) setImmediate(() => void this.measureWaiting());
 			this.waiting.push({ scene, ...(pieces ? { pieces } : {}), key, resolve, reject });
@@ -123,6 +143,12 @@ export class RasterService {
 		return this.o.fonts.load(fontsOf(scenes));
 	}
 
+	/** The name in scenes of the file that holds a drawn media; null = it is offline. */
+	async drawnFile(media: MediaHandle): Promise<string | null> {
+		const path = await this.o.document?.(media);
+		return path ? this.o.fonts.media(path) : null;
+	}
+
 	/** Files of fonts, and what names their content. */
 	async fontFiles(names: Iterable<string>): Promise<{ files: FontFiles; ids: Record<string, string> }> {
 		const files = await this.o.fonts.load(names);
@@ -136,12 +162,17 @@ export class RasterService {
 			const fonts = await this.o.fonts.load(fontsOf(list.map((w) => w.scene)));
 			for (let i = 0; i < list.length; i += 4 * BATCH) {
 				const part = list.slice(i, i + 4 * BATCH);
-				const got = await this.raster.measure(
-					part.map(({ scene, pieces }) => ({ scene, ...(pieces ? { pieces } : {}) })),
-					{ fonts, urgent: list.length < BATCH },
-				);
+				const scenes = await this.drawable(part.map((w) => w.scene));
+				const items = part.flatMap(({ pieces }, k) => {
+					const scene = scenes[k]!;
+					return 'refused' in scene ? [] : [{ scene, ...(pieces ? { pieces } : {}) }];
+				});
+				const got = (await this.raster.measure(items, { fonts, urgent: list.length < BATCH }))[
+					Symbol.iterator
+				]();
 				part.forEach((w, k) => {
-					const m = got[k]!;
+					const scene = scenes[k]!;
+					const m = 'refused' in scene ? scene : (got.next().value as Measured | Refused);
 					if (!('refused' in m) || m.refused.code !== 'font-missing') this.remember(w.key, m);
 					w.resolve(m);
 				});
@@ -149,6 +180,41 @@ export class RasterService {
 		} catch (e) {
 			for (const w of list) w.reject(e);
 		}
+	}
+
+	/** A page of a PDF, or only whether it can be drawn. */
+	private async page(
+		scene: PdfScene,
+		picture: { x: number; y: number; scale: number; width: number; height: number } | null,
+	): Promise<Uint8Array | null | Refused> {
+		const file = (await this.o.fonts.load([scene.file]))[scene.file];
+		if (!file) return { refused: { code: 'file-missing', detail: scene.file } };
+		return this.pdf.ask({ file, page: scene.page, box: [scene.width, scene.height], picture });
+	}
+
+	/** What the process draws: the frames of an animation become SVGs first. */
+	private async drawable(scenes: readonly Scene[]): Promise<(Plain | Refused)[]> {
+		const frames = new Map<string, Set<number>>();
+		for (const s of scenes)
+			if (s.type === 'lottie') frames.set(s.file, (frames.get(s.file) ?? new Set()).add(s.frame));
+		if (!frames.size && !scenes.some((s) => s.type === 'pdf')) return scenes as Plain[];
+		const paths = this.o.fonts.files(frames.keys());
+		const svgs = new Map<string, string[] | HelperRefusal>();
+		await Promise.all(
+			[...frames].map(async ([file, list]) => {
+				const path = paths[file];
+				const missing = { refused: { code: 'file-missing', detail: file } };
+				svgs.set(file, path ? await this.lottie.ask({ file: path, frames: [...list] }) : missing);
+			}),
+		);
+		const at = new Map([...frames].map(([file, list]) => [file, new Map([...list].map((f, i) => [f, i]))]));
+		return scenes.map((s) => {
+			if (s.type === 'pdf') return { refused: { code: 'unsupported-kind', detail: 'a PDF page' } };
+			if (s.type !== 'lottie') return s;
+			const got = svgs.get(s.file)!;
+			if ('refused' in got) return got;
+			return { type: 'svg', source: got[at.get(s.file)!.get(s.frame)!]!, width: s.width, height: s.height };
+		});
 	}
 
 	private remember(key: string, m: Measured | Refused): void {
@@ -159,14 +225,26 @@ export class RasterService {
 	/** What a clip needs drawn, or why the rasteriser cannot. */
 	picture(
 		clip: RenderVisualClip,
-		doc: Pick<RenderSnapshot, 'fonts' | 'settings'>,
+		doc: Pick<RenderSnapshot, 'fonts' | 'settings' | 'expressions'> & Partial<Pick<RenderSnapshot, 'media'>>,
 	): Promise<RasterPicture | RasterRefused> {
-		return rasterPicture(clip, { fonts: doc.fonts, fps: doc.settings.fps, measure: this.measure });
+		const { fps, width, height } = doc.settings;
+		return rasterPicture(clip, {
+			fonts: doc.fonts,
+			fps,
+			frame: { width, height },
+			measure: this.measure,
+			media: async (id) => {
+				const handle = doc.media?.[id];
+				return handle && isDrawnMedia(handle) ? { handle, file: await this.drawnFile(handle) } : null;
+			},
+			// Null until the engine is loaded, which binding a snapshot's expressions does.
+			expressions: (id) => (doc.expressions ? textSelectorExpressionHost(doc.expressions, id) : null),
+		});
 	}
 
 	/** Measures the texts, captions and shapes of a snapshot. The planner answers at once from then on. */
 	planner(doc: RenderSnapshot): Promise<RasterPlanner> {
-		return planRaster(doc, { measure: this.measure, fonts: this.o.fonts });
+		return planRaster(doc, { picture: (clip, doc) => this.picture(clip, doc), fonts: this.o.fonts });
 	}
 
 	/** The scenes of a baked request with the names their pictures are stored under. */
@@ -222,6 +300,16 @@ export class RasterService {
 		const same = this.drawing.get(key);
 		if (same) return same;
 		const work = new Promise<Picture | Refused>((done, fail) => {
+			if (scene.type === 'pdf') {
+				this.page(scene, { x: rect[0], y: rect[1], scale, width, height }).then((p) => {
+					if (!p || 'refused' in p)
+						return done(p ?? { refused: { code: 'media-failed', detail: scene.file } });
+					const drawn = { width, height, pixels: Buffer.from(p.buffer, p.byteOffset, p.byteLength) };
+					this.keep(key, drawn);
+					done(drawn);
+				}, fail);
+				return;
+			}
 			if (!this.queue.length) setImmediate(() => void this.drawQueue());
 			const item = { key, width, height, x: rect[0], y: rect[1], scale, scene };
 			this.queue.push({ key, item, urgent: !!o.urgent, done, fail });
@@ -231,8 +319,18 @@ export class RasterService {
 	}
 
 	private async drawQueue(): Promise<void> {
-		const all = this.queue;
+		const asked = this.queue;
 		this.queue = [];
+		const scenes = await this.drawable(asked.map((q) => q.item.scene)).catch((e) => {
+			for (const q of asked) q.fail(e);
+		});
+		if (!scenes) return;
+		const all = asked.flatMap((q, i) => {
+			const scene = scenes[i]!;
+			if (!('refused' in scene)) return [{ ...q, item: { ...q.item, scene } }];
+			q.done(scene);
+			return [];
+		});
 		const fonts = this.o.fonts.files(fontsOf(all.map((q) => q.item.scene)));
 		const send = async (part: typeof all, urgent: boolean) => {
 			try {
@@ -292,7 +390,11 @@ export class RasterService {
 			if (!this.pictures.has(key)) items.set(key, { key, width, height, x, y, scale, scene: scenes[0]! });
 		}
 		let drawn = 0;
-		const list = [...items.values()];
+		const scenes = await this.drawable([...items.values()].map((i) => i.scene));
+		const list = [...items.values()].flatMap((item, i) => {
+			const scene = scenes[i]!;
+			return 'refused' in scene ? [] : [{ ...item, scene }];
+		});
 		const cache = this.o.cacheDir;
 		if (cache)
 			await Promise.all(
@@ -312,6 +414,8 @@ export class RasterService {
 	close(): void {
 		this.process?.close();
 		this.process = null;
+		this.lottie.close();
+		this.pdf.close();
 		this.pictures.clear();
 		this.bytes = 0;
 	}

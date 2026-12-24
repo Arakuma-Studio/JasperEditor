@@ -2,7 +2,7 @@
 // planning thread: it only gets what the piece draws, measures its texts through the engine's rasteriser, and answers
 // with bytes the engine passes on, or with what no frame program can draw.
 import { readFile } from 'node:fs/promises';
-import { bindSnapshotExpressions } from '@jasper/expressions';
+import { bindSnapshotExpressions, textSelectorExpressionHost } from '@jasper/expressions';
 import {
 	type BakePlanner,
 	type BakeRequest,
@@ -17,12 +17,13 @@ import {
 	hash128,
 	isOcioBundle,
 	type Lut,
+	type MediaHandle,
 	OcioConfig,
 	parseLutFile,
 	type RenderSnapshot,
 	type RenderVisualClip,
 } from '@jasper/project';
-import { type Measured, RasterRefusal, type Scene } from '@jasper/raster';
+import { isDrawnMedia, type Measured, RasterRefusal, rasterPicture, type Scene } from '@jasper/raster';
 import { expandBake, planRaster } from '../../raster/planner.ts';
 import type { FontFiles } from '../../raster/process.ts';
 import type { FrameBake } from '../../web-capture/baked.ts';
@@ -73,6 +74,8 @@ export type MeasureItem = { scene: Scene; pieces?: [number, number][][] };
 export type PlanHost = {
 	measure(items: MeasureItem[]): Promise<(Measured | { refused: { code: string; detail: string } })[]>;
 	fonts(names: string[]): Promise<{ files: FontFiles; ids: Record<string, string> }>;
+	/** The name in scenes of the file of a vector picture; null = it is offline. */
+	drawnFile(media: MediaHandle): Promise<string | null>;
 };
 
 /** Refusals named in an answer. */
@@ -164,9 +167,25 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 	const { fps } = snapshot.settings;
 	const ids: Record<string, string> = {};
 	const fontId = (name: string) => ids[name] ?? null;
+	const measure = measurer(host);
 	const [raster, assets] = await Promise.all([
 		planRaster(snapshot, {
-			measure: measurer(host),
+			picture: (clip, doc) =>
+				rasterPicture(clip, {
+					fonts: doc.fonts,
+					fps: doc.settings.fps,
+					frame: { width: doc.settings.width, height: doc.settings.height },
+					measure,
+					media: async (id) => {
+						const handle = doc.media[id];
+						if (!handle || !isDrawnMedia(handle)) return null;
+						// (jasper-raster draws them with helpers of the engine, which jasper-render does not have)
+						if (handle.lottie || handle.vector?.format === 'pdf')
+							throw new RasterRefusal('unsupported-kind', handle.lottie ? 'Lottie animations' : 'PDF pages');
+						return { handle, file: await host.drawnFile(handle) };
+					},
+					expressions: (id) => (doc.expressions ? textSelectorExpressionHost(doc.expressions, id) : null),
+				}),
 			fonts: {
 				load: async (names) => {
 					const f = await host.fonts([...names]);

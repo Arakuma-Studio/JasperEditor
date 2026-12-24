@@ -23,6 +23,7 @@ import { HeadlessTextMeasurer, headlessTextMeasureEnabled } from '../fonts/text-
 import { IdleWork } from '../idle/service.ts';
 import { JobQueue } from '../jobs/queue.ts';
 import { FileHashCache } from '../layer-bake/key.ts';
+import { MEDIA_KEY_RE } from '../media/fingerprint.ts';
 import { MediaRegistry } from '../media/registry.ts';
 import { MediaService } from '../media/service.ts';
 import { prerenderKey } from '../mg-bundles/service.ts';
@@ -30,6 +31,7 @@ import { LeaseManager } from '../projects/leases.ts';
 import { RecoveryJournal } from '../projects/recovery.ts';
 import { ProjectStoreFs } from '../projects/store.ts';
 import { RasterFonts } from '../raster/fonts.ts';
+import { drawnDocument } from '../raster/media.ts';
 import { RasterService } from '../raster/service.ts';
 import { baseManifest } from '../remote-assets/manifest.ts';
 import { RemoteAssetService } from '../remote-assets/service.ts';
@@ -225,8 +227,15 @@ export async function createCoreServices(
 		jsonBodyLimit: opts.jsonBodyLimit,
 	});
 	const origin = () => `http://127.0.0.1:${config.port}`;
+	const hashes = new FileHashCache();
+	const drawn = {
+		cacheDir: paths.cacheDir,
+		hashes,
+		resolvePath: async (key: string) => (MEDIA_KEY_RE.test(key) ? registry.resolvePath(key) : null),
+	};
 	const raster = new RasterService({
-		fonts: new RasterFonts(fonts, new FileHashCache()),
+		fonts: new RasterFonts(fonts, hashes),
+		document: (media) => drawnDocument(drawn, media),
 		cacheDir: join(paths.cacheDir, 'raster'),
 		log: (m) => opts.log?.(m),
 	});

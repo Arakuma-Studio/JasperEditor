@@ -32,7 +32,12 @@ const clip = (over: Partial<RenderVisualClip> = {}, text = 'Hello') =>
 const measured: Measured = { ink: [0, 0, 8, 8], width: 8, height: 8, lines: [], cells: [], metrics: [] };
 
 const key = async (c: RenderVisualClip, list = fonts, file = 'a') => {
-	const p = await rasterPicture(c, { fonts: list, fps: { num: 30, den: 1 }, measure: async () => measured });
+	const p = await rasterPicture(c, {
+		fonts: list,
+		fps: { num: 30, den: 1 },
+		frame: { width: 1920, height: 1080 },
+		measure: async () => measured,
+	});
 	if ('refused' in p) throw new Error(p.refused);
 	return rasterKey(
 		{ width: 8, height: 8, rect: [0, 0, 8, 8], scale: 1, frames: null, payload: p.payload },

@@ -22,6 +22,7 @@ const ask = (what: keyof PlanHost, body: unknown) =>
 const host: PlanHost = {
 	measure: (items) => ask('measure', items) as ReturnType<PlanHost['measure']>,
 	fonts: (names) => ask('fonts', names) as ReturnType<PlanHost['fonts']>,
+	drawnFile: (media) => ask('drawnFile', media) as ReturnType<PlanHost['drawnFile']>,
 };
 
 port.on('message', (m: ToWorker) => {
