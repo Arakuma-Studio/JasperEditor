@@ -43,7 +43,6 @@ pub fn measure(item: &Item) -> Result<Measured, Refusal> {
             Ok(Measured { ink: ink.map(list), system_fonts, ..Default::default() })
         }
         Scene::Draw(d) => Ok(Measured { ink: draw::ink(d)?.map(list), ..Default::default() }),
-        Scene::Svg(s) => Ok(Measured { ink: Some([0.0, 0.0, s.width, s.height]), ..Default::default() }),
     }
 }
 

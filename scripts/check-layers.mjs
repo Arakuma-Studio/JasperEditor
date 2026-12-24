@@ -112,7 +112,7 @@ const LAYERS = {
 	// Native raster (docs/wp-notes/raster.md): clip → what jasper-raster draws, for the engine and the preview.
 	'packages/raster': {
 		name: '@jasper/raster',
-		deps: ['@jasper/frame-program', '@jasper/project'],
+		deps: ['@jasper/frame-program', '@jasper/motion', '@jasper/project'],
 		testDeps: ['@jasper/testkit'],
 		forbid: [...BROWSER_LAYER, 'react', 'uiLibs', 'tailwind', 'remotion', 'anime'],
 		note: 'pure: no DOM, no Node, no pixels',
@@ -197,6 +197,7 @@ const LAYERS = {
 			'@jasper/compositions',
 			'@jasper/config',
 			'@jasper/expressions',
+			'@jasper/frame-program',
 			'@jasper/interchange',
 			'@jasper/mcp',
 			'@jasper/mg-templates',

@@ -10,13 +10,13 @@ use skia_safe::{
 pub const MITER: f32 = 4.0;
 
 /// Colours arrive as 0…1 and go through 8 bits, as CSS colours do; alpha stays exact.
-fn color(c: &Rgba) -> Color4f {
+pub fn rgba(c: &Rgba) -> Color4f {
     let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() / 255.0;
     Color4f::new(b(c[0]), b(c[1]), b(c[2]), c[3].clamp(0.0, 1.0))
 }
 
 pub fn fill_paint(c: &Rgba) -> Paint {
-    let mut p = Paint::new(color(c), None);
+    let mut p = Paint::new(rgba(c), None);
     p.set_anti_alias(true);
     p
 }
@@ -228,7 +228,7 @@ pub fn body(canvas: &Canvas, plan: &Plan, parts: Parts, glyphs: &dyn Fn(Pass)) {
 pub fn shadow(canvas: &Canvas, h: &Shadow, tinted: bool, silhouette: &dyn Fn(&Canvas)) {
     let m: Matrix = canvas.local_to_device_as_3x3();
     if !tinted && h.sigma > 0.0 && m.is_scale_translate() && (m.scale_x() - m.scale_y()).abs() < 1e-6 && m.scale_x() > 0.0 {
-        return blur::shadow(canvas, h, color(&h.color), silhouette);
+        return blur::shadow(canvas, h, rgba(&h.color), silhouette);
     }
     let mut p = Paint::default();
     p.set_alpha_f(h.color[3].clamp(0.0, 1.0));

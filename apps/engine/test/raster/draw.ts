@@ -1,71 +1,44 @@
 // Draws oracle cases with jasper-raster, and compares pictures.
-import {
-	type Measured,
-	type RasterContext,
-	type RasterPayload,
-	rasterPayload,
-	type Scene,
-} from '@jasper/raster';
+import type { RenderSnapshot, RenderVisualClip } from '@jasper/project';
+import { type RasterPicture, type Scene, scenesOf } from '@jasper/raster';
 import type { Rgba8 } from '@jasper/testkit';
 import { FontCatalogService } from '../../src/fonts/catalog.ts';
-import { resolveRasterBinary } from '../../src/raster/binary.ts';
-import { RasterProcess } from '../../src/raster/process.ts';
+import { FileHashCache } from '../../src/layer-bake/key.ts';
+import { RasterFonts } from '../../src/raster/fonts.ts';
+import { RasterService } from '../../src/raster/service.ts';
 import type { OracleCase } from './chrome.ts';
 
-const catalog = new FontCatalogService({});
+export const FPS = { num: 30, den: 1 };
 
-export function sceneOf(c: OracleCase): Scene {
-	const p = rasterPayload(c.clip as Parameters<typeof rasterPayload>[0], { fonts: c.fonts } as RasterContext);
+export function startRaster(cacheDir: string | null = null): RasterService & { fonts: RasterFonts } {
+	const fonts = new RasterFonts(new FontCatalogService({}), new FileHashCache());
+	const raster = new RasterService({ fonts, cacheDir, threads: 2, log: (m) => console.error(m) });
+	return Object.assign(raster, { fonts });
+}
+
+/** A case as the render snapshot has it. */
+export const clipOf = (c: OracleCase) =>
+	({ start: 0, sourceIn: 0, speed: { rate: 1, reverse: false }, effects: [], ...c.clip }) as unknown as RenderVisualClip;
+
+export async function pictureOf(raster: RasterService, c: OracleCase): Promise<RasterPicture> {
+	const p = await raster.picture(clipOf(c), { fonts: c.fonts, settings: { fps: FPS } as RenderSnapshot['settings'] });
 	if ('refused' in p) throw new Error(`${c.name}: refused ${p.refused} (${p.detail})`);
-	return (p as Extract<RasterPayload, { kind: 'still' }>).scene;
+	return p;
 }
 
-/** The files of a scene's fonts. */
-function filesOf(scene: Scene): Record<string, string> {
-	const names = 'fonts' in scene ? scene.fonts : [];
-	return Object.fromEntries(
-		names.flatMap((name) => {
-			const m = /^fallback:(\d+):(\w+)$/.exec(name);
-			const ref = m
-				? catalog.resolve('Source Sans 3', Number(m[1]), m[2] === 'italic')!.url.slice('/fonts/'.length)
-				: name;
-			const file = catalog.filePath(ref);
-			return file ? [[name, file]] : [];
-		}),
-	);
-}
-
-export function startRaster(): RasterProcess {
-	const bin = resolveRasterBinary();
-	if (bin.path === null) throw new Error(bin.reason);
-	return new RasterProcess({ binary: bin.path, threads: 2, log: (m) => console.error(m) });
-}
-
-export async function measureScene(
-	raster: RasterProcess,
-	scene: Scene,
-	pieces?: [number, number][][],
-): Promise<Measured> {
-	const [m] = await raster.measure([{ scene, ...(pieces ? { pieces } : {}) }], { fonts: filesOf(scene) });
-	if (!m || 'refused' in m) throw new Error(`refused: ${JSON.stringify(m)}`);
-	return m;
-}
-
-export async function drawScene(
-	raster: RasterProcess,
-	scene: Scene,
-	[x, y, width, height]: [number, number, number, number],
-): Promise<Rgba8> {
-	let out: Rgba8 | undefined;
-	await raster.draw(
-		[{ width, height, x, y, scale: 1, scene }],
-		(_, r) => {
-			if ('refused' in r) throw new Error(`refused: ${r.refused.code} ${r.refused.detail}`);
-			out = { width, height, data: r.pixels };
-		},
-		{ fonts: filesOf(scene) },
-	);
-	return out!;
+/** The case's frame, drawn over `rect` (default: what the clip says it covers). */
+export async function drawCase(
+	raster: ReturnType<typeof startRaster>,
+	c: OracleCase,
+	rect?: [number, number, number, number],
+): Promise<{ picture: RasterPicture; image: Rgba8; scene: Scene }> {
+	const picture = await pictureOf(raster, c);
+	const frame = { local: c.local ?? 0, content: c.content ?? 0 };
+	const scene = scenesOf(picture.payload, [frame], 1).scenes[0]!;
+	if ('fonts' in scene) await raster.fonts.load(scene.fonts);
+	const r = await raster.draw({ rect: rect ?? picture.rect, scale: 1, scene });
+	if ('refused' in r) throw new Error(`${c.name}: refused ${r.refused.code} (${r.refused.detail})`);
+	return { picture, scene, image: { width: r.width, height: r.height, data: r.pixels } };
 }
 
 export type Difference = { max: number; mean: number; over: number; ssim: number };

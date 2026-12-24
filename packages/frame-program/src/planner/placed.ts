@@ -77,8 +77,18 @@ export function shrinks(m: Map3, k = 1): boolean {
 	return (Math.min(x, y) * k) / w < 0.5;
 }
 
-/** Draws the picture into its canvas, where it is not one of it already. `region`: the canvas pixels wanted. */
-export function settle(emit: Emitter, label: string, p: Placed, size: Size, region?: Rect): Placed {
+/**
+ * Draws the picture into its canvas, where it is not one of it already. `region`: the canvas pixels wanted; `end`: where
+ * the canvas ends when that is inside its last pixel.
+ */
+export function settle(
+	emit: Emitter,
+	label: string,
+	p: Placed,
+	size: Size,
+	region?: Rect,
+	end?: readonly [number, number],
+): Placed {
 	if (settled(p, size)) return p;
 	const own = p.opacity > 0 && p.ref !== EMPTY ? touched(p.inv, inkOf(p), size, 1) : null;
 	const r = own && region ? intersect(own, region) : own;
@@ -92,7 +102,7 @@ export function settle(emit: Emitter, label: string, p: Placed, size: Size, regi
 			size,
 			region: r,
 			inputs: { u_in: { ref: p.ref, ...(shrinks(p.inv) ? { mips: true } : {}) } },
-			uniforms: [placeUniforms(p, size, p.map, p.opacity)],
+			uniforms: [placeUniforms(p, size, p.map, p.opacity, end)],
 		}),
 		opaque:
 			p.opaque &&
@@ -102,11 +112,18 @@ export function settle(emit: Emitter, label: string, p: Placed, size: Size, regi
 	};
 }
 
-export const placeUniforms = (pic: Size, out: Size, outToPicture: Map3, opacity: number) => [
+export const placeUniforms = (
+	pic: Size,
+	out: Size,
+	outToPicture: Map3,
+	opacity: number,
+	end?: readonly [number, number],
+) => [
 	uniform('u_compSize', out.width, out.height),
 	uniform('u_place', ...columns(outToPicture)),
 	uniform('u_placeSize', pic.width, pic.height),
 	uniform('u_placeOpacity', opacity),
+	uniform('u_clip', 0, 0, ...(end ?? [out.width, out.height])),
 ];
 
 type Box = { x: number; y: number; w: number; h: number };

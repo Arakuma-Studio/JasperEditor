@@ -11,6 +11,7 @@
 import {
 	type FontRef,
 	isVerticalText,
+	needsTypeset,
 	type TextBox,
 	type TextContent,
 	type TextMeasurer,
@@ -27,7 +28,6 @@ import {
 	UPRIGHT_TEXT_CSS,
 } from './block.ts';
 import { applyCss, measureTypeset, textMeasureHost } from './measure.ts';
-import { needsTypeset } from './typography.ts';
 
 export type MeasureFace = RenderDoc['fonts'][number];
 export type MeasuredBox = { width: number; height: number };

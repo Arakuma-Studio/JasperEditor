@@ -3,7 +3,8 @@
 import { isVerticalText, type TextBox, type TextContent } from '@jasper/project';
 import { type FaceList, FontTable } from './fonts.ts';
 import type { BlockScene, FillBox, TextScene } from './scene.ts';
-import { RasterRefusal, rgba, StyleTable, styledPieces, styleScene, tidy } from './style.ts';
+import { RasterRefusal } from './refusal.ts';
+import { rgba, StyleTable, styledPieces, styleScene, tidy } from './style.ts';
 
 type Source = { text: TextContent; box: TextBox };
 
@@ -22,9 +23,9 @@ export function backgroundOf(text: TextContent, box: { width: number; height: nu
 export function textScene(source: Source, faces: FaceList): TextScene {
 	if (isVerticalText(source.text)) throw new RasterRefusal('vertical-text', 'vertical text');
 	const fonts = new FontTable(faces);
-	const styles = new StyleTable(fonts);
+	const styles = new StyleTable();
 	const { text: content, box } = source;
-	const base = styles.index(content.style);
+	const base = styles.add(styleScene(content.style, fonts));
 	let text = '';
 	const spans: NonNullable<BlockScene['spans']> = [];
 	for (const p of styledPieces(content)) {

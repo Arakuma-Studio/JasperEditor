@@ -2,10 +2,14 @@
 // `TEXT_ANIMATION_SPECS` in @jasper/project, and the window maths the text
 // layer needs to seek them (S11:TXA-004).
 import type { ResolvedTextAnimator, TextAnimationSide } from '@jasper/project';
-import { frameToMs, needsShaping, type TextUnit } from '../runtime/index.ts';
+import { needsShaping, type TextUnit } from '../runtime/text.ts';
+import { frameToMs } from '../runtime/timeline.ts';
 import { PRESET_IMPLS } from './presets.ts';
 import type { TextAnimationImpl } from './types.ts';
 
+export { hash32 } from '../runtime/random.ts';
+export { segmentText, type TextSegment } from '../runtime/text.ts';
+export { valuesAt } from '../runtime/values.ts';
 export { orderRanks, typewriterCaretVisible, typewriterSchedule } from './presets.ts';
 export {
 	REST_UNIT_VALUES,

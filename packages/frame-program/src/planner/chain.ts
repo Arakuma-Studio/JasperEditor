@@ -267,7 +267,12 @@ export class EffectChain {
 				// The canvas ends where nothing is or nobody looks.
 				const free =
 					need[i]!.inside || mapsInside(next.inv, inkOf(next), [-0.5, -0.5, size.width + 1, size.height + 1]);
-				cur = free ? next : settle(emit, 'picture', next, size, need[i]!.region);
+				cur = free
+					? next
+					: settle(emit, 'picture', next, size, need[i]!.region, [
+							layout.cssWidth * pxScale,
+							layout.cssHeight * pxScale,
+						]);
 				return;
 			}
 			cur = settle(emit, 'picture', cur, size, i ? need[i - 1]!.region : input);

@@ -5,7 +5,7 @@ edition = "2021"
 rust-version = "1.85"
 license = "LicenseRef-JasperEditor"
 publish = false
-description = "Draws text, captions, shapes and vector stills as premultiplied RGBA pictures, without a browser"
+description = "Draws text, captions and shapes as premultiplied RGBA pictures, without a browser"
 
 [lib]
 name = "jasper_raster"

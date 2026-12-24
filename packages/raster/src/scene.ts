@@ -36,6 +36,8 @@ export type BlockScene = {
 	/** Space above, below, at the left and at the right. */
 	pad?: Box4;
 	indent?: number;
+	/** Every asked piece is a box of its own: the last letter of a line stays kerned to the space after it. */
+	apart?: boolean;
 	lineBox?: { color: Rgba; padX: number; padY: number; radius: number };
 };
 
@@ -111,10 +113,8 @@ export type DrawNode =
 	  };
 
 export type DrawScene = { type: 'draw'; nodes: DrawNode[] };
-/** `path` is a `media:<id>` name until the engine resolves it. */
-export type SvgScene = { type: 'svg'; path: string; width: number; height: number };
 
-export type Scene = TextScene | UnitsScene | DrawScene | SvgScene;
+export type Scene = TextScene | UnitsScene | DrawScene;
 
 /** What `measure` answers for a scene (`native/raster/src/measure.rs`). */
 export type Measured = {

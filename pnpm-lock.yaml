@@ -134,6 +134,9 @@ importers:
       '@jasper/expressions':
         specifier: workspace:*
         version: link:../../packages/expressions
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../../packages/frame-program
       '@jasper/interchange':
         specifier: workspace:*
         version: link:../../packages/interchange
@@ -596,6 +599,9 @@ importers:
       '@jasper/frame-program':
         specifier: workspace:*
         version: link:../frame-program
+      '@jasper/motion':
+        specifier: workspace:*
+        version: link:../motion
       '@jasper/project':
         specifier: workspace:*
         version: link:../project

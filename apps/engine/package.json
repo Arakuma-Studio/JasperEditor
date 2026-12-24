@@ -36,6 +36,7 @@
     "@jasper/compositions": "workspace:*",
     "@jasper/config": "workspace:*",
     "@jasper/expressions": "workspace:*",
+    "@jasper/frame-program": "workspace:*",
     "@jasper/interchange": "workspace:*",
     "@jasper/mcp": "workspace:*",
     "@jasper/mg-templates": "workspace:*",
