@@ -128,6 +128,8 @@ export type PlanLayerFxOptions = {
 	 * ink: `textContentPad`), layer px. The effect canvas starts grown by it, so effects see that paint.
 	 */
 	contentPadding?: number;
+	/** Every effect that has a shader takes it, also where a CSS filter would do: frame programs. */
+	shadersOnly?: boolean;
 };
 
 export function effectMasks(fx: Pick<ResolvedEffect, 'masks'>): ResolvedMask[] {
@@ -233,7 +235,7 @@ export function planLayerFx(
 		const gpuSpec = spec.gpu
 			? spec
 			: (i <= last || whole) && !opts.failed?.(fx.effectId)
-				? chainGpuStandIn(spec, fx.params as EffectParams)
+				? chainGpuStandIn(spec, fx.params as EffectParams, opts.shadersOnly)
 				: null;
 		if (gpuSpec) {
 			const paramsAt = opts.paramsAt?.(fx);

@@ -278,8 +278,13 @@ uniform ivec2 uSize;
 uniform float uW;
 uniform int uOne;
 out vec4 o;
+${
+	topDown
+		? // The pictures of a frame program may have another size (a proxy).
+			'vec4 at(sampler2D t) { return texture(t, gl_FragCoord.xy / vec2(uSize)); }'
+		: 'vec4 at(sampler2D t) { return texelFetch(t, ivec2(gl_FragCoord.x, uSize.y - 1 - int(gl_FragCoord.y)), 0); }'
+}
 void main() {
-  ivec2 q = ivec2(gl_FragCoord.xy);
-${topDown ? '' : '  q.y = uSize.y - 1 - q.y;\n'}  vec4 a = texelFetch(uA, q, 0);
-  o = uOne == 1 ? a : a + (texelFetch(uB, q, 0) - a) * uW;
+  vec4 a = at(uA);
+  o = uOne == 1 ? a : a + (at(uB) - a) * uW;
 }`;

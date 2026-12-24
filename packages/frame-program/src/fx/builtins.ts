@@ -73,10 +73,12 @@ const STAND_INS: Readonly<Record<string, GpuEffect>> = { 'jasper.gaussian-blur':
  * The GPU stand-in of a built-in effect for the fx chain when its preview needs an SVG filter at these params (its
  * `preview.css` returns null) or no SVG filter draws them (`gaussianBlurRepeatsEdge`, also at radius 0 so the layer
  * keeps one path while the radius animates), or null. The returned spec is the built-in with `gpu` added.
+ * `always`: also where a CSS filter would draw it (a frame program has no CSS).
  */
-export function chainGpuStandIn(spec: EffectSpec, params: EffectParams): EffectSpec | null {
+export function chainGpuStandIn(spec: EffectSpec, params: EffectParams, always = false): EffectSpec | null {
 	const gpu = STAND_INS[spec.id];
 	if (!gpu || spec.gpu) return null;
+	if (always) return { ...spec, gpu };
 	if (spec.preview.css?.(params) !== null && !gaussianBlurRepeatsEdge({ effectId: spec.id, params }))
 		return null;
 	return { ...spec, gpu };

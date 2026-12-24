@@ -4,7 +4,13 @@
  * Fragment shader. `u_src` is sampled with `texelFetch` at the output pixel (scaled when the source size differs),
  * `u_lut` is the `size³` table in `.cube` order (x = red fastest, y = green, z = blue).
  */
-export const COLOR_LUT_FS = `#version 300 es
+export const COLOR_LUT_FS = lutFs(false);
+
+/** The same on a premultiplied source (frame programs). */
+export const PREMULTIPLIED_LUT_FS = lutFs(true);
+
+function lutFs(premultiplied: boolean): string {
+	return `#version 300 es
 precision highp float;
 precision highp int;
 precision highp sampler2D;
@@ -14,17 +20,23 @@ uniform sampler3D u_lut;
 uniform int u_size;
 uniform vec3 u_dmin;
 uniform vec3 u_dmax;
-uniform vec2 u_scale;
+${premultiplied ? 'in vec2 v_uv;' : 'uniform vec2 u_scale;'}
 out vec4 o_color;
 
 vec3 lutAt(ivec3 p) { return texelFetch(u_lut, p, 0).rgb; }
 
 void main() {
-  ivec2 srcSize = textureSize(u_src, 0);
+${
+	premultiplied
+		? `  vec4 s = texture(u_src, v_uv);
+  if (s.a > 0.0) s.rgb = min(s.rgb / s.a, 1.0);
+`
+		: `  ivec2 srcSize = textureSize(u_src, 0);
   ivec2 p = ivec2(floor(gl_FragCoord.xy * u_scale));
   p = clamp(p, ivec2(0), srcSize - 1);
   vec4 s = texelFetch(u_src, p, 0);
-  int n1 = u_size - 1;
+`
+}  int n1 = u_size - 1;
   float sf = float(n1);
   vec3 x = clamp((s.rgb - u_dmin) / (u_dmax - u_dmin), 0.0, 1.0) * sf;
   ivec3 i0 = min(ivec3(floor(x)), ivec3(n1 - 1));
@@ -58,3 +70,4 @@ void main() {
   o_color = vec4(rgb * s.a, s.a);
 }
 `;
+}
