@@ -61,7 +61,9 @@ export async function* decodeFrames(
 	});
 	const kill = () => child.kill('SIGKILL');
 	signal?.addEventListener('abort', kill, { once: true });
-	let cur = new Uint8Array(bytes);
+	// shared, so the threads of the job (parts.ts) read it without copies
+	const fresh = () => new Uint8Array(new SharedArrayBuffer(bytes));
+	let cur = fresh();
 	let filled = 0;
 	let done = false;
 	try {
@@ -74,7 +76,7 @@ export async function* decodeFrames(
 				off += n;
 				if (filled === bytes) {
 					yield cur;
-					cur = new Uint8Array(bytes);
+					cur = fresh();
 					filled = 0;
 				}
 			}

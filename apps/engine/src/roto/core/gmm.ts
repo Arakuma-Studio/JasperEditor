@@ -130,12 +130,13 @@ function gmmBest(g: Gmm, r: number, gr: number, b: number): number {
 	return best;
 }
 
+const costs = new Float64Array(16);
+
 /** −log p(c) (up to a constant shared by all models), clamped to a finite range. */
 export function gmmCost(g: Gmm, r: number, gr: number, b: number): number {
 	const n = Math.min(16, g.comps.length);
 	if (n === 0) return 10;
 	let m = Number.POSITIVE_INFINITY;
-	const costs = new Array<number>(n);
 	for (let i = 0; i < n; i++) {
 		costs[i] = compCost(g.comps[i]!, r, gr, b);
 		if (costs[i]! < m) m = costs[i]!;

@@ -23,6 +23,7 @@ import { tracePaths } from '@jasper/project';
 import { type JobContext, JobError } from '../jobs/types.ts';
 import type { MediaRecord } from '../media/registry.ts';
 import type { ProcessingService } from '../processing/service.ts';
+import { PROVIDER_LABEL } from '../speech/providers.ts';
 import { HttpError } from '../tools/reply.ts';
 import type { CoreServices } from '../tools/services.ts';
 import { matteSize } from './core/image.ts';
@@ -255,6 +256,8 @@ export class RotoService {
 		const faceDir = r.kind === 'faces' && face ? await this.modelDir(face.id) : null;
 		if (r.kind === 'faces' && !faceDir)
 			throw new JobError('FACE_MODEL_NOT_INSTALLED', 'The face tracking model is not installed', false);
+		const ort = samDir ? await this.processing.ortProviders(true) : { providers: [], env: {} };
+		const provider = (['cuda', 'webgpu'] as const).find((id) => ort.providers.includes(id)) ?? 'cpu';
 		const spec: RotoJobSpec = {
 			store: this.store.root,
 			jobId: ctx.job.id,
@@ -284,11 +287,16 @@ export class RotoService {
 			samDir,
 			faceDir,
 			threads: Math.max(1, ctx.slots),
+			provider,
 		};
 		this.running.set(ctx.job.id, input.setKey);
 		const t0 = performance.now();
 		try {
-			const out = await this.runWorker(ctx, spec, req);
+			const out = await this.runWorker(ctx, spec, req, ort.env);
+			if (out.device)
+				ctx.log(
+					`${out.model} ran on ${PROVIDER_LABEL[out.device.provider]}${out.device.fallback ? ` (the GPU failed: ${out.device.fallback})` : ''}`,
+				);
 			const frames: string[] = [];
 			for (let f = out.start; f <= out.end; f++) frames.push(out.frames[f]!);
 			ctx.progress(1, { stage: 'Publishing the mattes' });
@@ -402,6 +410,7 @@ export class RotoService {
 		ctx: JobContext,
 		spec: RotoJobSpec,
 		req: RotoSegmentRequest,
+		env: Record<string, string>,
 	): Promise<RotoJobOutput> {
 		const scratch = await ctx.scratchDir();
 		const specPath = join(scratch, 'roto-spec.json');
@@ -410,7 +419,7 @@ export class RotoService {
 		const cmd = rotoCommand(this.env);
 		const child = spawn(cmd.command, [...cmd.args, specPath, outPath], {
 			stdio: ['ignore', 'pipe', 'pipe'],
-			env: { ...process.env, OMP_NUM_THREADS: String(spec.threads ?? 1) },
+			env: { ...process.env, ...env, OMP_NUM_THREADS: String(spec.threads ?? 1) },
 		});
 		ctx.trackChild(child);
 		let stderr = '';

@@ -14,11 +14,8 @@
 //   projected back through the ROI.
 //
 // Coordinates are frame pixels (pixel centres at +0.5).
+import { loadOrt, type Ort, type OrtSession as Session } from '../../tools/ort.ts';
 import { resample } from '../core/image.ts';
-import { loadOrt } from './sam.ts';
-
-type Ort = typeof import('onnxruntime-node');
-type Session = import('onnxruntime-node').InferenceSession;
 
 export type Detection = {
 	/** Box (frame px). */

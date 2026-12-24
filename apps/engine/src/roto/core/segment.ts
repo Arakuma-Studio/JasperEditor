@@ -21,7 +21,7 @@
 // Float32Array triples (0..1) at the matte resolution; strokes are in matte pixels (callers scale media px).
 
 import { type Gmm, gmmCost, gmmFit } from './gmm.ts';
-import { closedForm, distance, gauss, guidedFilter, sample, signedDistance } from './matting.ts';
+import { closedForm, distance, gauss, guidedFilter, signedDistance } from './matting.ts';
 import { Graph, SOURCE } from './maxflow.ts';
 
 type StrokeKind = 'fg' | 'bg' | 'refine' | 'refineErase';
@@ -88,17 +88,11 @@ const INF = 2 ** 40;
 const COMPONENTS = 5;
 const MAX_SAMPLES = 24_000;
 
-/** 8-neighbourhood: dx, dy, forward (each undirected edge added once from its forward end). */
-const NB: readonly (readonly [number, number, boolean])[] = [
-	[1, 0, true],
-	[0, 1, true],
-	[1, 1, true],
-	[-1, 1, true],
-	[-1, 0, false],
-	[0, -1, false],
-	[-1, -1, false],
-	[1, -1, false],
-];
+/** 8-neighbourhood; the first four lie ahead of the pixel (or below it), so they reach every edge once. */
+const NB_X = [1, 0, 1, -1, -1, 0, -1, 1];
+const NB_Y = [0, 1, 1, 1, 0, -1, -1, -1];
+/** The smoothness weight at the neighbour's distance. */
+const NB_GAMMA = NB_X.map((x, i) => GAMMA / Math.hypot(x, NB_Y[i]!));
 
 function emptySeg(w: number, h: number): FrameSeg {
 	return {
@@ -148,25 +142,18 @@ function rasterize(
 function beta(img: Float32Array, free: Uint8Array, w: number, h: number): number {
 	let s = 0;
 	let n = 0;
-	for (let y = 0; y < h; y++)
-		for (let x = 0; x < w; x++) {
-			const i = y * w + x;
+	const add = (i: number, j: number) => {
+		const a = img[i * 3]! - img[j * 3]!;
+		const b = img[i * 3 + 1]! - img[j * 3 + 1]!;
+		const c = img[i * 3 + 2]! - img[j * 3 + 2]!;
+		s += a * a + b * b + c * c;
+		n++;
+	};
+	for (let y = 0, i = 0; y < h; y++)
+		for (let x = 0; x < w; x++, i++) {
 			if (!free[i]) continue;
-			for (const [dx, dy] of [
-				[1, 0],
-				[0, 1],
-			] as const) {
-				const nx = x + dx;
-				const ny = y + dy;
-				if (nx < w && ny < h) {
-					const j = ny * w + nx;
-					const a = img[i * 3]! - img[j * 3]!;
-					const b = img[i * 3 + 1]! - img[j * 3 + 1]!;
-					const c = img[i * 3 + 2]! - img[j * 3 + 2]!;
-					s += a * a + b * b + c * c;
-					n++;
-				}
-			}
+			if (x + 1 < w) add(i, i + 1);
+			if (y + 1 < h) add(i, i + w);
 		}
 	return s <= 1e-12 ? 1 : n / (2 * s);
 }
@@ -220,60 +207,57 @@ function cut(
 			snk = INF;
 		}
 		g.addTWeights(k, src, snk);
-		for (const [dx, dy, fwd] of NB) {
-			const nx = x + dx;
-			const ny = y + dy;
+		for (let e = 0; e < 8; e++) {
+			const nx = x + NB_X[e]!;
+			const ny = y + NB_Y[e]!;
 			if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
 			const j = ny * w + nx;
+			const nj = idx[j]!;
+			// an edge between free pixels is added once, from its first end
+			if (nj >= 0 && e > 3) continue;
 			const a = r - img[j * 3]!;
 			const c = gg - img[j * 3 + 1]!;
 			const d = bb - img[j * 3 + 2]!;
 			const d2 = a * a + c * c + d * d;
-			const dist = dx !== 0 && dy !== 0 ? Math.SQRT2 : 1;
-			const wt = Math.round((GAMMA / dist) * Math.exp(-b * d2) * K);
+			const wt = Math.round(NB_GAMMA[e]! * Math.exp(-b * d2) * K);
 			if (wt <= 0) continue;
-			const nj = idx[j]!;
 			if (nj < 0) {
 				// Fixed neighbour: disagreeing with it costs the edge.
 				if (labels[j]) g.addTWeights(k, wt, 0);
 				else g.addTWeights(k, 0, wt);
-			} else if (fwd) g.addEdge(k, nj, wt, wt);
+			} else g.addEdge(k, nj, wt, wt);
 		}
 	}
 	g.maxflow();
 	for (let k = 0; k < count; k++) labels[nodes[k]!] = g.segment(k) === SOURCE ? 1 : 0;
 }
 
-/** Colour samples (RGB triples) of the pixels where `sel` holds. */
-function samples(img: Float32Array, n: number, sel: (i: number) => boolean): Float32Array {
-	let c = 0;
-	for (let i = 0; i < n; i++) if (sel(i)) c++;
-	const out = new Float32Array(c * 3);
-	let k = 0;
-	for (let i = 0; i < n; i++)
-		if (sel(i)) {
-			out[k++] = img[i * 3]!;
-			out[k++] = img[i * 3 + 1]!;
-			out[k++] = img[i * 3 + 2]!;
-		}
-	return out;
+/**
+ * The colour model of the pixels where `of` is `value` (at most MAX_SAMPLES of them, at a fixed stride; no component
+ * without such pixels).
+ */
+function fitWhere(img: Float32Array, of: Uint8Array, value: number): Gmm {
+	const n = of.length;
+	let count = 0;
+	for (let i = 0; i < n; i++) if (of[i] === value) count++;
+	const stride = Math.max(1, Math.ceil(count / MAX_SAMPLES));
+	const out = new Float32Array(Math.ceil(count / stride) * 3);
+	for (let i = 0, k = 0, skip = 0; i < n; i++) {
+		if (of[i] !== value) continue;
+		if (skip-- > 0) continue;
+		skip = stride - 1;
+		out[k++] = img[i * 3]!;
+		out[k++] = img[i * 3 + 1]!;
+		out[k++] = img[i * 3 + 2]!;
+	}
+	return gmmFit(out, COMPONENTS, MAX_SAMPLES);
 }
 
-function fitModels(img: Float32Array, labels: Uint8Array): { fg: Gmm; bg: Gmm } {
-	const n = labels.length;
-	return {
-		fg: gmmFit(
-			samples(img, n, (i) => labels[i] !== 0),
-			COMPONENTS,
-			MAX_SAMPLES,
-		),
-		bg: gmmFit(
-			samples(img, n, (i) => labels[i] === 0),
-			COMPONENTS,
-			MAX_SAMPLES,
-		),
-	};
-}
+/** The models of both sides of a labelling (1 = foreground). */
+const fitModels = (img: Float32Array, labels: Uint8Array): { fg: Gmm; bg: Gmm } => ({
+	fg: fitWhere(img, labels, 1),
+	bg: fitWhere(img, labels, 0),
+});
 
 /**
  * Keeps the foreground components (8-connected) that touch `seeds`; fills background holes smaller than 2 % of the
@@ -286,79 +270,78 @@ export function clean(
 	w: number,
 	h: number,
 ): void {
-	const n = w * h;
-	const comp = new Int32Array(n).fill(-1);
-	const HOLE = -2;
-	const stack: number[] = [];
-	let fgArea = 0;
-	const members: number[] = [];
-	for (let start = 0; start < n; start++) {
-		if (comp[start] !== -1) continue;
-		const lab = labels[start]!;
-		comp[start] = start;
-		stack.push(start);
-		members.length = 0;
-		let seeded = false;
-		let edge = false;
-		let bgs = false;
-		while (stack.length) {
-			const i = stack.pop()!;
-			members.push(i);
-			if (seeds[i]) seeded = true;
-			if (bgSeeds[i]) bgs = true;
-			const x = i % w;
-			const y = (i / w) | 0;
-			if (x === 0 || y === 0 || x === w - 1 || y === h - 1) edge = true;
-			for (const [dx, dy] of NB) {
-				const nx = x + dx;
-				const ny = y + dy;
-				if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-				const j = ny * w + nx;
-				if (comp[j] === -1 && labels[j] === lab) {
-					comp[j] = start;
-					stack.push(j);
-				}
-			}
+	// Runs of equal labels in the rows, joined over the rows by union-find.
+	const firstRun = new Int32Array(h + 1);
+	const from: number[] = [];
+	const parent: number[] = [];
+	const root = (r: number) => {
+		while (parent[r] !== r) {
+			parent[r] = parent[parent[r]!]!;
+			r = parent[r]!;
 		}
-		if (lab !== 0) {
-			if (seeded) fgArea += members.length;
-			else for (const i of members) labels[i] = 0;
-		} else if (!edge && !bgs) for (const i of members) comp[i] = HOLE;
+		return r;
+	};
+	for (let y = 0; y < h; y++) {
+		firstRun[y] = from.length;
+		for (let x = 0, i = y * w; x < w; x++, i++)
+			if (x === 0 || labels[i] !== labels[i - 1]) {
+				parent.push(from.length);
+				from.push(i);
+			}
 	}
-	// Fill holes smaller than 2 % of the foreground.
-	const seen = new Uint8Array(n);
-	for (let start = 0; start < n; start++) {
-		if (comp[start] !== HOLE || seen[start] || labels[start] !== 0) continue;
-		const hole = [start];
-		seen[start] = 1;
-		for (let k = 0; k < hole.length; k++) {
-			const i = hole[k]!;
-			const x = i % w;
-			const y = (i / w) | 0;
-			for (const [dx, dy] of NB) {
-				const nx = x + dx;
-				const ny = y + dy;
-				if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
-				const j = ny * w + nx;
-				if (!seen[j] && comp[j] === HOLE && labels[j] === 0) {
-					seen[j] = 1;
-					hole.push(j);
-				}
+	const runs = from.length;
+	firstRun[h] = runs;
+	from.push(w * h);
+	/** Calls `each` with every run of a row and the runs of the row above it touches (corners count). */
+	const touching = (each: (r: number, above: number) => void) => {
+		for (let y = 1; y < h; y++) {
+			let a = firstRun[y - 1]!;
+			for (let r = firstRun[y]!; r < firstRun[y + 1]!; r++) {
+				const x0 = from[r]! - w - 1;
+				const x1 = from[r + 1]! - w;
+				while (a + 1 < firstRun[y]! && from[a + 1]! <= x0) a++;
+				for (let k = a; k < firstRun[y]! && from[k]! <= x1; k++) each(r, k);
 			}
 		}
-		// A hole is enclosed by foreground that survived the component filter.
-		const enclosed = hole.every((i) => {
-			const x = i % w;
-			const y = (i / w) | 0;
-			return NB.every(([dx, dy]) => {
-				const nx = x + dx;
-				const ny = y + dy;
-				if (nx < 0 || ny < 0 || nx >= w || ny >= h) return false;
-				const j = ny * w + nx;
-				return labels[j] !== 0 || comp[j] === HOLE;
-			});
-		});
-		if (enclosed && hole.length < 0.02 * fgArea) for (const i of hole) labels[i] = 1;
+	};
+	touching((r, above) => {
+		if (labels[from[r]!] === labels[from[above]!]) parent[root(r)] = root(above);
+	});
+	const area = new Int32Array(runs);
+	const seeded = new Uint8Array(runs);
+	/** Background that is no hole: it touches the frame's edge or a background seed. */
+	const open = new Uint8Array(runs);
+	for (let y = 0; y < h; y++)
+		for (let r = firstRun[y]!; r < firstRun[y + 1]!; r++) {
+			const c = root(r);
+			const [start, end] = [from[r]!, from[r + 1]!];
+			area[c]! += end - start;
+			if (labels[start]) {
+				if (!seeded[c] && seeds.subarray(start, end).some((v) => v !== 0)) seeded[c] = 1;
+			} else if (
+				!open[c] &&
+				(y === 0 ||
+					y === h - 1 ||
+					start === y * w ||
+					end === (y + 1) * w ||
+					bgSeeds.subarray(start, end).some((v) => v !== 0))
+			)
+				open[c] = 1;
+		}
+	let fgArea = 0;
+	for (let r = 0; r < runs; r++) if (parent[r] === r && labels[from[r]!] && seeded[r]) fgArea += area[r]!;
+	// A hole next to foreground that goes stays open.
+	const beside = (a: number, b: number) => {
+		const [fg, hole] = labels[from[a]!] ? [a, b] : [b, a];
+		if (labels[from[fg]!] !== labels[from[hole]!] && !seeded[root(fg)]) open[root(hole)] = 1;
+	};
+	touching(beside);
+	for (let y = 0; y < h; y++) for (let r = firstRun[y]! + 1; r < firstRun[y + 1]!; r++) beside(r, r - 1);
+	for (let r = 0; r < runs; r++) {
+		const c = root(r);
+		if (labels[from[r]!]) {
+			if (!seeded[c]) labels.fill(0, from[r]!, from[r + 1]!);
+		} else if (!open[c] && area[c]! < 0.02 * fgArea) labels.fill(1, from[r]!, from[r + 1]!);
 	}
 }
 
@@ -393,7 +376,7 @@ function coreOf(soft: Float32Array, w: number, h: number, r: number): Uint8Array
 	const n = w * h;
 	const bin = new Uint8Array(n);
 	for (let i = 0; i < n; i++) bin[i] = soft[i]! >= 0.5 ? 1 : 0;
-	const sd = signedDistance(bin, w, h);
+	const sd = signedDistance(bin, w, h, 0);
 	const core = new Uint8Array(n);
 	let any = false;
 	for (let i = 0; i < n; i++)
@@ -450,33 +433,25 @@ export function segment(
 	let fgm: Gmm;
 	let bgm: Gmm;
 	if (prior) {
-		const f = gmmFit(
-			samples(img, n, (i) => hard[i] === HARD_FG || (hard[i] === 0 && prior.soft[i]! >= 0.5)),
-			COMPONENTS,
-			MAX_SAMPLES,
-		);
-		const b = gmmFit(
-			samples(img, n, (i) => hard[i] === HARD_BG || (hard[i] === 0 && prior.soft[i]! < 0.5)),
-			COMPONENTS,
-			MAX_SAMPLES,
-		);
+		const side = new Uint8Array(n);
+		for (let i = 0; i < n; i++) side[i] = hard[i] ? hard[i]! : prior.soft[i]! >= 0.5 ? HARD_FG : HARD_BG;
+		const f = fitWhere(img, side, HARD_FG);
+		const b = fitWhere(img, side, HARD_BG);
 		fgm = f.comps.length ? f : prior.fg;
 		bgm = b.comps.length ? b : prior.bg;
 	} else {
-		let fgc = samples(img, n, (i) => hard[i] === HARD_FG);
-		if (fgc.length === 0 && box) fgc = samples(img, n, (i) => hard[i] === 0);
-		let bgc = samples(img, n, (i) => hard[i] === HARD_BG);
-		if (bgc.length === 0) {
+		fgm = hard.includes(HARD_FG) || !box ? fitWhere(img, hard, HARD_FG) : fitWhere(img, hard, 0);
+		if (hard.includes(HARD_BG)) bgm = fitWhere(img, hard, HARD_BG);
+		else {
 			// No background strokes: what is far from the foreground strokes.
 			const d = distance(fgs, w, h);
 			let rmax = 1;
 			for (const s of strokes) if (s.kind === 'fg') rmax = Math.max(rmax, s.radius);
 			const far = Math.max(4 * rmax, 0.25 * Math.max(w, h));
-			bgc = samples(img, n, (i) => d[i]! > far);
-			if (bgc.length === 0) bgc = samples(img, n, (i) => hard[i] !== HARD_FG);
+			const side = Uint8Array.from(d, (v) => (v > far ? HARD_BG : 0));
+			if (!side.includes(HARD_BG)) for (let i = 0; i < n; i++) side[i] = hard[i] === HARD_FG ? 0 : HARD_BG;
+			bgm = fitWhere(img, side, HARD_BG);
 		}
-		fgm = gmmFit(fgc, COMPONENTS, MAX_SAMPLES);
-		bgm = gmmFit(bgc, COMPONENTS, MAX_SAMPLES);
 	}
 	const iters = opts.best ? 4 : 3;
 	const work = opts.best ? 960 : 480;
@@ -537,8 +512,8 @@ export function segment(
 			bgm = m.bg;
 		}
 		// Full-resolution band.
-		const sd = signedDistance(labels, w, h);
 		const band = f + 1.5;
+		const sd = signedDistance(labels, w, h, band);
 		const bandFree = new Uint8Array(n);
 		for (let i = 0; i < n; i++) bandFree[i] = Math.abs(sd[i]!) <= band ? 1 : 0;
 		cut(img, w, h, labels, bandFree, hard, fgm, bgm, priorArg);
@@ -585,9 +560,9 @@ function largestComponentAsSeed(labels: Uint8Array, seeds: Uint8Array, w: number
 			const i = members[k]!;
 			const x = i % w;
 			const y = (i / w) | 0;
-			for (const [dx, dy] of NB) {
-				const nx = x + dx;
-				const ny = y + dy;
+			for (let e = 0; e < 8; e++) {
+				const nx = x + NB_X[e]!;
+				const ny = y + NB_Y[e]!;
 				if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
 				const j = ny * w + nx;
 				if (labels[j] && comp[j] === -1) {
@@ -617,8 +592,8 @@ function finish(
 	const erase = rasterize(strokes, ['refineErase'], w, h);
 	let carried = false;
 	if (warpedRefine) for (let i = 0; i < n && !carried; i++) if (warpedRefine[i]) carried = true;
-	const near = carried ? signedDistance(labels, w, h) : null;
 	const rr = refineRadius + 2;
+	const near = carried ? signedDistance(labels, w, h, rr) : null;
 	const refine = new Uint8Array(n);
 	for (let i = 0; i < n; i++) {
 		const c = !!(near && warpedRefine?.[i] && Math.abs(near[i]!) <= rr);
@@ -635,27 +610,40 @@ export function warpPrior(prev: FrameSeg, flow: Float32Array, w: number, h: numb
 	const thr = Math.max(0, (opts.motionThreshold / 100) * opts.searchRadius);
 	const damp = Math.min(1, Math.max(0, 1 - opts.motionDamping / 100));
 	const n = w * h;
-	const src = new Float32Array(prev.matte.length);
-	for (let i = 0; i < src.length; i++) src[i] = prev.matte[i]!;
+	const { matte } = prev;
 	const same = prev.w === w && prev.h === h;
 	const soft = new Float32Array(n);
 	const refine = new Uint8Array(n);
-	for (let i = 0; i < n; i++) {
-		const x = (i % w) + 0.5;
-		const y = ((i / w) | 0) + 0.5;
-		let vx = flow[i * 2]!;
-		let vy = flow[i * 2 + 1]!;
-		if (Math.hypot(vx, vy) < thr) {
-			vx *= damp;
-			vy *= damp;
+	const right = Math.max(0, prev.w - 1);
+	const bottom = Math.max(0, prev.h - 1);
+	for (let y = 0, i = 0; y < h; y++)
+		for (let x = 0; x < w; x++, i++) {
+			let vx = flow[i * 2]!;
+			let vy = flow[i * 2 + 1]!;
+			if (vx * vx + vy * vy < thr * thr) {
+				vx *= damp;
+				vy *= damp;
+			}
+			const sx = x + 0.5 + vx;
+			const sy = y + 0.5 + vy;
+			if (same) {
+				// the matte, bilinear and clamped
+				const fx = Math.min(right, Math.max(0, sx - 0.5));
+				const fy = Math.min(bottom, Math.max(0, sy - 0.5));
+				const x0 = Math.floor(fx);
+				const y0 = Math.floor(fy);
+				const x1 = Math.min(x0 + 1, right);
+				const a = y0 * w;
+				const b = Math.min(y0 + 1, bottom) * w;
+				const tx = fx - x0;
+				const top = matte[a + x0]! + (matte[a + x1]! - matte[a + x0]!) * tx;
+				const bot = matte[b + x0]! + (matte[b + x1]! - matte[b + x0]!) * tx;
+				soft[i] = top + (bot - top) * (fy - y0);
+			}
+			const ix = Math.min(right, Math.max(0, Math.floor(sx)));
+			const iy = Math.min(bottom, Math.max(0, Math.floor(sy)));
+			refine[i] = prev.refine[iy * prev.w + ix] ?? 0;
 		}
-		const sx = x + vx;
-		const sy = y + vy;
-		soft[i] = same ? sample(src, prev.w, prev.h, sx, sy) : 0;
-		const ix = Math.min(Math.max(0, prev.w - 1), Math.max(0, Math.floor(sx)));
-		const iy = Math.min(Math.max(0, prev.h - 1), Math.max(0, Math.floor(sy)));
-		refine[i] = prev.refine[iy * prev.w + ix] ?? 0;
-	}
 	return { soft, fg: prev.fg, bg: prev.bg, refine, weight: PRIOR };
 }
 
@@ -693,8 +681,8 @@ function propagateWithPrior(
 	const n = w * h;
 	const labels = new Uint8Array(n);
 	for (let i = 0; i < n; i++) labels[i] = prior.soft[i]! >= 0.5 ? 1 : 0;
-	const sd = signedDistance(labels, w, h);
 	const r = Math.max(2, opts.searchRadius);
+	const sd = signedDistance(labels, w, h, r);
 	const free = new Uint8Array(n);
 	for (let i = 0; i < n; i++) free[i] = Math.abs(sd[i]!) <= r ? 1 : 0;
 	const hard = new Uint8Array(n);
@@ -775,7 +763,7 @@ function addPriorPrompt(prompt: ModelPrompt, soft: Float32Array, w: number, h: n
 			Math.min(h, y1 + 1 + my),
 		];
 	// Farthest-point picks among the core (deep inside), starting from the deepest pixel.
-	const sd = signedDistance(bin, w, h);
+	const sd = signedDistance(bin, w, h, 0);
 	let deep = 0;
 	for (let i = 0; i < n; i++) if (sd[i]! > deep) deep = sd[i]!;
 	const stepBy = Math.max(1, Math.floor(n / 20_000));
@@ -936,7 +924,7 @@ export function matteAlpha(
 	const band = new Uint8Array(n);
 	let any = false;
 	if (edge.radius > 0) {
-		const sd = signedDistance(seg.matte, w, h);
+		const sd = signedDistance(seg.matte, w, h, edge.radius);
 		for (let i = 0; i < n; i++)
 			if (Math.abs(sd[i]!) <= edge.radius) {
 				band[i] = 1;
