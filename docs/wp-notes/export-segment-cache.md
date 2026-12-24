@@ -52,10 +52,19 @@ repeats the parameter sets in front of key frames, which this writer does not.
 
 ## Measured
 
-User's PC, the whole 1080p60 project (43 338 frames, 191 chunks, 2.6 GB), GPU path, under the machine-wide lock, one run
-each: nothing cached 125.8 s (load 17; captures and sound kept) and 145.7 s (load 5-10; nothing kept), unchanged
-0.5-0.6 s, one text changed 4.2-4.6 s. Several such files written one after the other fill the disk's write cache: the
-join then waits for the disk (11-24 s instead of 3-4 s for the same files).
+User's PC, the whole 1080p60 project (43 338 frames, 191 chunks, 2.6 GB), GPU path, one hold of the machine-wide lock,
+one run each, load average 13-20:
+
+| Export | document sent with the request | document named (its upload included) |
+|---|---:|---:|
+| nothing cached | 125.5 s | 115.4 s (the sound was there) |
+| unchanged | 1.8 s | 1.2 s |
+| one text changed | 3.3 s | 3.4 s |
+
+Of the 3.4 s: reading and checking the changed document and planning 1.1, keys 0.5, the changed chunk 1.4, copying the
+rest meanwhile and after 0.2, the end of the job 0.2. With nothing cached the renderer is busy nearly the whole time (the
+encoder at 67 % on average). Several such files written one after the other fill the disk's write cache: the join then
+waits for the disk (11-24 s instead of 3-4 s for the same files).
 
 Before the GPU path:
 

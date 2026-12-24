@@ -337,8 +337,11 @@ planner already said.
   file larger than the sequence, another aspect ratio or frame rate, encoders other than NVENC and those whose chunks join
   by copy, 10-bit H.264, stills that are transparent or not Rec. 709, image sequences, layered pictures, interlaced
   footage. The plan or the result names the reason.
-- Adjustment-layer blur is weaker than on the FFmpeg path for the same amount, and pictures over a coloured background
-  differ at the frame's edges ([frame-program.md](wp-notes/frame-program.md)).
+- The slower paths and the preview's compositions draw two things differently: a Gaussian Blur alone on an adjustment
+  layer over blend modes (3 px look like ≈ 4.5; the GPU path draws 3), and such a blur over a coloured background darkens
+  the frame's edge.
+- Web compositions captured during a busy cold export can differ from one time to the next, once in a while with a frame
+  that misses a glow (measured, [gpu-render.md](wp-notes/gpu-render.md)). The frames are kept, so later exports repeat it.
 - A full disk during a GPU export is only tested in the renderer, not under the whole engine.
 
 ### ui-perf

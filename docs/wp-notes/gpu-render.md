@@ -66,9 +66,13 @@ the export.
   over 3/255 from the compositions' picture, this path 0.02 % (three frames of the project, largest difference 11).
 - NVENC gets the preset, constant quality and GOP FFmpeg would get.
 
-- The same document gives the same bytes, whatever was cached: the encoder starts again at each file. Checked on eight
-  stretches of 50 s, each exported five or six times with nothing cached (alone, twice again, two exports at once, 400-500
-  MB of textures; load 14-29): 452 chunks and 48 files compared with the first ones, no difference.
+- The renderer gives the same bytes for the same document, whatever was cached: the encoder starts again at each file.
+  Checked on eight stretches of 50 s, each exported five or six times with no chunk cached (alone, twice again, two
+  exports at once, 400-500 MB of textures; load 14-29): 452 chunks and 48 files compared, no difference.
+- **Newly captured web compositions are not always the same.** Four whole exports with an empty frame store: 13 of 573
+  chunks differ from the first export's, all inside compositions. Most by 1-2/255 on some hundred pixels of the entrance
+  animation; in 2 of 33 captures one frame is visibly wrong (a word without its glow). Captures made alone or in pairs were equal
+  (10 of 10). Exports that find the frames in the store repeat exactly.
 - `prores_ks` keeps its rate search. A fixed quantiser (`-q:v 4`) is faster and smaller on smooth pictures (110 against
   169 Mb/s) but has no limit on noisy ones: 628-926 against 229-233 Mb/s (1080p30, 422 HQ, 24 synthetic frames).
 
