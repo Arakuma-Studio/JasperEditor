@@ -20,7 +20,7 @@ path = "src/main.rs"
 # is the prebuilt combination upstream publishes; nothing here uses a GPU.
 skia-safe = { version = "=0.159.0", default-features = false, features = ["binary-cache", "embed-icudtl", "pdf", "jpeg", "gl", "textlayout", "embed-freetype"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 wuff = "0.2.10"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
 sha2 = "0.10"

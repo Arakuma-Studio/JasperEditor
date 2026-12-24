@@ -14,6 +14,7 @@ import {
 	type RasterRefused,
 	rasterKey,
 	rasterPicture,
+	rectAround,
 	type Scene,
 	sceneKey,
 	scenesOf,
@@ -78,7 +79,7 @@ export class RasterService {
 		scene: Scene;
 		pieces?: [number, number][][];
 		key: string;
-		resolve(m: Measured): void;
+		resolve(m: Measured | Refused): void;
 		reject(e: unknown): void;
 	}[] = [];
 
@@ -91,28 +92,51 @@ export class RasterService {
 		return b.path === null ? b.reason : null;
 	}
 
+	/** The drawing process, once it runs. */
+	get pid(): number | null {
+		return this.process?.pid ?? null;
+	}
+
 	private get raster(): RasterProcess {
 		if (this.process) return this.process;
 		const found = this.o.binary ? { path: this.o.binary } : resolveRasterBinary();
 		if (found.path === null) throw new RasterUnavailable(found.reason);
 		this.process = new RasterProcess({
 			binary: found.path,
-			threads: this.o.threads ?? Math.min(8, Math.max(1, availableParallelism() - 1)),
+			threads: this.o.threads ?? Math.min(12, Math.max(1, availableParallelism() - 1)),
 			...(this.o.log ? { log: this.o.log } : {}),
 		});
 		return this.process;
 	}
 
 	/** Sizes of a scene. Everything asked in the same turn goes in one message. */
-	readonly measure: MeasureScene = (scene, pieces) => {
+	size(scene: Scene, pieces?: [number, number][][]): Promise<Measured | Refused> {
 		const key = JSON.stringify([this.o.fonts.changes, scene, pieces]);
 		const hit = this.sizes.get(key);
-		if (hit) return settle(hit);
+		if (hit) return Promise.resolve(hit);
 		return new Promise((resolve, reject) => {
 			if (!this.waiting.length) setImmediate(() => void this.measureWaiting());
 			this.waiting.push({ scene, ...(pieces ? { pieces } : {}), key, resolve, reject });
 		});
+	}
+
+	/** The same for planning: a scene that cannot be drawn is an error with its code. */
+	readonly measure: MeasureScene = async (scene, pieces) => {
+		const m = await this.size(scene, pieces);
+		if ('refused' in m) throw new RasterRefusal(m.refused.code, m.refused.detail);
+		return m;
 	};
+
+	/** The part of the layer a scene paints. */
+	async cover(scene: Scene): Promise<Box4 | Refused> {
+		const m = await this.size(scene);
+		return 'refused' in m ? m : rectAround([m]);
+	}
+
+	/** Finds the fonts of scenes: `draw` needs them. */
+	load(scenes: Iterable<Scene>): Promise<FontFiles> {
+		return this.o.fonts.load(fontsOf(scenes));
+	}
 
 	private async measureWaiting(): Promise<void> {
 		const list = this.waiting;
@@ -128,7 +152,7 @@ export class RasterService {
 				part.forEach((w, k) => {
 					const m = got[k]!;
 					if (!('refused' in m) || m.refused.code !== 'font-missing') this.remember(w.key, m);
-					settle(m).then(w.resolve, w.reject);
+					w.resolve(m);
 				});
 			}
 		} catch (e) {
@@ -202,7 +226,7 @@ export class RasterService {
 		o: { signal?: AbortSignal } = {},
 	): Promise<void> {
 		const all = requests.map((r) => this.expand(r));
-		await this.o.fonts.load(fontsOf(all.flatMap((e) => e.pictures.map((p) => p.scene))));
+		await this.load(all.flatMap((e) => e.pictures.map((p) => p.scene)));
 		await Promise.all(
 			requests.map(async (r, i) => {
 				const { pictures, at } = all[i]!;
@@ -217,10 +241,15 @@ export class RasterService {
 		);
 	}
 
-	private queue: { key: string; item: DrawItem; urgent: boolean; done(p: Picture | Refused): void; fail(e: unknown): void }[] =
-		[];
+	private queue: {
+		key: string;
+		item: DrawItem;
+		urgent: boolean;
+		done(p: Picture | Refused): void;
+		fail(e: unknown): void;
+	}[] = [];
 
-	/** One picture: from memory, else from the disk cache or drawn. The scene's fonts must be loaded (`fonts.load`). */
+	/** One picture: from memory, else from the disk cache or drawn. The scene's fonts must be loaded (`load`). */
 	async draw(
 		{ rect, scale, scene }: PictureRequest,
 		o: { width?: number; height?: number; urgent?: boolean; signal?: AbortSignal } = {},
@@ -309,17 +338,19 @@ export class RasterService {
 		}
 		let drawn = 0;
 		const list = [...items.values()];
-		if (this.o.cacheDir)
-			for (let i = 0; i < list.length; i += BATCH) {
-				o.signal?.throwIfAborted();
-				await this.raster.draw(
-					list.slice(i, i + BATCH),
-					(_, r) => {
-						if ('source' in r && r.source === 'drawn') drawn++;
-					},
-					{ fonts: planner.fonts, cache: this.o.cacheDir, pixels: false, ...o },
-				);
-			}
+		const cache = this.o.cacheDir;
+		if (cache)
+			await Promise.all(
+				Array.from({ length: Math.ceil(list.length / BATCH) }, (_, i) =>
+					this.raster.draw(
+						list.slice(i * BATCH, (i + 1) * BATCH),
+						(_, r) => {
+							if ('source' in r && r.source === 'drawn') drawn++;
+						},
+						{ fonts: planner.fonts, cache, pixels: false, ...o },
+					),
+				),
+			);
 		return { pictures: list.length, drawn, refused: planner.refused };
 	}
 
@@ -329,9 +360,4 @@ export class RasterService {
 		this.pictures.clear();
 		this.bytes = 0;
 	}
-}
-
-function settle(m: Measured | Refused): Promise<Measured> {
-	if ('refused' in m) return Promise.reject(new RasterRefusal(m.refused.code, m.refused.detail));
-	return Promise.resolve(m);
 }

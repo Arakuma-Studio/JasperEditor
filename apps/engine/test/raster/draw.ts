@@ -18,10 +18,19 @@ export function startRaster(cacheDir: string | null = null): RasterService & { f
 
 /** A case as the render snapshot has it. */
 export const clipOf = (c: OracleCase) =>
-	({ start: 0, sourceIn: 0, speed: { rate: 1, reverse: false }, effects: [], ...c.clip }) as unknown as RenderVisualClip;
+	({
+		start: 0,
+		sourceIn: 0,
+		speed: { rate: 1, reverse: false },
+		effects: [],
+		...c.clip,
+	}) as unknown as RenderVisualClip;
 
 export async function pictureOf(raster: RasterService, c: OracleCase): Promise<RasterPicture> {
-	const p = await raster.picture(clipOf(c), { fonts: c.fonts, settings: { fps: FPS } as RenderSnapshot['settings'] });
+	const p = await raster.picture(clipOf(c), {
+		fonts: c.fonts,
+		settings: { fps: FPS } as RenderSnapshot['settings'],
+	});
 	if ('refused' in p) throw new Error(`${c.name}: refused ${p.refused} (${p.detail})`);
 	return p;
 }
@@ -35,7 +44,7 @@ export async function drawCase(
 	const picture = await pictureOf(raster, c);
 	const frame = { local: c.local ?? 0, content: c.content ?? 0 };
 	const scene = scenesOf(picture.payload, [frame], 1).scenes[0]!;
-	if ('fonts' in scene) await raster.fonts.load(scene.fonts);
+	await raster.load([scene]);
 	const r = await raster.draw({ rect: rect ?? picture.rect, scale: 1, scene });
 	if ('refused' in r) throw new Error(`${c.name}: refused ${r.refused.code} (${r.refused.detail})`);
 	return { picture, scene, image: { width: r.width, height: r.height, data: r.pixels } };

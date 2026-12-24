@@ -191,7 +191,12 @@ function legacyCase(
 		frames: 24,
 	};
 	return {
-		...textCase(name, text, { sizePx: 80, ...style }, { width: 700, source: { animation: { in: animator } } }),
+		...textCase(
+			name,
+			text,
+			{ sizePx: 80, ...style },
+			{ width: 700, source: { animation: { in: animator } } },
+		),
 		...at(local),
 	};
 }
@@ -206,7 +211,13 @@ export const animations: OracleCase[] = [
 	legacyCase('at-rest', 'fade', 60),
 ];
 
-function animatorCase(name: string, preset: string, seconds: number, style: Style = {}, text = 'Characters fly, one by one') {
+function animatorCase(
+	name: string,
+	preset: string,
+	seconds: number,
+	style: Style = {},
+	text = 'Characters fly, one by one',
+) {
 	let n = 0;
 	const p = getTextAnimatorPreset(preset)!;
 	const animators = buildPresetAnimators(p, {
@@ -224,17 +235,28 @@ function animatorCase(name: string, preset: string, seconds: number, style: Styl
 
 export const animators: OracleCase[] = [
 	...TEXT_ANIMATOR_PRESETS.map((p) => animatorCase(p.id, p.id, p.duration * 0.4)),
-	animatorCase('bounce-stroked', 'bounce-in-words', 0.4, { strokes: [outline(8)], shadow: shadow(10, 60, 10) }),
-	animatorCase('fade-inside', 'fade-up-characters', 0.5, { fill: [1, 1, 1, 0.5], strokes: [outline(5, RED)] }),
+	animatorCase('bounce-stroked', 'bounce-in-words', 0.4, {
+		strokes: [outline(8)],
+		shadow: shadow(10, 60, 10),
+	}),
+	animatorCase('fade-inside', 'fade-up-characters', 0.5, {
+		fill: [1, 1, 1, 0.5],
+		strokes: [outline(5, RED)],
+	}),
 ];
 
 export const typography: OracleCase[] = [
-	textCase('shifted', 'E = mc2 and H2O', {}, {
-		runs: [
-			{ from: 6, to: 7, style: { script: 'superscript' } },
-			{ from: 13, to: 14, style: { script: 'subscript' } },
-		],
-	}),
+	textCase(
+		'shifted',
+		'E = mc2 and H2O',
+		{},
+		{
+			runs: [
+				{ from: 6, to: 7, style: { script: 'superscript' } },
+				{ from: 13, to: 14, style: { script: 'subscript' } },
+			],
+		},
+	),
 	textCase('faux', 'Faux bold and italic', { weight: 400, fauxBold: true, fauxItalic: true }),
 	textCase('no-ligatures', 'office affine', { fontId: 'lato', weight: 400, ligatures: false }),
 	textCase(
@@ -252,7 +274,12 @@ export const typography: OracleCase[] = [
 	textCase('baseline', 'Up and down', {}, { runs: [{ from: 3, to: 6, style: { baselineShiftPx: 24 } }] }),
 ];
 
-function captionCase(name: string, local: number, style: Record<string, unknown>, lines: string[]): OracleCase {
+function captionCase(
+	name: string,
+	local: number,
+	style: Record<string, unknown>,
+	lines: string[],
+): OracleCase {
 	const s = { ...defaultCaptionStyle('inter', 1080), ...style } as unknown as TextStyle;
 	let f = 0;
 	const words = lines.map((l) =>
@@ -264,7 +291,9 @@ function captionCase(name: string, local: number, style: Record<string, unknown>
 			clipId: `clp_${name}`,
 			kind: 'captions',
 			duration: f,
-			source: { captions: { style: s, pages: [{ start: 0, end: f, lines: words, speaker: null, overflow: false }] } },
+			source: {
+				captions: { style: s, pages: [{ start: 0, end: f, lines: words, speaker: null, overflow: false }] },
+			},
 			intrinsicBox: { width: 1920, height: 1080 },
 		} as unknown as OracleCase['clip'],
 		fonts: [face(s.fontId, s.weight, s.italic)],
@@ -286,9 +315,12 @@ export const captions: OracleCase[] = [
 		{ placement: 'top', align: 'left', shadow: shadow(4, 45, 6), highlight: { mode: 'word', color: RED } },
 		['Only the word', 'being said &amp; no other'],
 	),
-	captionCase('caption-wraps', 0, { boxWidthPct: 30, background: { color: BLACK, paddingPx: 20, radiusPx: 12 } }, [
-		'A line that is much too long for its box wraps',
-	]),
+	captionCase(
+		'caption-wraps',
+		0,
+		{ boxWidthPct: 30, background: { color: BLACK, paddingPx: 20, radiusPx: 12 } },
+		['A line that is much too long for its box wraps'],
+	),
 ];
 
 const still = <T>(value: T) => ({ value, keyframes: [] });
@@ -320,7 +352,10 @@ const RAINBOW = {
 function vector(name: string, inputs: unknown[]): OracleCase {
 	let id = 0;
 	const next = () => `itm_${++id}`;
-	return shapeCase(name, { type: 'vector', contents: buildShapeItems(inputs, { item: next, keyframe: next }) });
+	return shapeCase(name, {
+		type: 'vector',
+		contents: buildShapeItems(inputs, { item: next, keyframe: next }),
+	});
 }
 const simpleShape = (type: string, position: string, extra = {}) => ({
 	type,
@@ -339,7 +374,13 @@ export const shapes: OracleCase[] = [
 	shapeCase('ellipse-inside', simpleShape('ellipse', 'inside', { size: still([333.5, 211.3]) })),
 	vector('vector-fills', [
 		{ type: 'polystar', points: 5, outerRadius: 150, innerRadius: 70, rotation: 10 },
-		{ type: 'gradientFill', gradientType: 'linear', startPoint: [-120, -80], endPoint: [140, 60], colors: RAINBOW },
+		{
+			type: 'gradientFill',
+			gradientType: 'linear',
+			startPoint: [-120, -80],
+			endPoint: [140, 60],
+			colors: RAINBOW,
+		},
 		{ type: 'stroke', color: '#102040', width: 14, lineJoin: 'miter', miterLimit: 6 },
 	]),
 	vector('vector-radial', [
@@ -356,7 +397,14 @@ export const shapes: OracleCase[] = [
 	]),
 	vector('vector-dashes', [
 		{ type: 'path', path: 'M-220 80 C-120 -160 -20 160 80 -60 S200 -80 230 90' },
-		{ type: 'stroke', color: '#E03070', width: 18, lineCap: 'round', lineJoin: 'round', dashes: [40, 30, 2, 30] },
+		{
+			type: 'stroke',
+			color: '#E03070',
+			width: 18,
+			lineCap: 'round',
+			lineJoin: 'round',
+			dashes: [40, 30, 2, 30],
+		},
 	]),
 	vector('vector-positions', [
 		{ type: 'rect', size: [200, 160], position: [-130, 0], roundness: 30 },
@@ -366,18 +414,39 @@ export const shapes: OracleCase[] = [
 		{ type: 'stroke', color: '#AA0033', width: 10, position: 'inside', opacity: 70 },
 	]),
 	vector('vector-blends', [
-		{ type: 'group', blendMode: 'multiply', contents: [{ type: 'ellipse', size: [220, 220], position: [-70, 0] }, { type: 'fill', color: '#E0B020' }] },
-		{ type: 'group', blendMode: 'screen', contents: [{ type: 'ellipse', size: [220, 220], position: [70, 0] }, { type: 'fill', color: '#2060C0' }] },
+		{
+			type: 'group',
+			blendMode: 'multiply',
+			contents: [
+				{ type: 'ellipse', size: [220, 220], position: [-70, 0] },
+				{ type: 'fill', color: '#E0B020' },
+			],
+		},
+		{
+			type: 'group',
+			blendMode: 'screen',
+			contents: [
+				{ type: 'ellipse', size: [220, 220], position: [70, 0] },
+				{ type: 'fill', color: '#2060C0' },
+			],
+		},
 		{
 			type: 'group',
 			transform: { rotation: 20, scale: [80, 60], opacity: 80 },
-			contents: [{ type: 'rect', size: [500, 300] }, { type: 'fill', color: '#A04040' }],
+			contents: [
+				{ type: 'rect', size: [500, 300] },
+				{ type: 'fill', color: '#A04040' },
+			],
 		},
 	]),
 	vector('vector-operators', [
 		{ type: 'path', path: 'M-60 -60H60V60H-60Z M-25 -25V25H25V-25Z' },
 		{ type: 'roundCorners', radius: 14 },
 		{ type: 'fill', color: '#20B080', fillRule: 'evenodd' },
-		{ type: 'repeater', copies: 3, transform: { position: [120, 30], rotation: 25, scale: [85, 85], startOpacity: 100, endOpacity: 40 } },
+		{
+			type: 'repeater',
+			copies: 3,
+			transform: { position: [120, 30], rotation: 25, scale: [85, 85], startOpacity: 100, endOpacity: 40 },
+		},
 	]),
 ];

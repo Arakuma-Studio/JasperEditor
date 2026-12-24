@@ -169,9 +169,11 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 
 	it('reports usage per kind: in use, referenced by saved projects, unused (CA-013)', async () => {
 		fresh();
+		const picture = put(join(app.appdir, 'cache', 'raster', 'ab', `ab${'7'.repeat(30)}.jrp`), 1500);
 		const d = docWithMedia();
 		const pid = saveProject(app.appdir, d);
 		const u = await usage();
+		rmSync(picture);
 		const kind = (k: string) => u.kinds.find((x) => x.kind === k)!;
 		expect(kind('media-cache')).toMatchObject({
 			entries: 3,
@@ -183,6 +185,7 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 		expect(kind('exports')).toMatchObject({ entries: 1, bytes: 6000, maxAgeDays: 7, defaultMaxAgeDays: 7 });
 		expect(kind('stills').maxAgeDays).toBe(1);
 		expect(kind('layers').maxAgeDays).toBe(14);
+		expect(kind('raster')).toMatchObject({ entries: 1, bytes: 1500 });
 		expect(kind('luts').maxAgeDays).toBe(30);
 		expect(u.automaticBudget).toBe(true);
 		expect(u.maxTotalBytes).toBeGreaterThan(0);

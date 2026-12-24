@@ -186,7 +186,12 @@ export async function legacyPayload(
 	};
 }
 
-type Played = { active: ActiveTextAnimation; impl: TextAnimationImpl; cut: Cut; values: readonly UnitValues[] };
+type Played = {
+	active: ActiveTextAnimation;
+	impl: TextAnimationImpl;
+	cut: Cut;
+	values: readonly UnitValues[];
+};
 
 /** Builds by payload and side: a timeline is made once and asked for every frame. */
 const builds = new WeakMap<LegacyPayload, Partial<Record<Side, ReturnType<TextAnimationImpl['build']>>>>();
@@ -242,7 +247,8 @@ function movedAt(p: LegacyPayload, { impl, cut, values }: Played): Moved[] {
 		const [bx, by] = [Math.ceil(size + stroke), Math.ceil(size * 0.2 + stroke)];
 		const height = whole.bottom - whole.top + 2 * by;
 		const clip: Box4 = [whole.left - bx, whole.top - by, whole.right - whole.left + 2 * bx, height];
-		const groups = cut.unit === 'line' ? [{ pieces: all, v: line }] : units.map((u) => ({ pieces: cut.units[u]!, v: u }));
+		const groups =
+			cut.unit === 'line' ? [{ pieces: all, v: line }] : units.map((u) => ({ pieces: cut.units[u]!, v: u }));
 		for (const { pieces, v } of groups) {
 			const val = values[v] ?? REST_UNIT_VALUES;
 			const box = union(pieces.map((x) => x.box));
@@ -291,7 +297,12 @@ export function legacyAt(p: LegacyPayload, local: number): TextScene | UnitsScen
 			opacity: tidy(Math.min(1, Math.max(0, m.values.opacity))),
 			// The browser blurs before it scales.
 			...(m.values.blur > 0
-				? { blur: [tidy(m.values.blur * Math.abs(m.values.scale)), tidy(m.values.blur * Math.abs(m.values.scale))] }
+				? {
+						blur: [
+							tidy(m.values.blur * Math.abs(m.values.scale)),
+							tidy(m.values.blur * Math.abs(m.values.scale)),
+						],
+					}
 				: {}),
 			...(m.clip ? { clip: m.clip } : {}),
 		});

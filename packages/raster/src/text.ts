@@ -2,8 +2,8 @@
 // with time.
 import { isVerticalText, type TextBox, type TextContent } from '@jasper/project';
 import { type FaceList, FontTable } from './fonts.ts';
-import type { BlockScene, FillBox, TextScene } from './scene.ts';
 import { RasterRefusal } from './refusal.ts';
+import type { BlockScene, FillBox, TextScene } from './scene.ts';
 import { rgba, StyleTable, styledPieces, styleScene, tidy } from './style.ts';
 
 type Source = { text: TextContent; box: TextBox };

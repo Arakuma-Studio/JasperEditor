@@ -2,8 +2,8 @@
 // placed by itself, and In/Out animations as animators. Shared by the browser's text layer and the native raster.
 import type { TextContent, TextStyle } from './schema/sequence.ts';
 import type { TextAnimatorGroup, TextPathOptions } from './schema/text-animators.ts';
-import { buildPresetAnimators, presetForLegacy } from './text-animators/presets.ts';
 import type { ResolvedTextAnimator } from './text-animations.ts';
+import { buildPresetAnimators, presetForLegacy } from './text-animators/presets.ts';
 import { FLICKS_PER_SECOND } from './time.ts';
 
 export const SCRIPT_SIZE = 0.583;

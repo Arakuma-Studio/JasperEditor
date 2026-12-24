@@ -6,26 +6,33 @@ import {
 	clipPictureTime,
 	expressionBindingOf,
 	type FxTextSpans,
+	fpsOf,
 	hasActiveExpression,
 	legacyAnimators,
 	needsTypeset,
 	type Rational,
 	type RenderVisualClip,
-	fpsOf,
-	textRunAt,
-	TITLE_LOOK_EFFECT_ID,
 	type TextRun,
+	TITLE_LOOK_EFFECT_ID,
+	textRunAt,
 } from '@jasper/project';
 import { type CaptionsPayload, captionsAt, captionsPayload } from './captions.ts';
 import type { FaceList } from './fonts.ts';
 import { type LegacyPayload, legacyAt, legacyBoxes, legacyPayload } from './legacy.ts';
 import type { MeasureScene } from './measure.ts';
-import type { Box4, Scene } from './scene.ts';
-import { type ShapePayload, shapeAt } from './shapes.ts';
 import { RasterRefusal } from './refusal.ts';
+import type { Box4, Measured, Scene } from './scene.ts';
+import { type ShapePayload, shapeAt } from './shapes.ts';
 
 import { textScene } from './text.ts';
-import { type Letter, type Missing, type TypesetPayload, typesetAt, typesetLetters, typesetPayload } from './typeset.ts';
+import {
+	type Letter,
+	type Missing,
+	type TypesetPayload,
+	typesetAt,
+	typesetLetters,
+	typesetPayload,
+} from './typeset.ts';
 
 export type RasterPayload =
 	/** The picture does not change with time. */
@@ -144,7 +151,11 @@ async function pictureOf(clip: RenderVisualClip, ctx: RasterContext): Promise<Ra
 		const look = clip.effects.find((fx) => fx.effectId === TITLE_LOOK_EFFECT_ID)?.appearance;
 		const wants = appearanceWantsTextSpans(look, source.text.runs);
 		const spans = wants ? await spansOf(payload, clip, source, ctx) : undefined;
-		return { producer: 'text', ...(await covered(payload, frames, ctx.measure)), ...(spans ? { spans } : {}) };
+		return {
+			producer: 'text',
+			...(await covered(payload, frames, ctx.measure)),
+			...(spans ? { spans } : {}),
+		};
 	}
 	if ('captions' in source) {
 		const payload = captionsPayload(source.captions, clip.intrinsicBox, ctx.fonts);
@@ -170,6 +181,22 @@ function framesOf(clip: RenderVisualClip, fps: Rational): RasterFrame[] {
 	}));
 }
 
+/** The whole pixels that hold everything painted. */
+export function rectAround(inks: readonly Pick<Measured, 'ink'>[]): Box4 {
+	let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
+	for (const { ink } of inks) {
+		if (!ink) continue;
+		x0 = Math.min(x0, ink[0]);
+		y0 = Math.min(y0, ink[1]);
+		x1 = Math.max(x1, ink[0] + ink[2]);
+		y1 = Math.max(y1, ink[1] + ink[3]);
+	}
+	if (x0 > x1) return [0, 0, 1, 1];
+	// A pixel of room for soft edges, and one for hinting.
+	const [x, y] = [Math.floor(x0) - 2, Math.floor(y0) - 2];
+	return [x, y, Math.ceil(x1) + 2 - x, Math.ceil(y1) + 2 - y];
+}
+
 /** What the frames paint, all together, and whether they differ. A picture that never changes becomes a still one. */
 async function covered(
 	payload: RasterPayload,
@@ -181,17 +208,7 @@ async function covered(
 		throw new RasterRefusal('too-long', `an animated clip of more than ${MAX_FRAMES} frames`);
 	const { scenes } = scenesOf(payload, frames, 1);
 	const inks = await Promise.all(scenes.map((s) => measure(s)));
-	let [x0, y0, x1, y1] = [Infinity, Infinity, -Infinity, -Infinity];
-	for (const { ink } of inks) {
-		if (!ink) continue;
-		x0 = Math.min(x0, ink[0]);
-		y0 = Math.min(y0, ink[1]);
-		x1 = Math.max(x1, ink[0] + ink[2]);
-		y1 = Math.max(y1, ink[1] + ink[3]);
-	}
-	// A pixel of room for soft edges, and one for hinting.
-	const [x, y] = x0 <= x1 ? [Math.floor(x0) - 2, Math.floor(y0) - 2] : [0, 0];
-	const rect: Box4 = x0 <= x1 ? [x, y, Math.ceil(x1) + 2 - x, Math.ceil(y1) + 2 - y] : [0, 0, 1, 1];
+	const rect = rectAround(inks);
 	// A tapered stroke is sampled for the scale it is drawn at: its scene is made then.
 	const still = payload.kind === 'still' || (scenes.length === 1 && payload.kind !== 'shape');
 	return {
@@ -252,9 +269,7 @@ async function spansOf(
 		return buildTextSpans(
 			glyphs.flatMap((l, i) => {
 				const [x, y] = middle(l);
-				const u = boxes.find(
-					({ box }) => x >= box.left && x <= box.right && y >= box.top && y <= box.bottom,
-				);
+				const u = boxes.find(({ box }) => x >= box.left && x <= box.right && y >= box.top && y <= box.bottom);
 				if (!u) return [still[i]!];
 				return u.toDrawn ? [{ ...still[i]!, toDrawn: u.toDrawn }] : [];
 			}),

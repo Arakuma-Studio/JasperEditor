@@ -24,8 +24,16 @@ import {
 } from '@jasper/project';
 import { type FaceList, FontTable } from './fonts.ts';
 import type { MeasureScene } from './measure.ts';
-import type { BlockScene, FillBox, Measured, PieceScene, StyleScene, UnitScene, UnitsScene } from './scene.ts';
 import { RasterRefusal } from './refusal.ts';
+import type {
+	BlockScene,
+	FillBox,
+	Measured,
+	PieceScene,
+	StyleScene,
+	UnitScene,
+	UnitsScene,
+} from './scene.ts';
 import { rgba, StyleTable, strokesOf, styledPieces, styleScene, tidy } from './style.ts';
 import { backgroundOf } from './text.ts';
 
@@ -80,7 +88,8 @@ type Source = {
 };
 
 const PARAGRAPH_BREAK = /\r\n|[\n\r\u2029]/g;
-const JOINING = /[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\u0700-\u074f\u07c0-\u07ff\u1820-\u18af\ufb50-\ufdff\ufe70-\ufeff]/u;
+const JOINING =
+	/[\u0600-\u06ff\u0750-\u077f\u08a0-\u08ff\u0700-\u074f\u07c0-\u07ff\u1820-\u18af\ufb50-\ufdff\ufe70-\ufeff]/u;
 const SPACE = /^\p{White_Space}+$/u;
 const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 
@@ -90,7 +99,9 @@ function paragraphs(content: TextContent, box: Source['box'], table: StyleTable,
 	const styles = pieces.map((p) => p.style);
 	const flow = styles.map((s) => table.add({ ...styleScene(s, fonts), rise: 0 }));
 	const point = box.autoSize === 'width';
-	const breaks = [...content.text.matchAll(PARAGRAPH_BREAK)].map((m) => [m.index, m.index + m[0].length] as const);
+	const breaks = [...content.text.matchAll(PARAGRAPH_BREAK)].map(
+		(m) => [m.index, m.index + m[0].length] as const,
+	);
 	const bounds = [...breaks, [content.text.length, content.text.length] as const].map(([end, next], i) => ({
 		start: i ? breaks[i - 1]![1] : 0,
 		end,
@@ -173,10 +184,7 @@ async function measured(
 ): Promise<State> {
 	const table = new StyleTable();
 	const { blocks, asked, letters, styles, first, paragraphOf } = paragraphs(content, box, table, fonts);
-	const m: Measured = await measure(
-		{ type: 'text', fonts: fonts.names, styles: table.list, blocks },
-		asked,
-	);
+	const m: Measured = await measure({ type: 'text', fonts: fonts.names, styles: table.list, blocks }, asked);
 	const rise = styles.map((s) => styleScene(s, fonts).rise ?? 0);
 	// Cells come in the order they were asked; a line break was not asked.
 	const spoken = letters.filter((l) => !/^[\n\r\u2029]/.test(l.text));
@@ -312,7 +320,12 @@ function placedAt(p: TypesetPayload, time: number, missing?: Map<string, Missing
 		const style = letters[i]!.style;
 		const name = `${p.states.indexOf(state)}.${style}:${s}`;
 		const w = p.widths[name];
-		if (w === undefined) missing?.set(name, { name, text: styles[style]!.allCaps ? s.toUpperCase() : s, style: state.drawn[style]! });
+		if (w === undefined)
+			missing?.set(name, {
+				name,
+				text: styles[style]!.allCaps ? s.toUpperCase() : s,
+				style: state.drawn[style]!,
+			});
 		return w ?? 0;
 	});
 	const laid = letters.map((l, i): LaidGlyph => {
