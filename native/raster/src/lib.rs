@@ -2,10 +2,11 @@
 //!
 //! A picture is a pure function of its request: every glyph comes from a font file named in it, hinting and gamma are fixed
 //! here, and nothing reads the clock, the desktop or the GPU. The one exception is a character that none of the named fonts
-//! has: it is drawn with an installed font, and the picture says so (`Drawn::system_fonts`).
+//! has: it is drawn with an installed font, and only when the scene names that font (`fonts::agree`).
 pub mod blur;
 pub mod breaks;
 pub mod cache;
+pub mod caps;
 pub mod draw;
 pub mod fonts;
 pub mod layout;

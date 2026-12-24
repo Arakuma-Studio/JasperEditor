@@ -17,14 +17,29 @@ export type RasterRequest = {
 	payload: RasterPayload;
 };
 
+/** Every font file a payload's pictures may use. */
+export function payloadFonts(p: RasterPayload): string[] {
+	if (p.kind === 'still') return 'fonts' in p.scene ? p.scene.fonts : [];
+	if (p.kind === 'frames') return [...new Set(p.scenes.flatMap((s) => ('fonts' in s ? s.fonts : [])))];
+	return 'fonts' in p ? p.fonts : [];
+}
+
 export type FontId = (name: string) => string | null;
 
 /** `font`: what is in a font file, so a replaced file makes new pictures. */
 export function rasterKey(r: RasterRequest, font: FontId): string {
 	const p = r.payload;
-	const names = p.kind === 'still' ? ('fonts' in p.scene ? p.scene.fonts : []) : 'fonts' in p ? p.fonts : [];
 	return hash128(
-		canonicalJson([RASTER_VERSION, r.width, r.height, r.rect, r.scale, r.frames, p, names.map(font)]),
+		canonicalJson([
+			RASTER_VERSION,
+			r.width,
+			r.height,
+			r.rect,
+			r.scale,
+			r.frames,
+			p,
+			payloadFonts(p).map(font),
+		]),
 	);
 }
 

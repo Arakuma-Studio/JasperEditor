@@ -24,6 +24,9 @@ pub struct TextScene {
     pub fonts: Vec<String>,
     pub styles: Vec<Style>,
     pub blocks: Vec<Block>,
+    /// Fonts of this computer the scene was measured with (`fonts::installed`): drawing with any other is refused.
+    #[serde(default)]
+    pub installed: Vec<String>,
     #[serde(default)]
     pub place: Option<Place>,
     /// A filled box behind everything: `[x, y, width, height]`.
@@ -153,9 +156,24 @@ pub struct Style {
     /// Outline drawn in the fill colour (faux bold), px.
     #[serde(default)]
     pub embolden: f32,
+    #[serde(default)]
+    pub caps: Option<Caps>,
+    /// The size the line is made for, when the letters are drawn smaller.
+    #[serde(skip)]
+    pub strut: Option<f32>,
+    /// Letters made small capitals: shaped apart from their neighbours.
+    #[serde(skip)]
+    pub raised: bool,
     /// Shear of each glyph (faux italic): x moves by this share of the height.
     #[serde(default)]
     pub slant: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Caps {
+    Small,
+    AllSmall,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -192,7 +210,12 @@ pub struct UnitsScene {
     pub fonts: Vec<String>,
     pub styles: Vec<Style>,
     pub units: Vec<Unit>,
+    #[serde(default)]
+    pub installed: Vec<String>,
     pub order: Order,
+    /// How a unit blends with the ones below; shadows do not.
+    #[serde(default)]
+    pub blend: Blend,
     /// Filled boxes over the text (a caret).
     #[serde(default)]
     pub boxes: Vec<BoxFill>,

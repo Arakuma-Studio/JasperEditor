@@ -2,6 +2,13 @@
 export type Rgba = [r: number, g: number, b: number, a: number];
 export type Box4 = [x: number, y: number, width: number, height: number];
 
+/**
+ * Fonts of the computer that draw letters no font of the document has, as `measure` names them (`Noto Sans Arabic
+ * Bold#6f1c…`, what is in the file after the `#`; `#none` = no font has the letter). They are part of the scene, so another
+ * computer's fonts are another picture; with a font the scene does not name it is refused.
+ */
+export type Installed = string[];
+
 export type StyleScene = {
 	/** Indices into the scene's `fonts`, best first; the first one sets the line metrics. */
 	fonts: number[];
@@ -18,6 +25,7 @@ export type StyleScene = {
 	rise?: number;
 	embolden?: number;
 	slant?: number;
+	caps?: 'small' | 'allSmall';
 };
 
 export type Align = 'left' | 'center' | 'right' | 'justify';
@@ -49,6 +57,7 @@ export type TextScene = {
 	fonts: string[];
 	styles: StyleScene[];
 	blocks: BlockScene[];
+	installed?: Installed;
 	/** Where the stack of blocks sits; `anchor` and `items` run from 0 (start) to 1 (end). */
 	place?: { x: number; y: number; width: number; height: number; anchor: number; items: number };
 	background?: FillBox;
@@ -74,12 +83,15 @@ export type UnitsScene = {
 	fonts: string[];
 	styles: StyleScene[];
 	units: UnitScene[];
+	installed?: Installed;
 	/**
 	 * `apart`: every unit has its own shadow and its own passes. The others put the shadow of all units under all of
 	 * them: `perCharacter` paints a unit's strokes and fill before the next unit, `fillsOverStrokes` and
 	 * `strokesOverFills` paint all of one kind first.
 	 */
 	order: 'apart' | 'perCharacter' | 'fillsOverStrokes' | 'strokesOverFills';
+	/** How characters blend with the ones below (CSS names); shadows do not. */
+	blend?: string;
 	boxes?: FillBox[];
 	background?: FillBox;
 };
@@ -136,5 +148,5 @@ export type Measured = {
 		| null
 	)[];
 	metrics: [ascent: number, descent: number][];
-	systemFonts?: boolean;
+	installed?: Installed;
 };

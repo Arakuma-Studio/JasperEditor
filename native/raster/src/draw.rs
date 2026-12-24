@@ -8,7 +8,7 @@ use skia_safe::{
     Color4f, Matrix, Paint, Path, PathBuilder, PathFillType, Point, Rect, TileMode,
 };
 
-fn mode(b: Blend) -> BlendMode {
+pub fn mode(b: Blend) -> BlendMode {
     match b {
         Blend::Normal => BlendMode::SrcOver,
         Blend::Multiply => BlendMode::Multiply,
