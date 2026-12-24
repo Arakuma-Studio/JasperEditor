@@ -1,5 +1,6 @@
 // A plain WebGL2 executor of the frame-program contract for tests: every rule of packages/frame-program/src/contract.ts,
-// nothing kept between frames. `runFrames(range, pictures)` returns the finished pictures over black, rows from the top.
+// nothing kept between frames. `runFrames(range, pictures)` returns the finished pictures over black, rows from the
+// top; with `alpha`, premultiplied by their own alpha.
 import {
 	type DrawRecord,
 	decodeRange,
@@ -377,7 +378,7 @@ class Executor {
 		this.made.push(to);
 	}
 
-	frame(f: FrameRecord): Uint8Array {
+	frame(f: FrameRecord, alpha: boolean): Uint8Array {
 		const { gl } = this;
 		const { width, height } = this.range.header;
 		const out = new Uint8Array(width * height * 4);
@@ -398,7 +399,7 @@ class Executor {
 			if (o.w === 1) for (let i = 4; i < out.length; i++) out[i] = out[i % 4]!;
 			gl.deleteFramebuffer(fbo);
 		}
-		for (let i = 3; i < out.length; i += 4) out[i] = 255;
+		if (!alpha) for (let i = 3; i < out.length; i += 4) out[i] = 255;
 		for (const t of this.made) {
 			gl.deleteTexture(t.t);
 			gl.deleteFramebuffer(t.fbo!);
@@ -417,14 +418,14 @@ const base64 = (px: Uint8Array) => {
 };
 
 declare global {
-	var runFrames: (range: string, pictures: Pictures) => string[];
+	var runFrames: (range: string, pictures: Pictures, alpha?: boolean) => string[];
 }
-globalThis.runFrames = (bytes, pictures) => {
+globalThis.runFrames = (bytes, pictures, alpha = false) => {
 	const range = decodeRange(bytesOf(bytes));
 	const x = new Executor(range, pictures);
 	let last = '';
 	const out = range.frames.map((f) => {
-		if (!f.same) last = base64(x.frame(f));
+		if (!f.same) last = base64(x.frame(f, alpha));
 		return last;
 	});
 	x.gl.getExtension('WEBGL_lose_context')?.loseContext();
