@@ -505,8 +505,8 @@ export class DerivativeService {
 			r.kind === 'video'
 				? await this.sparseSprite(src, interval, expected, { signal: ctx.signal, onSpawn: ctx.trackChild })
 				: null;
-		// without the frames nothing refers to, a tile is at most one run of B-frames (≈ 3 frames) early; when the last
-		// frame goes, its tile is filled from the one before
+		// without the frames nothing refers to, a tile is at most one run of B-frames (≈ 3 frames) early. The last frame
+		// decoded is held to the last tile: fps drops a frame shorter than half a tile (all of a short clip with one keyframe)
 		const codec = r.probe.streams.find((s) => s.type === 'video')?.codec;
 		const refsOnly = !sparse && (codec === 'h264' || codec === 'hevc');
 		await this.deps.ff.run(
@@ -516,7 +516,7 @@ export class DerivativeService {
 				src,
 				'-an',
 				'-vf',
-				`fps=${(1 / interval).toFixed(6)}${refsOnly ? ',tpad=stop=1:stop_mode=clone' : ''},scale=${SPRITE_TILE_WIDTH}:${tileHeight},tile=${SPRITE_COLUMNS}x${rows}`,
+				`tpad=stop=-1:stop_mode=clone,fps=${(1 / interval).toFixed(6)},trim=end_frame=${expected},scale=${SPRITE_TILE_WIDTH}:${tileHeight},tile=${SPRITE_COLUMNS}x${rows}`,
 				'-q:v',
 				'4',
 				'-threads',

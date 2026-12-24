@@ -164,6 +164,21 @@ describe('derivatives (ARCHITECTURE §9.4, S04:TH-002, WF-001)', () => {
 		expect(loudest).toBeLessThanOrEqual(1);
 	}, 90_000);
 
+	it('a clip shorter than a thumbnail interval with a single keyframe has its filmstrip', async () => {
+		const src = join(tempAppdir('jasper-src-'), 'short.mp4');
+		const made = spawnSync('ffmpeg', [
+			...['-v', 'error', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=60', '-frames:v', '35'],
+			...['-c:v', 'mpeg4', '-g', '600', '-sc_threshold', '1000000000', src],
+		]);
+		expect(made.status, made.stderr.toString()).toBe(0);
+		const m = await register(app, src);
+		const { queue, registry, derivatives } = coreServices(app);
+		const [job] = queue.list({ kind: 'sprite' }).filter((j) => j.assetId === m.mediaKey);
+		expect(await queue.wait(job!.id)).toMatchObject({ state: 'succeeded' });
+		const paths = derivatives.paths(registry.get(m.mediaKey)!.fingerprint, 'sprite');
+		expect(SpriteIndexSchema.parse(JSON.parse(readFileSync(paths.main, 'utf8'))).tiles).toHaveLength(1);
+	});
+
 	it('forces a 720p proxy for a non-browser-playable source', async () => {
 		const dir = tempAppdir('jasper-src-');
 		const src = join(dir, 'legacy.avi');
