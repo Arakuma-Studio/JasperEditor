@@ -66,37 +66,36 @@ function pack(png, width, height) {
 				if (a !== 0) prev32[x] = ((a & 0x7f7f7f7f) + (b & 0x7f7f7f7f)) ^ ((a ^ b) & 0x80808080);
 			}
 		} else {
-			// (prev is the row above until the end of the loop)
-			for (let i = 0; i < stride; i++) {
-				const left = i >= bpp ? row[i - bpp] : 0, up = prev[i], corner = i >= bpp ? prev[i - bpp] : 0;
-				if (filter === 1) row[i] += left;
-				else if (filter === 2) row[i] += up;
-				else if (filter === 3) row[i] += (left + up) >> 1;
-				else if (filter === 4) {
-					const p = left + up - corner;
-					const pa = Math.abs(p - left), pb = Math.abs(p - up), pc = Math.abs(p - corner);
-					row[i] += pa <= pb && pa <= pc ? left : pb <= pc ? up : corner;
-				} else if (filter !== 0) throw new Error('unexpected PNG filter');
-			}
+			// (prev is the row above until the end; one loop per filter: a test per byte costs more than the filter)
+			if (filter === 1) for (let i = bpp; i < stride; i++) row[i] += row[i - bpp];
+			else if (filter === 2) for (let i = 0; i < stride; i++) row[i] += prev[i];
+			else if (filter === 3) for (let i = 0; i < stride; i++) row[i] += ((i < bpp ? 0 : row[i - bpp]) + prev[i]) >> 1;
+			else if (filter === 4) for (let i = 0; i < stride; i++) {
+				const left = i < bpp ? 0 : row[i - bpp], up = prev[i], corner = i < bpp ? 0 : prev[i - bpp];
+				const p = left + up - corner;
+				const pa = Math.abs(p - left), pb = Math.abs(p - up), pc = Math.abs(p - corner);
+				row[i] += pa <= pb && pa <= pc ? left : pb <= pc ? up : corner;
+			} else if (filter !== 0) throw new Error('unexpected PNG filter');
 			prev.set(row.subarray(0, stride));
 		}
 		const o = y * w;
+		if (bpp === 3) {
+			for (let x = 0, i = 0; x < w; x++, i += 3) out[o + x] = 0xff000000 | (prev[i + 2] << 16) | (prev[i + 1] << 8) | prev[i];
+			continue;
+		}
 		let painted = false;
 		for (let x = 0; x < w; x++) {
-			let v;
-			if (bpp === 4) {
-				v = prev32[x];
-				const a = v >>> 24;
-				if (a === 0) continue;
-				if (a !== 255) {
-					let t = (v & 255) * a + 128;
-					const r = (t + (t >> 8)) >> 8;
-					t = ((v >> 8) & 255) * a + 128;
-					const g = (t + (t >> 8)) >> 8;
-					t = ((v >> 16) & 255) * a + 128;
-					v = (a << 24) | (((t + (t >> 8)) >> 8) << 16) | (g << 8) | r;
-				}
-			} else v = 0xff000000 | (prev[x * 3 + 2] << 16) | (prev[x * 3 + 1] << 8) | prev[x * 3];
+			let v = prev32[x];
+			const a = v >>> 24;
+			if (a === 0) continue;
+			if (a !== 255) {
+				let t = (v & 255) * a + 128;
+				const r = (t + (t >> 8)) >> 8;
+				t = ((v >> 8) & 255) * a + 128;
+				const g = (t + (t >> 8)) >> 8;
+				t = ((v >> 16) & 255) * a + 128;
+				v = (a << 24) | (((t + (t >> 8)) >> 8) << 16) | (g << 8) | r;
+			}
 			out[o + x] = v;
 			painted = true;
 			if (x < x0) x0 = x;
@@ -104,6 +103,8 @@ function pack(png, width, height) {
 		}
 		if (painted) { if (y0 < 0) y0 = y; y1 = y; }
 	}
+	// (a picture without an alpha channel is opaque everywhere)
+	if (bpp === 3) x0 = y0 = 0, x1 = w - 1, y1 = h - 1;
 	if (y0 < 0) return { x: 0, y: 0, w: 0, h: 0, codec: 0, data: new Uint8Array(0) };
 	const cw = x1 - x0 + 1, ch = y1 - y0 + 1;
 	const bytes = Buffer.from(out.buffer);
