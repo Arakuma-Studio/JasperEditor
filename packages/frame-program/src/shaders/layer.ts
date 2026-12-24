@@ -10,7 +10,8 @@ out vec4 fragColor;
 
 /**
  * A layer's picture on the frame: frame px → picture px (projective), edge coverage, opacity, over the colour `u_under`
- * (premultiplied; none where the pass blends onto the stack). The formulas of the compositor (`planComposite`).
+ * (premultiplied; none where the pass blends onto the stack), inside `u_clip` (x0, y0, x1, y1 of the target). The
+ * formulas of the compositor (`planComposite`).
  */
 export const PLACE_FS = `${PRE}uniform sampler2D u_in;
 uniform vec2 u_compSize;
@@ -18,17 +19,20 @@ uniform mat3 u_place;
 uniform vec2 u_placeSize;
 uniform float u_placeOpacity;
 uniform vec4 u_under;
+uniform vec4 u_clip;
 void main() {
-  vec3 q = u_place * vec3(v_uv * u_compSize, 1.0);
+  vec2 p = v_uv * u_compSize;
+  vec3 q = u_place * vec3(p, 1.0);
   float w = abs(q.z) < 1e-6 ? 1e-6 : q.z;
   vec2 c = q.xy / w;
   vec2 fw = max(fwidth(c), vec2(1e-6));
   vec2 e = min(c, u_placeSize - c) / fw;
   float cov = q.z > 1e-6 ? clamp(min(e.x, e.y) + 0.5, 0.0, 1.0) : 0.0;
+  vec2 k = clamp(p - u_clip.xy + 0.5, 0.0, 1.0) * clamp(u_clip.zw - p + 0.5, 0.0, 1.0);
   // A pixel-aligned layer reads texel centres exactly.
   vec2 snap = floor(c) + 0.5;
   vec2 cc = mix(c, snap, step(abs(c - snap), vec2(1e-3)));
-  vec4 s = texture(u_in, cc / u_placeSize) * (cov * u_placeOpacity);
+  vec4 s = texture(u_in, cc / u_placeSize) * (cov * k.x * k.y * u_placeOpacity);
   fragColor = s + u_under * (1.0 - s.a);
 }
 `;
