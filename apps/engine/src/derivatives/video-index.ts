@@ -1,4 +1,4 @@
-// Frame times and keyframes of a video without decoding it.
+// Frame times and keyframes of a video without decoding it, and what a filmstrip has to decode of it.
 
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { readMp4VideoIndex } from '../tools/mp4-index.ts';
@@ -45,4 +45,41 @@ export function keyframeTimes(index: VideoIndex): number[] {
 	const out: number[] = [];
 	for (let i = 0; i < index.times.length; i++) if (index.key[i]) out.push(Number(index.times[i]!.toFixed(6)));
 	return out.sort((a, b) => a - b);
+}
+
+/** Keyframes may lie this many tile intervals apart and still stand for every tile. */
+const KEY_GAP_TILES = 1.1;
+
+/** The newest FFmpeg feature a sparse decode uses: `-bsf` on an input (FFmpeg 7.1). */
+export function takesInputBsf(ffmpegVersion: string | null): boolean {
+	const m = /^n?(\d+)\.(\d+)/.exec(ffmpegVersion ?? '');
+	return !!m && (Number(m[1]) > 7 || (Number(m[1]) === 7 && Number(m[2]) >= 1));
+}
+
+/**
+ * Input options that make FFmpeg decode only the frames a filmstrip of one tile per `interval` seconds shows. Tile `i`
+ * shows the last frame before `(i + ½)·interval`:
+ * - intra-only video: exactly those frames are decoded (the packets of the others are dropped before the decoder);
+ * - keyframes no further apart than about a tile: the last keyframe before that time;
+ * - anything else: null, every frame has to be decoded.
+ */
+export function sparseDecode(
+	index: VideoIndex,
+	interval: number,
+	tiles: number,
+	inputBsf: boolean,
+): string[] | null {
+	const rate = Number((1 / interval).toFixed(6));
+	const tileOf = (t: number) => Math.round(t * rate);
+	if (index.allKey) {
+		if (!inputBsf || index.times[0] !== 0 || index.times.length < tiles * 2) return null;
+		const tile = (t: string) => `round((${t})*tb*${rate.toFixed(6)})`;
+		// kept: the first frame and the last one of every tile
+		const drop = `not(eq(n,0))*eq(${tile('pts-startpts')},${tile('pts-startpts+d')})`;
+		return ['-bsf:v', `noise=drop='${drop}'`];
+	}
+	const keys = keyframeTimes(index);
+	if (keys.length === 0 || keys.length === index.times.length || tileOf(keys[0]!) !== 0) return null;
+	for (let i = 1; i < keys.length; i++) if (keys[i]! - keys[i - 1]! > interval * KEY_GAP_TILES) return null;
+	return tileOf(keys[keys.length - 1]!) >= tiles - 1 ? ['-discard:v', 'nokey'] : null;
 }

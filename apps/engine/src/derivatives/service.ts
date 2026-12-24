@@ -22,11 +22,11 @@ import { alphaDecoder } from '../media/alpha.ts';
 import { fingerprintHex } from '../media/fingerprint.ts';
 import type { MediaRecord, MediaRegistry } from '../media/registry.ts';
 import { audioEncodeArgs, type EncoderService, videoEncodeArgs } from '../tools/encoders.ts';
-import { type Ffmpeg, sec } from '../tools/ffmpeg.ts';
+import { type Ffmpeg, sec, selfCheck } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, exists } from '../tools/fs.ts';
 import type { SpawnOptions } from '../tools/process.ts';
 import { PEAKS_PER_SECOND, PEAKS_SAMPLE_RATE, planarBytes, reducePeaksFromChild } from './peaks.ts';
-import { keyframeTimes, videoIndex } from './video-index.ts';
+import { keyframeTimes, sparseDecode, takesInputBsf, videoIndex } from './video-index.ts';
 
 /** Generator versions: bumping one invalidates only that artifact kind (S04:CA-002). */
 const GENERATOR_VERSIONS: Record<DerivativeKind, number> = {
@@ -432,6 +432,14 @@ export class DerivativeService {
 		await rename(tmp, p.main);
 	}
 
+	/** The frames a filmstrip shows, when they can be decoded without the others (null: decode everything). */
+	private async sparseSprite(src: string, interval: number, tiles: number, opts: SpawnOptions) {
+		const index = await videoIndex(this.deps.ff, src, opts);
+		if (!index) return null;
+		const version = index.allKey ? (await selfCheck(this.deps.ff.bins)).ffmpegVersion : null;
+		return sparseDecode(index, interval, tiles, takesInputBsf(version));
+	}
+
 	private async sprite(ctx: JobContext, r: MediaRecord, src: string, p: ArtifactPaths): Promise<void> {
 		const dur = r.durationSec ?? 0;
 		const interval = r.kind === 'animated-image' ? Math.max(dur / 20, 0.05) : Math.max(1, dur / 200); // S04:TH-002/004
@@ -442,13 +450,22 @@ export class DerivativeService {
 		const tmpDir = `${p.dir}.${Date.now().toString(36)}.partial`;
 		ctx.addPartial(tmpDir);
 		await mkdir(tmpDir, { recursive: true });
+		const sparse =
+			r.kind === 'video'
+				? await this.sparseSprite(src, interval, expected, { signal: ctx.signal, onSpawn: ctx.trackChild })
+				: null;
+		// without the frames nothing refers to, a tile is at most one run of B-frames (≈ 3 frames) early; when the last
+		// frame goes, its tile is filled from the one before
+		const codec = r.probe.streams.find((s) => s.type === 'video')?.codec;
+		const refsOnly = !sparse && (codec === 'h264' || codec === 'hevc');
 		await this.deps.ff.run(
 			[
+				...(sparse ?? (refsOnly ? ['-skip_frame:v', 'noref'] : [])),
 				'-i',
 				src,
 				'-an',
 				'-vf',
-				`fps=${(1 / interval).toFixed(6)},scale=${SPRITE_TILE_WIDTH}:${tileHeight},tile=${SPRITE_COLUMNS}x${rows}`,
+				`fps=${(1 / interval).toFixed(6)}${refsOnly ? ',tpad=stop=1:stop_mode=clone' : ''},scale=${SPRITE_TILE_WIDTH}:${tileHeight},tile=${SPRITE_COLUMNS}x${rows}`,
 				'-q:v',
 				'4',
 				'-threads',
@@ -462,6 +479,7 @@ export class DerivativeService {
 			{
 				signal: ctx.signal,
 				onSpawn: ctx.trackChild,
+				nice: 10,
 				onProgress: (pr) => dur > 0 && ctx.progress(pr.outTimeUs / 1e6 / dur),
 			},
 		);

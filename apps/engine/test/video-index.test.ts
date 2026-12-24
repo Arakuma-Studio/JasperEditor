@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import fc from 'fast-check';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { keyframeTimes, videoIndex } from '../src/derivatives/video-index.ts';
+import { keyframeTimes, sparseDecode, type VideoIndex, videoIndex } from '../src/derivatives/video-index.ts';
 import { Ffmpeg } from '../src/tools/ffmpeg.ts';
 import { readMp4VideoIndex } from '../src/tools/mp4-index.ts';
 import { TEST_FFMPEG, TEST_FFPROBE } from './fixtures.ts';
@@ -91,5 +91,24 @@ describe('keyframes without decoding', () => {
 			const decoded = probe(f, '-skip_frame', 'nokey', '-show_entries', 'frame=pts_time');
 			expect(keyframeTimes((await videoIndex(ff, f))!)).toEqual(decoded.map(([t]) => Number(t)));
 		}
+	});
+});
+
+describe('sparse filmstrip decode', () => {
+	const index = (seconds: number, gop: number): VideoIndex => {
+		const times = Array.from({ length: seconds * 30 }, (_, i) => i / 30);
+		return { times, key: times.map((_, i) => (i % gop === 0 ? 1 : 0)), allKey: gop === 1 };
+	};
+
+	it('decodes keyframes only when they are as dense as the tiles', () => {
+		expect(sparseDecode(index(600, 60), 3, 200, true)).toEqual(['-discard:v', 'nokey']);
+		expect(sparseDecode(index(600, 240), 3, 200, true)).toBeNull();
+		// the last keyframe (40 s) is too early for the last tile (≥ 49.5 s)
+		expect(sparseDecode(index(60, 400), 11, 6, true)).toBeNull();
+	});
+
+	it('drops the unseen frames of intra-only video only where FFmpeg can', () => {
+		expect(sparseDecode(index(10, 1), 1, 10, true)?.[0]).toBe('-bsf:v');
+		expect(sparseDecode(index(10, 1), 1, 10, false)).toBeNull();
 	});
 });
