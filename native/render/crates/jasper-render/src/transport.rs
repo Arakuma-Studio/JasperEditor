@@ -355,11 +355,17 @@ pub struct Reader<R> {
     input: R,
     /// The SETUP chunk.
     pub setup: Option<Vec<u8>>,
+    /// Accept frames that leave others out (single pictures).
+    pub sparse: bool,
+    /// Draw what can be drawn instead of refusing a frame (development only); the reasons go to `refused`.
+    pub lenient: bool,
+    pub refused: Vec<String>,
     /// Pictures that arrived since they were last taken.
     pub baked: Vec<Baked>,
     pub header: Header,
     pub tables: Tables,
     frames: u32,
+    last: Option<i32>,
     done: bool,
 }
 
@@ -408,7 +414,7 @@ impl<R: Read> Reader<R> {
         if !size_ok(header.width, header.height) || header.fps.num == 0 || header.fps.den == 0 || header.end < header.start {
             return Err(bad("size, frame rate or frames out of range"));
         }
-        Ok(Self { input, setup, baked: vec![], header, tables: Tables::default(), frames: 0, done: false })
+        Ok(Self { input, setup, sparse: false, lenient: false, refused: vec![], last: None, baked: vec![], header, tables: Tables::default(), frames: 0, done: false })
     }
 
     /// The next frame, with every table entry it uses already in `tables`; `None` after the last one.
@@ -435,7 +441,7 @@ impl<R: Read> Reader<R> {
                     self.baked.push(Baked { bake, index, rgba: w.0.into() });
                 }
                 5 => {
-                    if Words(&data).u()? != self.frames || i64::from(self.header.start) + i64::from(self.frames) != i64::from(self.header.end) {
+                    if Words(&data).u()? != self.frames || !self.sparse && i64::from(self.header.start) + i64::from(self.frames) != i64::from(self.header.end) {
                         return Err(bad("missing frames"));
                     }
                     self.done = true;
@@ -515,7 +521,8 @@ impl<R: Read> Reader<R> {
         let mut w = Words(data);
         let (frame, flags, output) = (w.i()?, w.u()?, w.i()?);
         let (ns, np, nr) = (w.count(5)?, w.count(12)?, w.count(1)?);
-        if i64::from(frame) != i64::from(self.header.start) + i64::from(self.frames) || frame >= self.header.end {
+        let due = self.last.map_or(self.header.start, |l| l.saturating_add(1));
+        if frame < due || frame > due && !self.sparse || frame >= self.header.end {
             return Err(bad(format!("frame {frame} is out of order")));
         }
         let same = flags & 1 != 0;
@@ -581,8 +588,13 @@ impl<R: Read> Reader<R> {
             passes.push(Pass { shape, width, height, region: [x, y, rw, rh], base, draw, key, inputs, values });
         }
         if nr > 0 {
-            let r = t.refusals.get(w.u()? as usize).ok_or_else(|| bad("unknown refusal"))?;
-            return Err(Error::new("E_UNSUPPORTED", format!("frame {frame} needs {}, which the renderer cannot draw", r.feature)).detail(format!("{} (clip {})", r.detail, r.clip_id.as_deref().unwrap_or("-"))));
+            let list = (0..nr).map(|_| t.refusals.get(w.u()? as usize).ok_or_else(|| bad("unknown refusal"))).collect::<Result<Vec<_>>>()?;
+            let r = list[0];
+            if self.lenient {
+                self.refused.extend(list.iter().map(|r| format!("frame {frame}: {} ({})", r.feature, r.detail)));
+            } else {
+                return Err(Error::new("E_UNSUPPORTED", format!("frame {frame} needs {}, which the renderer cannot draw", r.feature)).detail(format!("{} (clip {})", r.detail, r.clip_id.as_deref().unwrap_or("-"))));
+            }
         }
         if !w.0.is_empty() {
             return Err(bad(format!("frame {frame} is longer than its counts")));
@@ -590,6 +602,7 @@ impl<R: Read> Reader<R> {
         // A repeated frame keeps the reference of the frame it repeats, which means nothing here.
         let output = if same { Ref::Empty } else { reference(output, np, ns)? };
         self.frames += 1;
+        self.last = Some(frame);
         Ok(Frame { frame, same, sources, passes, output })
     }
 }

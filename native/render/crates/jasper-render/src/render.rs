@@ -20,6 +20,14 @@ out vec4 o;
 void main() { o = vec4(texture(u_source, v_uv).rgb, 1.0); }
 ";
 
+/// The output as it is over black, for pictures instead of video.
+const FLAT: &str = "#version 300 es
+precision highp float;
+uniform highp sampler2D u_rgb;
+out vec4 o;
+void main() { o = vec4(texelFetch(u_rgb, ivec2(gl_FragCoord.xy), 0).rgb, 1.0); }
+";
+
 /// Texture memory for passes and video pictures, and for pictures that stay (stills, text).
 const TEXTURE_LIMIT: u64 = 5 << 30;
 const STATIC_LIMIT: u64 = 2 << 30;
@@ -44,6 +52,8 @@ pub enum Picture {
     Raw(Arc<[u8]>),
     /// The tables hold everything (`solid`, `texels`, `lut3d`), or no drawn pass reads it.
     None,
+    /// A picture that never came, drawn as nothing (development only).
+    Absent,
 }
 
 /// Table entries that arrived with a frame.
@@ -126,6 +136,8 @@ pub struct Renderer {
     pbo: Option<(u32, usize)>,
     pub cx: Context,
     size: (u32, u32),
+    /// Finished frames are RGBA for main memory instead of NV12 for an encoder.
+    rgba: bool,
     clock: u64,
 }
 
@@ -144,7 +156,7 @@ fn fits(kind: UniformType, u: Uniform) -> bool {
 }
 
 impl Renderer {
-    pub fn new(cx: Context, cuda: Option<&Arc<Cuda>>, size: (u32, u32)) -> Result<Self> {
+    pub fn new(cx: Context, cuda: Option<&Arc<Cuda>>, size: (u32, u32), rgba: bool) -> Result<Self> {
         let interop = match cuda {
             Some(c) => Some(Interop { cuda: c.clone(), stream: c.stream()? }),
             None => None,
@@ -204,6 +216,7 @@ impl Renderer {
             pbo: None,
             cx,
             size,
+            rgba,
             clock: 0,
         })
     }
@@ -541,6 +554,9 @@ impl Renderer {
             let t = self.videos.iter().find(|v| v.1 == u.source && Arc::ptr_eq(&v.0, f)).ok_or_else(|| Error::new("E_INTERNAL", "a video picture is gone"))?.2;
             return Ok((t.tex, Some(t)));
         }
+        if matches!(p, Picture::Absent) {
+            return Ok((self.dummy[0], None));
+        }
         self.fixed(u.source, u.index, p)
     }
 
@@ -760,7 +776,7 @@ impl Renderer {
         let list: Vec<&Job> = jobs.iter().flatten().collect();
         self.bring_in(&list)?;
         let t1 = Instant::now();
-        let to_nv12 = self.programs.get(&self.cx, yuv::FROM_RGB, None)?;
+        let finish = self.programs.get(&self.cx, if self.rgba { FLAT } else { yuv::FROM_RGB }, None)?;
         // The picture before this batch, in case it begins with a repetition.
         if let Some(&last) = self.shown.last() {
             self.outputs.swap(0, last);
@@ -779,9 +795,13 @@ impl Renderer {
             })?;
             at = if i == 0 { 0 } else { at + 1 };
             if self.outputs.len() <= at {
-                self.outputs.push(Self::shared(&self.cx, self.interop.as_ref(), self.size.0, self.size.1, Format::R8, true)?);
+                self.outputs.push(if self.rgba {
+                    Shared { res: None, tex: Target::new(&self.cx, self.size.0, self.size.1, Format::Rgba8, false)? }
+                } else {
+                    Self::shared(&self.cx, self.interop.as_ref(), self.size.0, self.size.1, Format::R8, true)?
+                });
             }
-            self.quick(to_nv12, &self.outputs[at].tex, rgb.tex, |p| p.set(&self.cx.gl, "u_size", &[self.size.0 as f32, self.size.1 as f32]))?;
+            self.quick(finish, &self.outputs[at].tex, rgb.tex, |p| p.set(&self.cx.gl, "u_size", &[self.size.0 as f32, self.size.1 as f32]))?;
             self.shown.push(at);
             if owned {
                 self.targets.give(rgb);
@@ -817,6 +837,10 @@ impl Renderer {
         })
     }
 
+    pub fn size(&self) -> (u32, u32) {
+        self.size
+    }
+
     /// Waits until everything drawn so far is done.
     pub fn wait_idle(&self) {
         // SAFETY: no arguments.
@@ -825,7 +849,7 @@ impl Renderer {
 
     /// Reads picture `i` of the last batch into main memory (machines without NVENC).
     pub fn read_back(&mut self, i: usize, out: &mut Vec<u8>) -> Result<()> {
-        let (w, h) = (self.size.0 as usize, self.size.1 as usize * 3 / 2);
+        let (w, h) = (self.size.0 as usize, if self.rgba { self.size.1 as usize } else { self.size.1 as usize * 3 / 2 });
         let gl = &self.cx.gl;
         // SAFETY: the pixel buffer holds w*h bytes (RED) or w*h*4 (RGBA); the mapping is copied before unmapping.
         unsafe {
@@ -853,7 +877,7 @@ impl Renderer {
             }
             let src = std::slice::from_raw_parts(p, w * h * n);
             out.clear();
-            if n == 1 { out.extend_from_slice(src) } else { out.extend(src.iter().step_by(4)) }
+            if n == 1 || self.rgba { out.extend_from_slice(src) } else { out.extend(src.iter().step_by(4)) }
             (gl.UnmapBuffer)(PIXEL_PACK_BUFFER);
             (gl.BindBuffer)(PIXEL_PACK_BUFFER, 0);
         }
