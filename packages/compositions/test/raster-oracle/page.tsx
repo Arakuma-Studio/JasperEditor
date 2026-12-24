@@ -1,9 +1,10 @@
 // Browser page of the raster oracle (`apps/engine/test/raster/chrome.ts`): draws one clip with the product's own layer
 // component on nothing, its layer box at (margin, margin), and measures where each character went.
-import { layerComponentFor, type LayerProps, loadFontFace } from '../../src/index.ts';
+
 import { Thumbnail } from '@remotion/player';
 import { useLayoutEffect } from 'react';
 import { createRoot } from 'react-dom/client';
+import { type LayerProps, layerComponentFor, loadFontFace } from '../../src/index.ts';
 
 /** `OracleCase` of `apps/engine/test/raster/chrome.ts`. */
 type OracleCase = {
@@ -19,7 +20,14 @@ const root = createRoot(document.getElementById('root')!);
 function Layer({ c, margin, ready }: { c: OracleCase; margin: number; ready: () => void }) {
 	const box = c.clip.intrinsicBox;
 	const layer = {
-		clip: { effects: [], blendMode: 'normal', start: 0, sourceIn: 0, speed: { rate: 1, reverse: false }, ...(c.clip as object) },
+		clip: {
+			effects: [],
+			blendMode: 'normal',
+			start: 0,
+			sourceIn: 0,
+			speed: { rate: 1, reverse: false },
+			...(c.clip as object),
+		},
 		props: {
 			transform: null,
 			opacity: 100,
