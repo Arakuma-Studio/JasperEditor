@@ -268,6 +268,14 @@ export type PlannedExport = {
 	 * renders masters at it and aligns rectangles to whole output pixels). Absent = the sequence size.
 	 */
 	composite?: import('./output-size.ts').CompositeSizePlan;
+	/**
+	 * segment-cache.ts: the native composite writes these ranges, each a file of its own, instead of one output; `done`
+	 * is awaited when one is complete and takes it off the list (a render that starts over goes on with the rest).
+	 */
+	pieces?: {
+		list: import('./range-renderer.ts').RangeOutput[];
+		done(piece: import('./range-renderer.ts').RangeOutput, exact: boolean): Promise<void>;
+	};
 	/** gaps (`draftUseProxies`): media rendered from their attached proxies (draft exports only). */
 	draftProxies?: string[];
 	/**

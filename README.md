@@ -1223,6 +1223,10 @@ graphics)** and lists one graphics group per baked layer.
   export on a laptop). `JASPER_EXPORT_TRACK_STREAMS=0` draws one input per layer instead, and
   `JASPER_EXPORT_COVER_BASE=0` blends full-frame opaque video over the background instead of using it as the base
   for its frames (diagnostics).
+- A native export of 10 s or more keeps its encoded picture in **chunks of 2–10 s** (`cache/export-segments`, 14 days,
+  10 GB; ProRes and H.264/H.265/VP9 alike) and copies those that did not change into the next export:
+  `JASPER_EXPORT_SEGMENT_CACHE` (`0` = render everything, `<min>-<max>` = chunk lengths in seconds). Details and what
+  is not cached: [docs/wp-notes/export-segment-cache.md](docs/wp-notes/export-segment-cache.md).
 - A long native export renders its picture in **parallel segments** (each with only the layers it shows, joined by
   stream copy with the sound): `JASPER_EXPORT_SEGMENTS` (`auto`, a number, `1` = one graph),
   `JASPER_EXPORT_SEGMENT_MIN_SEC` (20), `JASPER_EXPORT_HW_SESSIONS` (hardware encoder sessions, 4),

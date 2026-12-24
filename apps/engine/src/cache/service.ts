@@ -183,6 +183,11 @@ export class CacheService {
 		this.settingsStore = new CacheSettingsStore(join(o.paths.engineDir, 'cache.json'));
 	}
 
+	/** `<appdir>/cache`. */
+	get cacheDir(): string {
+		return this.o.paths.cacheDir;
+	}
+
 	/** Loads the index, measures the automatic budget, starts the automatic passes (CA-015). */
 	start(): Promise<void> {
 		this.started ??= this.doStart();
@@ -441,7 +446,8 @@ export class CacheService {
 	}
 
 	private kindBudget(kind: CacheKind, s: CacheSettings): number | null {
-		return s.kinds[kind]?.maxBytes ?? null;
+		const o = s.kinds[kind]?.maxBytes;
+		return o !== undefined ? o : (KIND_DEF.get(kind)?.defaultMaxBytes ?? null);
 	}
 
 	/** Effective total budget (the automatic one when not set). */
@@ -564,7 +570,9 @@ export class CacheService {
 
 	/** Records what a holder (an export/still job) pins as the scope's ref set. */
 	commitHolderRefs(holder: string, scope: string, projectId: string): void {
-		this.setRefs(scope, projectId, [...(this.held.get(holder) ?? [])]);
+		// (export segments are only a shortcut: their size limit holds whatever the last export used)
+		const ids = [...(this.held.get(holder) ?? [])].filter((id) => !id.startsWith('export-segments:'));
+		this.setRefs(scope, projectId, ids);
 	}
 
 	private async projectsInfo(): Promise<ProjectsInfo> {

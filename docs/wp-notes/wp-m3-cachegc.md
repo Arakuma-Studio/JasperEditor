@@ -14,6 +14,7 @@ Every engine cache under the appdir, and how it was cleaned:
 | `cache/luts/*.cube` | colour extension (~1 MB per keyframed state) | none |
 | `cache/warp/*.mov` | warp stage (tracking / keyframed Motion) | none |
 | `cache/layers/<key>/` | layer bake | own 14-day pass, ignores projects |
+| `cache/export-segments/<key>/` | encoded picture chunks of exports ([note](export-segment-cache.md)) | 14 days, 10 GB, least recently used first; never referenced by projects |
 | `mg/<key>/` | composition pre-renders (mg-bundles), fframes renders (M1 mg) | own 14-day pass for compositions only; fframes none |
 | `mg/posters/<bundleHash>/` | Motion Templates posters | none |
 | `renders/<jobId>/output.*` | every export **and every still / `render_frame`** | none (the real trailer appdir: 18 GB in 48 dirs) |

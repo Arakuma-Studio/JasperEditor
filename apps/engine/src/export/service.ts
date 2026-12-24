@@ -41,12 +41,15 @@ import {
 } from '@jasper/api';
 import {
 	buildRenderSnapshot,
+	canonicalJson,
 	clipContentTime,
 	copyableRuns,
 	type MediaHandle,
 	makeEnvelope,
 	mediaDecodeHints,
 	type ProjectDocument,
+	previewSegments,
+	previewSnapshot,
 	type RenderSnapshot,
 	type RenderVisualClip,
 	resolveLayerProps,
@@ -73,7 +76,8 @@ import type { FontCatalogService } from '../fonts/catalog.ts';
 import { variantHasAlpha } from '../imports/variants.ts';
 import type { JobQueue } from '../jobs/queue.ts';
 import { type JobContext, JobError } from '../jobs/types.ts';
-import type { MediaRegistry } from '../media/registry.ts';
+import { FileHashCache } from '../layer-bake/key.ts';
+import { fileMatches, type MediaRegistry } from '../media/registry.ts';
 import { assertLgplFilters } from '../processing/proc/filters.ts';
 import { engineTemplateAssets } from '../remote-assets/plan.ts';
 import { appendEncoderArgs, planRemotionExport } from '../remotion/export-plan.ts';
@@ -154,11 +158,28 @@ import {
 	type PlannedExport,
 	planExport,
 } from './planner.ts';
+import {
+	engineCodeId,
+	type RangeOutput,
+	type RangeRenderer,
+	snapshotOfRanges,
+	toolId,
+} from './range-renderer.ts';
 import { joinedRanges, joinPlans, joinRefusal, overlapRefusal } from './ranges.ts';
 import { spanRuns } from './routing.ts';
 import { ExportRunReport } from './run-report.ts';
 import {
+	type CachedSegment,
+	type ChunkKeyInput,
+	chunkKey,
+	exportChunks,
+	type SegmentCachePolicy,
+	SegmentStore,
+	segmentCachePolicyFromEnv,
+} from './segment-cache.ts';
+import {
 	joinsByCopy,
+	placeSegments,
 	planPictureSegments,
 	type SegmentMemory,
 	type SegmentPlan,
@@ -1694,15 +1715,23 @@ export class ExportService {
 		ctx.progress(bakeBar, { stage: 'Planning layers' });
 		// Parallel picture segments (segments.ts): each an export of its own sub-range, picture only, joined below.
 		const snap = planned.snapshot;
-		const segPlan: SegmentPlan = still
-			? { segments: [{ start: snap.range.start, end: snap.range.end }], concurrency: 1, peakBytes: 0 }
-			: planPictureSegments({
-					snapshot: snap,
+		const pieces = planned.pieces ? { done: planned.pieces.done, list: [...planned.pieces.list] } : null;
+		const segPlan: SegmentPlan = pieces
+			? placeSegments(pieces.list, {
 					output: planned.output,
 					slots: ctx.slots,
-					policy: segmentsOff ? { ...segmentPolicyFromEnv(), count: 1 } : segmentPolicyFromEnv(),
+					policy: segmentPolicyFromEnv(),
 					memory: segmentMemory(snap),
-				});
+				})
+			: still
+				? { segments: [{ start: snap.range.start, end: snap.range.end }], concurrency: 1, peakBytes: 0 }
+				: planPictureSegments({
+						snapshot: snap,
+						output: planned.output,
+						slots: ctx.slots,
+						policy: segmentsOff ? { ...segmentPolicyFromEnv(), count: 1 } : segmentPolicyFromEnv(),
+						memory: segmentMemory(snap),
+					});
 		// spec 13 AS-074 / AGENTS §0: refused by name when even one short segment at a time would not fit (memory taken
 		// since the plan), never an out-of-memory kill
 		if (segPlan.blocker) {
@@ -1712,7 +1741,7 @@ export class ExportService {
 				estimateBytes: segPlan.peakBytes,
 			});
 		}
-		const split = segPlan.segments.length > 1;
+		const split = pieces !== null || segPlan.segments.length > 1;
 		let audio: MixdownResult | null = null;
 		if (!split) {
 			const endWait = report.begin('audioWait');
@@ -1802,7 +1831,11 @@ export class ExportService {
 			const s = segPlan.segments[i]!;
 			const n = s.end - s.start;
 			const openCl = openClNow();
-			const file = split ? join(await ctx.scratchDir(), `segment-${i}.${ext}`) : output;
+			const file = pieces
+				? pieces.list[i]!.file
+				: split
+					? join(await ctx.scratchDir(), `segment-${i}.${ext}`)
+					: output;
 			const graph = buildNativeGraph({
 				colorLut,
 				snapshot: split ? { ...drawSnap, range: { start: s.start, end: s.end } } : drawSnap,
@@ -1929,7 +1962,8 @@ export class ExportService {
 		};
 		const inexactOf = (p: Part) => (comp.size === 'output' ? p.graph.inexact : []);
 		try {
-			for (const i of segPlan.segments.keys()) if (isReady(i)) await buildPart(i);
+			// (cached chunks are many: each is built when its turn comes, which also keeps the event loop free)
+			if (!pieces) for (const i of segPlan.segments.keys()) if (isReady(i)) await buildPart(i);
 		} catch (e) {
 			await abandon();
 			throw e;
@@ -2208,6 +2242,7 @@ export class ExportService {
 						ctx.log(
 							`native: ${part.label} encoded in ${((Date.now() - slot.since) / 1000).toFixed(1)} s, from ${((slot.since - started) / 1000).toFixed(1)} s`,
 						);
+					if (pieces && !runAbort.signal.aborted) await pieces.done(pieces.list[i]!, !broken);
 				})
 				.catch(async (error: unknown) => {
 					await endFeed();
@@ -2400,6 +2435,7 @@ export class ExportService {
 		});
 		ctx.signal.removeEventListener('abort', onAbortBg);
 		if (still) return 1;
+		if (pieces) return pieces.list.reduce((n, p) => n + p.end - p.start, 0);
 		if (split) {
 			// (every segment was built: the lanes ran them all)
 			const built = parts as Part[];
@@ -3488,7 +3524,322 @@ export class ExportService {
 		const runs = this.renderRuns(planned);
 		if (runs) return this.renderWithPreviews(ctx, req, planned, output, runs);
 		if (planned.smart) return this.renderSmart(ctx, req, planned, output, planned.smart);
+		const policy = segmentCachePolicyFromEnv();
+		if (policy && this.cache && this.segmentsCacheable(planned, policy))
+			return this.renderCached(ctx, req, planned, output, policy);
 		return this.renderPlanned(ctx, req, planned, output);
+	}
+
+	/** Whether an export's picture can be joined from separately encoded chunks (segment-cache.ts). */
+	private segmentsCacheable(planned: PlannedExport, policy: SegmentCachePolicy): boolean {
+		const o = planned.output;
+		const seq = planned.snapshot.settings;
+		return (
+			(planned.plan.path === 'native' || planned.plan.path === 'hybrid') &&
+			!!o.encoder &&
+			joinsByCopy(o.encoder.encoder) &&
+			!planned.joined &&
+			!o.alpha &&
+			!o.pixelAspect &&
+			o.fps.num * seq.fps.den === seq.fps.num * o.fps.den &&
+			o.frames === planned.range.end - planned.range.start &&
+			o.durationSec >= policy.fromSec &&
+			// (a routed span is drawn at the sequence's aspect ratio, as `renderRoutes` requires)
+			(!planned.routes || Math.abs(o.width / o.height - seq.width / seq.height) <= 0.01)
+		);
+	}
+
+	/** The native composite as the segment cache's renderer. */
+	private readonly nativeRanges: RangeRenderer = {
+		id: async (planned) => {
+			const { remotion, ff } = this.deps;
+			// (the browser and its GL only when it draws something: the plan of a hybrid export probed it already)
+			const browser =
+				planned.plan.path === 'hybrid'
+					? [remotion.bundleId(), remotion.browserIdentity(), await remotion.renderGl()]
+					: [];
+			return canonicalJson([engineCodeId(), toolId(ff.bins.ffmpeg), ...browser]);
+		},
+		renderRanges: async (ctx, planned, ranges, done) => {
+			const list = [...ranges];
+			const piece: PlannedExport = {
+				...planned,
+				snapshot: snapshotOfRanges(planned.snapshot, ranges),
+				output: { ...planned.output, videoOnly: true },
+				pieces: {
+					list,
+					done: async (p, exact) => {
+						await done(p, exact);
+						list.splice(list.indexOf(p), 1);
+					},
+				},
+			};
+			const masters = await this.report(ctx).time('masters', () => this.collectMgMasters(piece, ctx));
+			if (masters === null) throw new NativePrepareError(new Error('motion-graphic masters are unavailable'));
+			await this.runNative(piece, masters, '', ctx);
+		},
+	};
+
+	/** SHA-256 of the files behind the sequence's font faces (one entry per face), and of what its templates load. */
+	private async segmentFonts(planned: PlannedExport): Promise<ChunkKeyInput['fonts']> {
+		const { fonts } = this.deps;
+		const file = (url: string) =>
+			url.startsWith('/fonts/') ? fonts.filePath(url.slice('/fonts/'.length)) : null;
+		const out: { fontId: string | null; face: string; sha256: string | null }[] = [];
+		// (the whole sequence's faces: a range export has the same keys as the whole one)
+		for (const f of previewSnapshot(planned.document, planned.sequenceId).fonts) {
+			const url = fonts.resolve(f.family, f.weight, f.style === 'italic')?.url;
+			out.push({
+				fontId: f.fontId,
+				face: `${f.fontId}|${f.weight}|${f.style}`,
+				sha256: url ? await this.fontHashes.hash(file(url)) : null,
+			});
+		}
+		for (const f of planned.snapshot.fonts)
+			if (f.fontId.startsWith('template:'))
+				out.push({
+					fontId: null,
+					face: `${f.fontId}|${f.weight}|${f.style}|${f.unicodeRange ?? ''}`,
+					sha256: await this.fontHashes.hash(file(f.url)),
+				});
+		for (const [face, url] of Object.entries({ ...planned.snapshot.emoji, ...planned.snapshot.images }))
+			out.push({ fontId: null, face, sha256: url });
+		return out;
+	}
+	private readonly fontHashes = new FileHashCache();
+
+	/** The frame count, decode order and parameter sets of an encoded chunk; refused when its frames are not exact. */
+	private async inspectSegment(
+		planned: PlannedExport,
+		p: RangeOutput,
+		signal: AbortSignal,
+	): Promise<{ frames: number; parameters: string; reorder: number }> {
+		const [packets, streams] = await Promise.all([
+			readSourceFrames(this.deps.ff, p.file, signal),
+			this.deps.ff.probeJson(
+				[
+					...['-show_data_hash', 'SHA256', '-select_streams', 'v:0'],
+					...['-show_entries', 'stream=extradata_hash', p.file],
+				],
+				{ signal },
+			),
+		]);
+		const expected = p.end - p.start;
+		if (
+			packets.times.length !== expected ||
+			packets.gopStarts[0] !== 0 ||
+			!constantRate(packets.times, planned.output.fps)
+		)
+			throw new JobError(
+				'FRAME_COUNT_MISMATCH',
+				`Expected ${expected} frames in frames ${p.start}–${p.end}, starting with a key frame at a constant rate; the segment has ${packets.times.length}`,
+				true,
+				{ expected, actual: packets.times.length },
+			);
+		const parameters =
+			(streams.streams as { extradata_hash?: string }[] | undefined)?.[0]?.extradata_hash ?? '';
+		return { frames: expected, parameters, reorder: packets.reorder };
+	}
+
+	/**
+	 * An export joined from encoded chunks (segment-cache.ts): those an earlier export left are copied, the others are
+	 * rendered (each kept as soon as it is complete, so a cancelled export continues where it stopped) and everything is
+	 * joined with the export's sound. When a chunk cannot be drawn this way (a preparation failed, the encoder wrote
+	 * other parameter sets) the export renders as one, with that path's own fallbacks.
+	 */
+	private async renderCached(
+		ctx: JobContext,
+		req: ExportStartRequest,
+		planned: PlannedExport,
+		output: string,
+		policy: SegmentCachePolicy,
+	): Promise<Awaited<ReturnType<ExportService['renderPlanned']>>> {
+		const report = this.report(ctx);
+		const o = planned.output;
+		const renderer = this.nativeRanges;
+		const store = new SegmentStore(join(this.cache!.cacheDir, 'export-segments'));
+		const audioP = o.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx);
+		audioP.catch(() => {});
+		const endKeys = report.begin('keys');
+		const routes = (planned.routes ?? []).flatMap((r) =>
+			r.kind === 'render' && r.engine ? [{ ...r, engine: r.engine }] : [],
+		);
+		const chunks = exportChunks({
+			segments: previewSegments(planned.document, planned.sequenceId, {
+				...(planned.captions === undefined ? {} : { captions: planned.captions }),
+			}),
+			range: planned.range,
+			fps: planned.snapshot.settings.fps,
+			forced: routes.flatMap((r) => [r.start, r.end]),
+			policy,
+		});
+		const input: ChunkKeyInput = {
+			renderer: await renderer.id(planned),
+			planned,
+			fonts: await this.segmentFonts(planned),
+		};
+		const routeOf = (c: { start: number }) => routes.find((r) => c.start >= r.start && c.start < r.end);
+		const keyed = chunks.map((c) => {
+			const route = routeOf(c);
+			const key = chunkKey(c, {
+				...input,
+				...(route ? { route: canonicalJson([route.engine, route.layers ?? null]) } : {}),
+			});
+			return { ...c, route, key };
+		});
+		const have = new Map<string, CachedSegment>();
+		const missing = new Map<string, (typeof keyed)[number]>();
+		await mkdir(store.root, { recursive: true });
+		const pin = this.pinFor(ctx)!;
+		for (const c of keyed) {
+			if (have.has(c.key) || missing.has(c.key)) continue;
+			const hit = (await pin(store.dirOf(c.key))) ? await store.get(c.key, c.end - c.start) : null;
+			if (hit) have.set(c.key, hit);
+			else missing.set(c.key, c);
+		}
+		endKeys();
+		const total = Math.max(1, planned.range.end - planned.range.start);
+		const reused = keyed.reduce((n, c) => n + (have.has(c.key) ? c.end - c.start : 0), 0);
+		report.reusedFrames = reused;
+		ctx.log(
+			`segments: ${keyed.length} chunks, ${have.size} already encoded: ${reused} of ${total} frames are copied`,
+		);
+		const ext = o.encoder!.container;
+		/** Files of this export only: a chunk whose inputs did not give what they should. */
+		const own: string[] = [];
+		const outputOf = async (c: { start: number; end: number; key: string }): Promise<RangeOutput> => {
+			const dir = store.partialDir(c.key);
+			await mkdir(dir, { recursive: true });
+			ctx.addPartial(dir);
+			own.push(dir);
+			return { start: c.start, end: c.end, file: join(dir, `picture.${ext}`) };
+		};
+		const finish = async (c: (typeof keyed)[number], p: RangeOutput, exact: boolean): Promise<void> => {
+			const meta = await report.time('frameCheck', () => this.inspectSegment(planned, p, ctx.signal));
+			// (a file that changed since the plan drew this chunk under the old file's key)
+			const same = await Promise.all(
+				c.mediaIds.map((id) => (planned.media[id] ? fileMatches(planned.media[id].record) : true)),
+			);
+			const keep = exact && same.every(Boolean);
+			have.set(
+				c.key,
+				keep ? await store.commit(c.key, p.file, meta) : { file: p.file, meta: { v: 1, bytes: 1, ...meta } },
+			);
+			if (keep) await pin(store.dirOf(c.key));
+		};
+		const warnings: { code: string; message: string }[] = [];
+		const whole = async (why: string) => {
+			ctx.log(`segments: ${why}; rendering the export as one`);
+			report.reusedFrames = null;
+			return this.renderPlanned(ctx, req, planned, output, audioP);
+		};
+		const soxr = await hasSoxr(this.deps.ff);
+		const sound = this.segmentSound(planned, audioP, soxr, ctx, ctx.signal);
+		sound.catch(() => {});
+		try {
+			const native = [...missing.values()].filter((c) => !c.route);
+			const nativeFrames = native.reduce((n, c) => n + c.end - c.start, 0);
+			let done = reused;
+			if (native.length) {
+				const outputs = await Promise.all(native.map(outputOf));
+				const chunkOf = new Map(outputs.map((p, i) => [p.file, native[i]!]));
+				const sub: JobContext = {
+					...ctx,
+					progress: (v, extra) => ctx.progress(((done + (v ?? 0) * nativeFrames) / total) * 0.95, extra),
+				};
+				this.runReports.set(sub, report);
+				try {
+					await renderer.renderRanges(sub, planned, outputs, (p, exact) =>
+						finish(chunkOf.get(p.file)!, p, exact),
+					);
+				} catch (e) {
+					warnings.push(...this.takePrepareWarnings(ctx));
+					const blocked = e instanceof JobError && e.code === 'INSUFFICIENT_MEMORY';
+					if (ctx.signal.aborted || blocked || !(e instanceof NativePrepareError)) throw e;
+					return await whole(failureText(e));
+				}
+				warnings.push(...this.takePrepareWarnings(ctx));
+				done += nativeFrames;
+			}
+			for (const c of missing.values()) {
+				if (!c.route) continue;
+				const p = await outputOf(c);
+				const n = c.end - c.start;
+				const sub: JobContext = {
+					...ctx,
+					progress: (v, extra) => ctx.progress(((done + (v ?? 0) * n) / total) * 0.95, extra),
+				};
+				this.runReports.set(sub, report);
+				const res = await this.renderPiece(
+					sub,
+					req,
+					planned,
+					{ ...c.route, start: c.start, end: c.end },
+					{
+						...req.settings,
+						usePreviews: false,
+						videoOnly: true,
+						range: { type: 'custom', startFrame: c.start, endFrame: c.end },
+						engine: c.route.engine,
+					},
+					p.file,
+				);
+				warnings.push(...res.warnings);
+				await finish(c, p, !res.warnings.some((w) => INEXACT_WARNINGS.has(w.code)));
+				done += n;
+			}
+			const parts = keyed.map((c) => have.get(c.key)!);
+			if (new Set(parts.map((p) => p.meta.parameters)).size > 1)
+				return await whole('the segments were encoded with different parameter sets');
+			await this.joinChunks(planned, keyed, parts, output, await sound, ctx);
+		} finally {
+			for (const dir of own) await rm(dir, { recursive: true, force: true });
+		}
+		return {
+			planned,
+			frames: total,
+			path: planned.plan.path as 'native' | 'hybrid',
+			remotionOutput: undefined,
+			warnings: dedupeWarnings(warnings),
+			audio: await audioP,
+		};
+	}
+
+	/** Joins cached chunks and the sound by stream copy, every frame on the export's own frame grid. */
+	private async joinChunks(
+		planned: PlannedExport,
+		chunks: readonly { start: number; end: number }[],
+		parts: readonly CachedSegment[],
+		output: string,
+		sound: string | null,
+		ctx: JobContext,
+	): Promise<void> {
+		const o = planned.output;
+		const ext = o.encoder!.container;
+		const list = join(await ctx.scratchDir(), 'chunks.txt');
+		const files = parts.map((p) => p.file);
+		await writeFile(list, pieceList(files, chunks, o.fps));
+		const args = [
+			...['-f', 'concat', '-safe', '0', '-i', list],
+			...(sound ? ['-i', sound] : []),
+			...['-map', '0:v:0'],
+			...(sound ? ['-map', '1:a:0', '-c', 'copy'] : ['-c:v', 'copy', '-an']),
+			...['-bsf:v', joinTiming(Math.max(...parts.map((p) => p.meta.reorder)), o.fps)],
+			...(ext !== 'webm' ? ['-movflags', '+faststart'] : []),
+			...['-f', ext, output],
+		];
+		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
+		ctx.log(`ffmpeg ${commandLine(args)}`);
+		const report = this.report(ctx);
+		await report.time('join', () => this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild }));
+		const joined = await report.time('frameCheck', () => readSourceFrames(this.deps.ff, output, ctx.signal));
+		if (joined.times.length !== o.frames || !constantRate(joined.times, o.fps))
+			throw new JobError(
+				'FRAME_COUNT_MISMATCH',
+				`Expected ${o.frames} frames at a constant rate, the output has ${joined.times.length}`,
+				true,
+				{ expected: o.frames, actual: joined.times.length },
+			);
 	}
 
 	/**
@@ -3506,6 +3857,8 @@ export class ExportService {
 		req: ExportStartRequest,
 		planned: PlannedExport,
 		output: string,
+		/** The export's mix when it was started already. */
+		mix?: Promise<MixdownResult | null>,
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
@@ -3515,7 +3868,7 @@ export class ExportService {
 		audio: MixdownResult | null;
 	}> {
 		// routing.ts: an export routed per span renders its pieces on their paths and joins them
-		if (planned.routes) return this.renderRoutes(ctx, req, planned, output, planned.routes);
+		if (planned.routes) return this.renderRoutes(ctx, req, planned, output, planned.routes, mix);
 		const encoder = planned.output.encoder;
 		let frames = 0;
 		let remotionOutput: 'direct' | 'intermediate' | undefined;
@@ -3526,7 +3879,7 @@ export class ExportService {
 		// A lossy normalised delivery (the decoded check's encodes) runs alongside the native picture render, which then
 		// writes the picture alone; the two are joined by stream copy (`runNativeAlongside`). Else the mix comes first.
 		const alongside = path === 'native' && this.deliveryEncodes(planned);
-		const audioP = planned.output.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx);
+		const audioP = mix ?? (planned.output.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx));
 		audioP.catch(() => {});
 		// The mixdown runs while the native path prepares (bakes) its layers; the composite waits for it.
 		let audio: MixdownResult | null = null;
@@ -4031,6 +4384,7 @@ export class ExportService {
 			...(creditsResult ? { credits: creditsResult } : {}),
 			planId: planned.plan.planId,
 			...(report.pipeline && (path === 'native' || path === 'hybrid') ? { pipeline: report.pipeline } : {}),
+			...(report.reusedFrames !== null ? { reusedFrames: report.reusedFrames } : {}),
 		};
 		endFinish();
 		const timings = report.timings();
@@ -4476,6 +4830,9 @@ function withHiddenClips(
 	if (clips) for (const id of hide) if (clips[id]) clips[id].enabled = false;
 	return { ...envelope, document };
 }
+
+/** Warnings of a render that is delivered but not kept for other exports. */
+const INEXACT_WARNINGS = new Set(['SOURCE_DECODE_ERRORS']);
 
 function dedupeWarnings(w: readonly { code: string; message: string }[]) {
 	const seen = new Set<string>();

@@ -65,6 +65,7 @@ import {
 	type RenderAudioClip,
 	type RenderSnapshot,
 	type RenderVisualClip,
+	type SnapshotOptions,
 } from './snapshot.ts';
 
 /** Bump when the hash layout changes (every preview becomes invalid). */
@@ -98,6 +99,9 @@ export type RenderPreviewSegment = {
 	absolute: boolean;
 	/** Why the segment is not 'none' (the largest cost contributors first), for tooltips and agents. */
 	reasons: string[];
+	/** Media (LUTs and nested clips' included) and fonts its picture is drawn with, by id: files a cache key adds. */
+	mediaIds: string[];
+	fontIds: string[];
 };
 
 export type RenderAudioPreviewSegment = {
@@ -180,7 +184,20 @@ const snapshotMemo = new WeakMap<object, Map<string, RenderSnapshot>>();
  * roto mattes to their cache keys, burned-in caption tracks as the Program monitor shows them. Memoized per
  * document object.
  */
-export function previewSnapshot(doc: ProjectDocument, sequenceId: string): RenderSnapshot {
+export function previewSnapshot(
+	doc: ProjectDocument,
+	sequenceId: string,
+	/** Caption tracks drawn, for exports that burn in others than the visible ones (not memoized). */
+	captions?: SnapshotOptions['captions'],
+): RenderSnapshot {
+	const build = () =>
+		buildRenderSnapshot(doc, sequenceId, {
+			resolveMedia: hashMediaHandle,
+			resolveFont: hashFontUrl,
+			resolveRoto: (key) => `roto:${key}`,
+			...(captions === undefined ? {} : { captions }),
+		});
+	if (captions !== undefined && captions !== 'visible') return build();
 	let bySeq = snapshotMemo.get(doc);
 	if (!bySeq) {
 		bySeq = new Map();
@@ -188,11 +205,7 @@ export function previewSnapshot(doc: ProjectDocument, sequenceId: string): Rende
 	}
 	const hit = bySeq.get(sequenceId);
 	if (hit) return hit;
-	const snap = buildRenderSnapshot(doc, sequenceId, {
-		resolveMedia: hashMediaHandle,
-		resolveFont: hashFontUrl,
-		resolveRoto: (key) => `roto:${key}`,
-	});
+	const snap = build();
 	bySeq.set(sequenceId, snap);
 	return snap;
 }
@@ -432,6 +445,40 @@ function normNestedSnapshot(snap: RenderSnapshot, identity: boolean): unknown {
 	};
 	return identity ? body : canonicalIds(body, idOrdinals(body));
 }
+
+/** Every string of `v` that is a key of `known` (asset ids in effect parameters, LUTs, nested clips…). */
+function collectKnown(v: unknown, known: object, out: Set<string>, depth = 0): void {
+	if (typeof v === 'string') {
+		if (Object.hasOwn(known, v)) out.add(v);
+		return;
+	}
+	if (depth > 64 || v === null || typeof v !== 'object') return;
+	for (const k in v) collectKnown((v as Record<string, unknown>)[k], known, out, depth + 1);
+}
+
+/** The assets the items of a segment draw with. */
+function assetsOf(doc: ProjectDocument, items: readonly Item[]): { mediaIds: string[]; fontIds: string[] } {
+	const media = new Set<string>();
+	const fonts = new Set<string>();
+	for (const it of items) {
+		if (it.kind === 'clip') {
+			let a = assetMemo.get(it.clip);
+			if (!a) {
+				const m = new Set<string>();
+				const f: string[] = [];
+				collectKnown(it.clip, doc.media, m);
+				collect(it.clip, FONT_KEYS, f);
+				a = { media: [...m], fonts: [...new Set(f)] };
+				assetMemo.set(it.clip, a);
+			}
+			for (const m of a.media) media.add(m);
+			for (const f of a.fonts) fonts.add(f);
+		} else if (it.kind === 'stage') collectKnown(it.stage, doc.media, media);
+		else if (it.kind === 'rig') collectKnown(it.rig, doc.media, media);
+	}
+	return { mediaIds: [...media].sort(), fontIds: [...fonts].sort() };
+}
+const assetMemo = new WeakMap<RenderVisualClip, { media: string[]; fonts: string[] }>();
 
 type ClipDigest = { hash: string; media: string[]; fonts: string[]; expressive: boolean };
 const digestMemo = new WeakMap<RenderVisualClip, { plain?: ClipDigest; identity?: ClipDigest }>();
@@ -745,7 +792,12 @@ function segmentCost(
 	return { costMs: Math.round(ms * 10) / 10, reasons, layers, stages, mattes };
 }
 
-export type PreviewSegmentOptions = { registry?: EffectRegistry; snapshot?: RenderSnapshot };
+export type PreviewSegmentOptions = {
+	registry?: EffectRegistry;
+	snapshot?: RenderSnapshot;
+	/** Caption tracks drawn (default the visible ones, as the Program monitor). */
+	captions?: SnapshotOptions['captions'];
+};
 
 const segmentMemo = new WeakMap<object, Map<string, RenderPreviewSegment[]>>();
 
@@ -755,14 +807,15 @@ export function previewSegments(
 	sequenceId: string,
 	opts: PreviewSegmentOptions = {},
 ): RenderPreviewSegment[] {
-	const memo = !opts.snapshot && !opts.registry;
+	const visible = opts.captions === undefined || opts.captions === 'visible';
+	const memo = !opts.snapshot && !opts.registry && visible;
 	if (memo) {
 		const hit = segmentMemo.get(doc)?.get(sequenceId);
 		if (hit) return hit;
 	}
 	const seq = doc.sequences[sequenceId];
 	if (!seq) return [];
-	const snap = opts.snapshot ?? previewSnapshot(doc, sequenceId);
+	const snap = opts.snapshot ?? previewSnapshot(doc, sequenceId, opts.captions);
 	const registry = opts.registry ?? defaultEffectRegistry;
 	const fps = snap.settings.fps as Rational;
 	const frameMs = (1000 * fps.den) / Math.max(1e-9, fps.num);
@@ -794,6 +847,7 @@ export function previewSegments(
 			clipIds: [...ids],
 			absolute,
 			reasons: need === 'none' ? [] : cost.reasons,
+			...assetsOf(doc, at),
 		});
 	}
 	if (memo) {

@@ -20,6 +20,8 @@ const seg = (
 	clipIds: [],
 	absolute: false,
 	reasons: need === 'none' ? [] : ['Gaussian Blur ≈ 25 ms'],
+	mediaIds: [],
+	fontIds: [],
 });
 
 describe('render bar', () => {

@@ -478,6 +478,8 @@ export const ExportResultSchema = z.object({
 	renderPath: z.enum(['copy', 'native', 'hybrid', 'remotion', 'audio']).optional(),
 	/** native / hybrid: how the composite ran (decode, composite, segments, overlays). */
 	pipeline: ExportPipelineSchema.optional(),
+	/** Frames copied from segments an earlier export encoded (nothing drawn in them changed since). */
+	reusedFrames: z.number().int().min(0).optional(),
 	/** Where the job's time went, by phase. */
 	timings: ExportTimingsSchema.optional(),
 	/** spec 18 AF-EXP-001: a GIF's rate, size, frame count and loop count as written. */

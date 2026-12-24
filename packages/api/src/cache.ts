@@ -12,6 +12,7 @@ export const CACHE_KINDS = [
 	'mg-renders',
 	'mg-posters',
 	'exports',
+	'export-segments',
 	'stills',
 	'bundles',
 
