@@ -101,6 +101,14 @@ const LAYERS = {
 		forbid: [...BROWSER_LAYER, 'react', 'uiLibs', 'tailwind', 'remotion', 'anime'],
 		note: 'bytes in, bytes out: no DOM, no Node, no UI',
 	},
+	// Frame programs (docs/wp-notes/frame-program.md): snapshot + frame → GPU passes, for the preview and the native renderer.
+	'packages/frame-program': {
+		name: '@jasper/frame-program',
+		deps: ['@jasper/project'],
+		testDeps: ['@jasper/testkit'],
+		forbid: [...BROWSER_LAYER, 'react', 'uiLibs', 'tailwind', 'remotion', 'anime'],
+		note: 'pure planning: no DOM, no Node, no GL objects',
+	},
 	'packages/api': {
 		name: '@jasper/api',
 		deps: ['@jasper/project'],
