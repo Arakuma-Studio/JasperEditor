@@ -46,12 +46,6 @@ export async function post(fetcher: Fetch, path: string, body: unknown): Promise
 
 export type Entry = { tex: Tex | null; error: string | null; used: number };
 
-let zeros = new Uint8Array(0);
-function blank(bytes: number): Uint8Array<ArrayBuffer> {
-	if (zeros.length < bytes) zeros = new Uint8Array(bytes);
-	return zeros;
-}
-
 /** Textures by key, the least used dropped first. */
 export class Shelf {
 	readonly map = new Map<string, Entry>();
@@ -76,6 +70,11 @@ export class Shelf {
 		return e;
 	}
 
+	/** An entry that is not to be loaded after all. */
+	forget(key: string): void {
+		this.map.delete(key);
+	}
+
 	/** `rect` = where the pixels lie when they are not the whole picture; the rest is transparent. */
 	put(
 		e: Entry,
@@ -85,14 +84,17 @@ export class Shelf {
 		rect?: readonly [number, number, number, number],
 	): void {
 		const { gl, textures } = this.x;
-		const t = textures.take(w, h, gl.RGBA8, { mips: true });
+		const [x, y, pw, ph] = rect ?? [0, 0, w, h];
+		const part = pw < w || ph < h;
+		const t = textures.take(w, h, gl.RGBA8, { mips: true, target: part });
+		if (part) {
+			// (textures are used again: what the last picture left has to go)
+			gl.bindFramebuffer(gl.FRAMEBUFFER, t.fbo);
+			gl.clearColor(0, 0, 0, 0);
+			gl.clear(gl.COLOR_BUFFER_BIT);
+		}
 		gl.activeTexture(gl.TEXTURE0);
 		gl.bindTexture(gl.TEXTURE_2D, t.t);
-		if (rect && (rect[2] < w || rect[3] < h)) {
-			// (textures are used again: what the last picture left has to go)
-			gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, blank(w * h * 4));
-		}
-		const [x, y, pw, ph] = rect ?? [0, 0, w, h];
 		if (px instanceof Uint8Array)
 			gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, pw, ph, gl.RGBA, gl.UNSIGNED_BYTE, px);
 		else gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
