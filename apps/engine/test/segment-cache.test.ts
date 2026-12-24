@@ -145,7 +145,7 @@ describe('chunk keys', () => {
 
 describe('segment store', () => {
 	const KEY = 'a'.repeat(40);
-	const meta = { frames: 3, parameters: 'p', reorder: 0 };
+	const meta = { frames: 3, parameters: 'p', reorder: 0, crc: 0 };
 	async function put(store: SegmentStore, bytes: string) {
 		const dir = store.partialDir(KEY);
 		await mkdir(dir, { recursive: true });
@@ -161,7 +161,9 @@ describe('segment store', () => {
 		expect(await store.get(KEY, 4)).toBeNull();
 		await writeFile(first.file, 'cut');
 		expect(await store.get(KEY, 3)).toBeNull();
-		await put(store, 'whole again');
-		expect((await store.get(KEY, 3))?.meta.bytes).toBe('whole again'.length);
+		const next = await put(store, 'whole again');
+		expect(await store.get(KEY, 3)).toEqual(next);
+		await store.drop(next.file);
+		expect(await store.get(KEY, 3)).toBeNull();
 	});
 });

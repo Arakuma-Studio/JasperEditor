@@ -3,6 +3,9 @@
 // without their job number.
 import { z } from 'zod';
 
+/** `PROTOCOL` of serve.rs: a program of another number is an old or a newer build, and reads other messages. */
+export const PROTOCOL = 1;
+
 export const KIND = {
 	setup: 16,
 	stored: 18,
@@ -47,6 +50,7 @@ const Sizes = z.object({
 const Part = z.object({ ok: z.boolean(), name: z.string().optional() });
 export const HelloSchema = z.object({
 	version: z.string(),
+	protocol: z.number().optional(),
 	cuda: Part,
 	nvdec: Part,
 	nvenc: Part,

@@ -23,6 +23,7 @@ import type { MixPass1 } from '../audio/mixdown.ts';
 import { JobError } from '../jobs/types.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { resolveWorkerModule, startWorker } from '../tools/worker-module.ts';
+import { keepMeters, readKeptMeters } from './kept-meters.ts';
 import {
 	type MeasureOp,
 	type MeasureOpResult,
@@ -399,8 +400,14 @@ export function exportAudioWorkers(
 	return {
 		mixPass1: (req, onProgress) =>
 			m.run({ kind: 'mixPass1', req }, onProgress ? { ...env, onProgress } : env, { timeoutMs }),
-		measureStem: (req, onProgress) =>
-			m.run({ kind: 'stemMeters', req }, onProgress ? { ...env, onProgress } : env, { timeoutMs }),
+		measureStem: async (req, onProgress) => {
+			const kept = await readKeptMeters(env.ff, req);
+			if (kept) return kept;
+			const own = onProgress ? { ...env, onProgress } : env;
+			const meters = await m.run({ kind: 'stemMeters', req }, own, { timeoutMs });
+			await keepMeters(env.ff, req, meters);
+			return meters;
+		},
 		runner: {
 			pass: (req, signal) => m.run({ kind: 'deliveryPass', req }, withSignal(signal), { timeoutMs }),
 			measureEncoded: (req, signal) =>

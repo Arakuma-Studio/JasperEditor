@@ -18,7 +18,7 @@ import { fsyncDir } from '../tools/fs.ts';
 import type { OutputSpec, PlannedExport } from './planner.ts';
 
 /** Bumped when the cut rule, the key or the file layout changes. */
-const SEGMENT_CACHE_VERSION = 1;
+const SEGMENT_CACHE_VERSION = 2;
 
 /** Shortest and longest chunk aimed at, and the shortest export cut into chunks (seconds of the sequence). */
 export type SegmentCachePolicy = { minSec: number; maxSec: number; fromSec: number };
@@ -222,8 +222,11 @@ const MetaSchema = z.object({
 	parameters: z.string(),
 	/** Frames the decode order runs ahead of the display order (B-frames). */
 	reorder: z.number().int().min(0).max(64),
+	/** CRC-32 of the picture file, checked while it is copied into an export. */
+	crc: z.number().int().min(0).max(0xffffffff),
 });
-export type SegmentMeta = z.infer<typeof MetaSchema>;
+type StoredMeta = z.infer<typeof MetaSchema>;
+export type SegmentMeta = Omit<StoredMeta, 'v' | 'bytes'>;
 export type CachedSegment = { file: string; meta: SegmentMeta };
 
 async function syncFile(path: string): Promise<void> {
@@ -257,16 +260,21 @@ export class SegmentStore {
 		}
 	}
 
+	/** Forgets a segment whose bytes are not the ones that were written. */
+	async drop(file: string): Promise<void> {
+		if (dirname(dirname(file)) === this.root) await rm(dirname(file), { recursive: true, force: true });
+	}
+
 	/** Where a segment is written until it is complete (swept as a leftover write if the engine dies). */
 	partialDir(key: string): string {
 		return join(this.root, `${key}.partial-${randomBytes(4).toString('hex')}`);
 	}
 
 	/** Puts a complete `file` of a partial directory in place: data on disk first, then one rename. */
-	async commit(key: string, file: string, meta: Omit<SegmentMeta, 'v' | 'bytes'>): Promise<CachedSegment> {
+	async commit(key: string, file: string, meta: SegmentMeta): Promise<CachedSegment> {
 		const partial = dirname(file);
 		const dir = this.dirOf(key);
-		const full: SegmentMeta = { v: SEGMENT_CACHE_VERSION, bytes: (await stat(file)).size, ...meta };
+		const full: StoredMeta = { v: SEGMENT_CACHE_VERSION, bytes: (await stat(file)).size, ...meta };
 		const metaFile = join(partial, 'meta.json');
 		await writeFile(metaFile, JSON.stringify(full));
 		await syncFile(file);

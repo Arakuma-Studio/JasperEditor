@@ -28,6 +28,7 @@ import { ENGINE_VERSION } from '../../version.ts';
 import { clipDecodeArgs, needsSampleExactDecode } from '../decode.ts';
 import type { MixSource } from '../mixdown.ts';
 import { pcmPath } from '../pcm-files.ts';
+import { joinFadeSamples } from '../pieces.ts';
 import {
 	CHUNK_GUARD,
 	CHUNK_SECONDS,
@@ -39,7 +40,7 @@ import {
 } from '../source-pcm.ts';
 
 /** `job.rs` `VERSION`. */
-export const JOB_VERSION = 1;
+export const JOB_VERSION = 2;
 /** Samples (all channels) of a clip the engine runs effects on in memory (`MAX_FX_SAMPLES`, job.rs). */
 const MAX_EFFECT_SAMPLES = 64 * 1024 * 1024;
 /** Changes when a rendered clip or effect file would sound different without its settings having changed. */
@@ -74,10 +75,13 @@ export type NativeJob = {
 	stems: ClipStem[];
 	/** File of the results kept between renders (`keep`). */
 	pack: string | null;
-	/** Clip ids, in the job's order. */
+	/** Clip ids, in the job's order (of the parts one after the other). */
 	clips: string[];
 	channels: number;
 };
+
+/** One range of the sequence, mixed from its own snapshot: `length` samples from sample `start`. */
+export type NativePart = { snapshot: RenderSnapshot; start: number; length: number };
 
 export type NativeJobOptions = {
 	ff: Ffmpeg;
@@ -85,10 +89,9 @@ export type NativeJobOptions = {
 	cacheDir: string;
 	/** Keep the results for the next render of this programme, which then only renders what changed. */
 	keep?: boolean;
-	snapshot: RenderSnapshot;
+	/** The ranges the programme plays one after the other (one, usually). */
+	parts: readonly NativePart[];
 	media(mediaId: string): MixSource | null;
-	startSample: number;
-	length: number;
 	soxr: boolean;
 	outputLayout?: Layout | undefined;
 	mixdown?: Mixdown | undefined;
@@ -170,17 +173,15 @@ function reached(strips: readonly RenderStrip[], from: Iterable<string>): Set<st
 
 const hash = (v: unknown) => createHash('sha1').update(JSON.stringify(v)).digest('hex');
 
-export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
-	const snap = o.snapshot;
+/** What a part mixes: its strips as the job has them, and its clips in order. */
+function partMix(o: NativeJobOptions, part: NativePart) {
+	const snap = part.snapshot;
 	const mix = snap.audioMix;
 	if (!mix) throw new Error('render snapshot without audioMix');
 	const fps = snap.settings.fps;
-	const sr = mix.sampleRate;
 	const strips = mix.strips;
 	const index = new Map(strips.map((s, i) => [s.id, i]));
 	const master = strips.length - 1;
-	const masterLayout = mix.masterFormat as Layout;
-	const outputLayout = o.outputLayout ?? masterLayout;
 	const played = new Set(strips.filter((s) => s.kind === 'track' && !s.inaudible).map((s) => s.id));
 	const clips = snap.audioClips
 		.filter(
@@ -189,12 +190,10 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 				(!o.onlyTracks || o.onlyTracks.has(c.trackId)) &&
 				(!o.onlyClips || o.onlyClips.has(c.clipId)),
 		)
-		.map((clip) => ({ clip, span: spanOf(clip, fps, sr) }))
-		.filter(({ span: [s0, s1] }) => s1 > o.startSample && s0 < o.startSample + o.length && s1 > s0)
+		.map((clip) => ({ clip, span: spanOf(clip, fps, mix.sampleRate) }))
+		.filter(({ span: [s0, s1] }) => s1 > part.start && s0 < part.start + part.length && s1 > s0)
 		.sort((a, b) => a.span[0] - b.span[0]);
-	const inputs = o.tap === 'track-inputs';
-	let jobStrips: ReturnType<typeof strip>[];
-	if (inputs) {
+	if (o.tap === 'track-inputs') {
 		// the clips as they reach their tracks, added up: every track the Mix's own format, or it converts them
 		const width = formatWidth(mix.masterFormat);
 		if (clips.some(({ clip }) => formatWidth(strips[index.get(clip.trackId)!]!.format) !== width))
@@ -202,14 +201,29 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 		const flat = { x: FLAT, y: FLAT, center: FLAT, lfe: FLAT };
 		const plain = { volumeDb: FLAT, mute: FLAT, pan: FLAT, pan51: flat, silent: false };
 		const bus: RenderStrip = { ...strips[master]!, ...plain, inputMap: 'stereo', sends: [], output: null };
-		jobStrips = [strip(bus, new Map([[bus.id, 0]]), 0)];
-	} else {
-		const live = reached(strips, new Set(clips.map(({ clip }) => clip.trackId)));
-		for (const s of strips)
-			if (live.has(s.id) && s.inserts.some((e) => e.enabled && audioProcessorFactory(e.effectId)))
-				throw new NativeUnsupported(`${s.label} has effects`);
-		jobStrips = strips.map((s) => strip(s, index, master));
+		return { part, clips, strips: [strip(bus, new Map([[bus.id, 0]]), 0)], stripOf: () => 0 };
 	}
+	const live = reached(strips, new Set(clips.map(({ clip }) => clip.trackId)));
+	for (const s of strips)
+		if (live.has(s.id) && s.inserts.some((e) => e.enabled && audioProcessorFactory(e.effectId)))
+			throw new NativeUnsupported(`${s.label} has effects`);
+	return {
+		part,
+		clips,
+		strips: strips.map((s) => strip(s, index, master)),
+		stripOf: (c: RenderAudioClip) => index.get(c.trackId)!,
+	};
+}
+
+export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
+	const snap = o.parts[0]!.snapshot;
+	const mix = snap.audioMix!;
+	const parts = o.parts.map((p) => partMix(o, p));
+	const fps = snap.settings.fps;
+	const sr = mix.sampleRate;
+	const masterLayout = mix.masterFormat as Layout;
+	const outputLayout = o.outputLayout ?? masterLayout;
+	const clips = parts.flatMap((p) => p.clips);
 
 	const tool = await o.ff.forTool();
 	const files: PcmFile[] = [];
@@ -227,7 +241,7 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 
 	// the chunks of every shared source, as one run of files per source
 	type Placed = { source: PcmSource; from: number; map: number[] };
-	const spans = new Map<string, Placed>();
+	const spans = new Map<RenderAudioClip, Placed>();
 	const sources = new Map<string, { source: PcmSource; k0: number; k1: number; first: number }>();
 	const per = CHUNK_SECONDS * sr;
 	const idOf = (s: PcmSource) => `${s.path}|${s.stamp}|${s.stream}`;
@@ -243,7 +257,7 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 		const length = span[1] - span[0];
 		const p = s && pcmSpan(clip, s.media, s.stream, fps, { offset: 0, length, sampleRate: sr }, o.soxr);
 		if (!p) continue;
-		spans.set(clip.clipId, p);
+		spans.set(clip, p);
 		const k0 = Math.floor(Math.max(0, p.from) / per);
 		const k1 = Math.floor(Math.max(0, p.from + length - 1) / per) + 1;
 		const known = sources.get(idOf(p.source));
@@ -264,16 +278,15 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 			});
 	}
 
-	const jobClips: Record<string, unknown>[] = [];
 	const ids: string[] = [];
 	const F = flicksPerFrame(fps);
-	for (const { clip, span } of clips) {
+	const jobClip = async ({ clip, span }: (typeof clips)[number], strip: number) => {
 		const [s0, s1] = span;
 		const length = s1 - s0;
 		const source = clip.generator ? null : audioStream(clip);
-		if (!clip.generator && !source) continue; // (offline: silent)
+		if (!clip.generator && !source) return []; // (offline: silent)
 		const effects = clip.effects.filter((e) => e.enabled && audioProcessorFactory(e.effectId));
-		const placed = spans.get(clip.clipId);
+		const placed = spans.get(clip);
 		let audio: Audio | null = null;
 		let channels = 0;
 		if (placed) {
@@ -332,32 +345,42 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 		const rate = F * clip.speed.rate;
 		const animated = isAnimated(clip.volumeDb);
 		ids.push(clip.clipId);
-		jobClips.push({
-			strip: inputs ? 0 : index.get(clip.trackId)!,
-			s0,
-			s1,
-			start: clip.start,
-			duration: clip.duration,
-			sourceIn: clip.sourceIn,
-			flicksPerFrame: clip.speed.reverse ? -rate : rate,
-			gainDb: clip.gainDb,
-			volumeDb: animated ? lane(clip.volumeDb, 'a clip volume') : { value: clip.volumeDb.value },
-			pan: isAnimated(clip.pan) ? lane(clip.pan, 'a clip pan') : { value: clip.pan.value },
-			constantPower: channels === 1 && clip.monoPanLaw === '-3dB',
-			...(clip.nestGain?.length ? { nest: clip.nestGain.map((r) => [r.start, r.end, r.db]) } : {}),
-			...(clip.fades?.length
-				? {
-						fades: clip.fades.map((f) => ({
-							rises: f.type === 'in',
-							start: f.start,
-							frames: f.frames,
-							curve: f.curve,
-							...(f.shape ? { cosine: f.shape.type === 'cosine', value: clampFadeValue(f.shape.value) } : {}),
-						})),
-					}
-				: {}),
-			audio,
-		});
+		return [
+			{
+				strip,
+				s0,
+				s1,
+				start: clip.start,
+				duration: clip.duration,
+				sourceIn: clip.sourceIn,
+				flicksPerFrame: clip.speed.reverse ? -rate : rate,
+				gainDb: clip.gainDb,
+				volumeDb: animated ? lane(clip.volumeDb, 'a clip volume') : { value: clip.volumeDb.value },
+				pan: isAnimated(clip.pan) ? lane(clip.pan, 'a clip pan') : { value: clip.pan.value },
+				constantPower: channels === 1 && clip.monoPanLaw === '-3dB',
+				...(clip.nestGain?.length ? { nest: clip.nestGain.map((r) => [r.start, r.end, r.db]) } : {}),
+				...(clip.fades?.length
+					? {
+							fades: clip.fades.map((f) => ({
+								rises: f.type === 'in',
+								start: f.start,
+								frames: f.frames,
+								curve: f.curve,
+								...(f.shape
+									? { cosine: f.shape.type === 'cosine', value: clampFadeValue(f.shape.value) }
+									: {}),
+							})),
+						}
+					: {}),
+				audio,
+			},
+		];
+	};
+	const jobParts = [];
+	for (const { part, clips, strips, stripOf } of parts) {
+		const own: Record<string, unknown>[] = [];
+		for (const c of clips) own.push(...(await jobClip(c, stripOf(c.clip))));
+		jobParts.push({ start: part.start, length: part.length, strips, clips: own });
 	}
 	const out = conversionMatrix(masterLayout, outputLayout, o.mixdown ?? 'frontRear');
 	const pack = o.keep ? join(o.cacheDir, hash(['pack', snap.sequenceId, sr, out]), 'mix.pack') : null;
@@ -366,8 +389,6 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 			version: JOB_VERSION,
 			sampleRate: sr,
 			fps: [fps.num, fps.den],
-			start: o.startSample,
-			length: o.length,
 			ffmpeg: tool.binary,
 			ffmpegArgs: tool.before,
 			out,
@@ -375,8 +396,8 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 			clipFold: conversionMatrix('5.1', 'stereo'),
 			...(pack ? { pack } : {}),
 			files,
-			strips: jobStrips,
-			clips: jobClips,
+			parts: jobParts,
+			joinFade: joinFadeSamples(sr),
 		},
 		stems,
 		pack,

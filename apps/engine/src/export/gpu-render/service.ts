@@ -13,13 +13,15 @@ import { JobError } from '../../jobs/types.ts';
 import type { MediaRecord } from '../../media/registry.ts';
 import { clipsOf } from '../../raster/planner.ts';
 import type { RasterService } from '../../raster/service.ts';
+import type { Ffmpeg } from '../../tools/ffmpeg.ts';
 import { resolveNativeBinary } from '../../tools/native-binary.ts';
 import { type BakedMessage, bakeFrames } from '../../web-capture/baked.ts';
 import { WEB_CAPTURE_VERSION, type WebCaptureService } from '../../web-capture/service.ts';
 import type { PlannedExport } from '../planner.ts';
 import { snapshotOfRanges } from '../range-renderer.ts';
-import { type GpuEncoder, type GpuState, gpuEncoder } from './eligible.ts';
+import { type GpuEncoder, type GpuState, gpuColor, gpuDepth, gpuEncoder } from './eligible.ts';
 import { FILE_MEDIA, fileSnapshot } from './file-snapshot.ts';
+import { PlanPictures } from './pictures.ts';
 import type { PlanRequest, PlanResult } from './plan.ts';
 import { PlanPool } from './plan-pool.ts';
 import { RenderFailure, type RenderPicture, RenderProcess } from './process.ts';
@@ -43,12 +45,14 @@ const RUN_SEC = 30;
 
 export type Piece = { start: number; end: number };
 export type RefusedPiece = Piece & { refusals: Refusal[] };
+/** How a plan draws its frames. */
+type Drawn = Pick<PlanRequest, 'scale' | 'depth' | 'transparent'>;
 type Drawing = Pick<PlannedExport, 'snapshot' | 'media' | 'document'>;
 
 type Options = {
 	raster: RasterService;
 	webCapture: WebCaptureService;
-	ffmpeg: string | null;
+	ff: Ffmpeg;
 	/** Finished text pictures (raster cache). */
 	rasterCache: string;
 	env: Record<string, string | undefined>;
@@ -69,16 +73,22 @@ export class GpuRenderService {
 	private drawing = 0;
 	private readonly waiting: (() => void)[] = [];
 	private readonly plans: PlanPool;
+	private readonly pictures: PlanPictures;
 	private probe: Promise<GpuState> | null = null;
 	private last: GpuState = { ready: false, reason: 'the GPU renderer has not started yet' };
 	private identity: string | null = null;
 
 	constructor(private readonly o: Options) {
+		this.pictures = new PlanPictures(o.raster, o.ff);
 		this.plans = new PlanPool(
 			{
 				measure: (items) => Promise.all(items.map((i) => o.raster.size(i.scene, i.pieces))),
 				fonts: (names) => o.raster.fontFiles(names),
 				drawnFile: (media) => o.raster.drawnFile(media),
+				plainScenes: (scenes) => o.raster.drawable(scenes),
+				storedBake: (bake) => this.pictures.stored(bake),
+				bakePicture: (of) => this.pictures.one(of),
+				decodePicture: (of) => this.pictures.decode(of),
 			},
 			LANES,
 			o.env,
@@ -108,7 +118,8 @@ export class GpuRenderService {
 		if (render.path === null) return no(render.reason);
 		const raster = this.o.raster.unavailable();
 		if (raster) return no(raster);
-		if (!this.o.ffmpeg) return no('ffmpeg is not available');
+		const { ffmpeg } = this.o.ff.bins;
+		if (!ffmpeg) return no('ffmpeg is not available');
 		try {
 			// Any OpenGL device: for tests, and for machines without NVIDIA once they are measured.
 			const device = this.o.env.JASPER_GPU_RENDER;
@@ -123,7 +134,7 @@ export class GpuRenderService {
 						...['--device', forced ?? 'nvidia', '--workers', String(workers)],
 						...['--memory', this.memory(memory), '--gpu-lanes', String(decoders)],
 					],
-					env: { JASPER_FFMPEG: this.o.ffmpeg! },
+					env: { JASPER_FFMPEG: ffmpeg },
 					...(this.o.log ? { log: this.o.log } : {}),
 				});
 				return this.process;
@@ -207,7 +218,7 @@ export class GpuRenderService {
 		on: { file(p: Piece, file: string): Promise<void>; progress?(frames: number): void },
 	): Promise<RefusedPiece[]> {
 		const { output, snapshot } = planned;
-		const encoder = gpuEncoder(output);
+		const encoder = { ...encoderSetup(gpuEncoder(output)), ...(await gpuColor(output, dir)) };
 		const { fps } = snapshot.settings;
 		const longest = (RUN_SEC * fps.num) / fps.den;
 		const queue: Piece[][] = [];
@@ -219,7 +230,11 @@ export class GpuRenderService {
 		const refused: RefusedPiece[] = [];
 		const drawn = new Map<number, number>();
 		const progress = () => on.progress?.([...drawn.values()].reduce((a, b) => a + b, 0));
-		const scale = output.width / snapshot.settings.width;
+		const how: Drawn = {
+			scale: output.width / snapshot.settings.width,
+			depth: gpuDepth(output),
+			transparent: !!output.alpha,
+		};
 		const again = new Set<number>();
 		let stopped: unknown = null;
 		if (this.tier && !this.drawing) await this.fit();
@@ -240,7 +255,7 @@ export class GpuRenderService {
 				const files: Promise<void>[] = [];
 				const since = Date.now();
 				try {
-					const plan = await this.plan(planned, run, scale);
+					const plan = await this.plan(planned, run, how);
 					const planMs = Date.now() - since;
 					const next = run[plan.pieces];
 					if (next) {
@@ -259,7 +274,7 @@ export class GpuRenderService {
 						{
 							output: folder,
 							cuts: mine.slice(1).map((p) => p.start),
-							...encoderSetup(encoder),
+							...encoder,
 						},
 						{
 							onFile: (f: FileEvent) => {
@@ -293,6 +308,10 @@ export class GpuRenderService {
 						return;
 					}
 					ctx.log(`gpu: frames ${run[0]!.start}-${run.at(-1)!.end}: ${e.code}: ${e.message}`);
+					if (e.code === 'E_DISK_FULL') {
+						stopped ??= new JobError('DISK_FULL', 'The disk is full writing the export', false);
+						return;
+					}
 					const left = [...waiting.values()];
 					// Less memory than thought: again with less. The device or the process failed: once more. The file or the
 					// plan: another path.
@@ -359,7 +378,7 @@ export class GpuRenderService {
 	): Promise<{ pictures: Map<number, RenderPicture>; refused: number[]; refusals: Refusal[] }> {
 		const pictures = new Map<number, RenderPicture>();
 		const attempt = async () => {
-			const plan = await this.plan(planned, frames, o.scale);
+			const plan = await this.plan(planned, frames, { scale: o.scale, depth: 8, transparent: false });
 			if (plan.pieces)
 				await this.run(
 					plan,
@@ -392,7 +411,7 @@ export class GpuRenderService {
 	private async plan(
 		planned: Drawing,
 		frames: PlanRequest['frames'],
-		scale: number,
+		how: Drawn,
 	): Promise<PlanResult & { job: number }> {
 		const spans = frames.map((f) => (typeof f === 'number' ? { start: f, end: f + 1 } : f));
 		const snapshot = snapshotOfRanges(planned.snapshot, spans);
@@ -401,7 +420,7 @@ export class GpuRenderService {
 		if (refusals.length)
 			// (which piece shows it is not worth finding out: a later run is planned without it)
 			return spans.length > 1 && typeof frames[0] !== 'number'
-				? this.planEach(planned, frames as readonly Piece[], scale)
+				? this.planEach(planned, frames as readonly Piece[], how)
 				: {
 						...{
 							job,
@@ -416,7 +435,14 @@ export class GpuRenderService {
 						refusedFrames: spans.map((s) => s.start),
 					};
 		const { facts, assets } = factsOf(planned);
-		const result = await this.plans.plan({ job, snapshot: portable(snapshot), scale, frames, facts, assets });
+		const result = await this.plans.plan({
+			job,
+			snapshot: portable(snapshot),
+			...how,
+			frames,
+			facts,
+			assets,
+		});
 		return { ...result, job };
 	}
 
@@ -424,12 +450,12 @@ export class GpuRenderService {
 	private async planEach(
 		planned: Drawing,
 		run: readonly Piece[],
-		scale: number,
+		how: Drawn,
 	): Promise<PlanResult & { job: number }> {
 		const bad = run.map((p) => unreadable(snapshotOfRanges(planned.snapshot, [p]), planned.media));
 		const n = bad.findIndex((r) => r.length > 0);
-		if (n <= 0) return this.plan(planned, [run[0]!], scale);
-		const plan = await this.plan(planned, run.slice(0, n), scale);
+		if (n <= 0) return this.plan(planned, [run[0]!], how);
+		const plan = await this.plan(planned, run.slice(0, n), how);
 		return plan.pieces === n ? { ...plan, refused: bad[n]! } : plan;
 	}
 
@@ -502,6 +528,7 @@ export class GpuRenderService {
 
 	close(): void {
 		this.plans.close();
+		this.pictures.close();
 		this.process?.close();
 	}
 }
@@ -560,7 +587,7 @@ function portable(snapshot: RenderSnapshot): RenderSnapshot {
 
 type MediaFacts = {
 	facts: Record<string, VideoFacts>;
-	/** Colour tables and configurations. */
+	/** What the planner may read itself. */
 	assets: Record<string, string>;
 	files: Record<string, string>;
 };
@@ -572,7 +599,7 @@ function factsOf(p: Drawing): MediaFacts {
 		for (const [id, m] of Object.entries(p.media)) {
 			f.files[id] = m.path;
 			const kind = p.document.media[id]?.kind;
-			if (kind === 'lut' || kind === 'color-config') f.assets[id] = m.path;
+			if (kind !== 'video' && kind !== 'audio') f.assets[id] = m.path;
 			const v = videoFacts(m.record);
 			if (v) f.facts[id] = v;
 		}

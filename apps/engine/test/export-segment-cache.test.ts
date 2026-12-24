@@ -2,6 +2,8 @@
 // nothing, an edit of one clip renders only the chunks that show it, and the joined file has the exact frames and
 // timestamps of an export rendered whole and the same picture, also at the joins.
 import { spawnSync } from 'node:child_process';
+import { readdirSync, readFileSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { ExportResultSchema } from '@jasper/api';
 import { compareVideos } from '@jasper/testkit/oracle';
 import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
@@ -71,6 +73,8 @@ async function exportOf(d: DocBuilder, cache: string, codec: 'h264' | 'prores', 
 	const ffmpeg = core.ffmpeg.run;
 	core.ffmpeg.run = (args, options) => {
 		if (/\/picture\.(mp4|mov)$/.test(args.at(-1) ?? '')) encoded.push(args.at(-1)!);
+		// (mp4-join.ts joins MP4 and MOV; FFmpeg only what it cannot read)
+		if (args.includes('concat')) return Promise.reject(new Error('joined with FFmpeg'));
 		if (encoded.length >= failFrom) return Promise.reject(new Error('the encoder broke'));
 		return ffmpeg.call(core.ffmpeg, args, options);
 	};
@@ -129,6 +133,14 @@ function framesOf(file: string): { pts: number; hash: string }[] {
 		.map((x) => ({ pts: Number(x[2]), hash: x.at(-1)! }));
 }
 
+function soundOf(file: string): string {
+	const r = spawnSync('ffmpeg', ['-v', 'error', '-i', file, '-map', '0:a:0', '-f', 'md5', '-'], {
+		encoding: 'utf8',
+	});
+	expect(r.status, r.stderr).toBe(0);
+	return r.stdout;
+}
+
 describe('export segment cache', { timeout: 600_000 }, () => {
 	it('renders nothing for an unchanged project and only the edited chunks after an edit', async () => {
 		const { d, clip } = await doc();
@@ -151,6 +163,7 @@ describe('export segment cache', { timeout: 600_000 }, () => {
 		for (const [i, f] of after.entries()) if (i < 60) expect(f, `frame ${i}`).toEqual(before[i]);
 		const whole = await run(d, '0');
 		expect(whole.result.reusedFrames).toBeUndefined();
+		expect(soundOf(edited.file)).toBe(soundOf(whole.file));
 		const q = compareVideos(whole.file, edited.file);
 		expect(q.frames).toHaveLength(150);
 		for (const [f, v] of q.frames.entries()) expect(v.ssim, `frame ${f}`).toBeGreaterThanOrEqual(0.98);
@@ -182,6 +195,24 @@ describe('export segment cache', { timeout: 600_000 }, () => {
 		for (const [i, t] of times.entries()) expect(t).toBeCloseTo((i * 1001) / 30000, 5);
 		expect(packets[0]!.flags).toContain('K');
 		expect(packets.filter((p) => p.flags.includes('K')).length).toBeGreaterThanOrEqual(encoded);
+	});
+
+	it('draws a kept chunk again when its bytes changed on the disk', async () => {
+		const { d } = await doc();
+		d.tx([{ type: 'clip.addSolid', at: 0, duration: 150, track: 'V3', color: [0.7, 0.1, 0.2, 0.5] }]);
+		const first = await run(d, '0.5-2');
+		const root = join(app.appdir, 'cache', 'export-segments');
+		const newest = readdirSync(root)
+			.map((k) => join(root, k, 'picture.mp4'))
+			.sort((a, b) => statSync(b).mtimeMs - statSync(a).mtimeMs)[0]!;
+		const bytes = readFileSync(newest);
+		bytes[bytes.length >> 1]! ^= 0xff;
+		writeFileSync(newest, bytes);
+		// (the earlier file itself was touched: it is not given out as this export's)
+		utimesSync(first.file, 1, 1);
+		const again = await run(d, '0.5-2');
+		expect(again.encoded).toBe(1);
+		expect(framesOf(again.file)).toEqual(framesOf(first.file));
 	});
 
 	it('a failed export keeps the chunks it finished', async () => {

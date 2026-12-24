@@ -1,7 +1,6 @@
 // Planning threads: one is kept ready, the others start when they are needed and end after a while without work. A thread that dies fails its pieces, never
 // the engine; where none can start (vitest, `JASPER_GPU_PLAN_WORKER=off`) pieces are planned in this thread.
 import type { Worker } from 'node:worker_threads';
-import type { MediaHandle } from '@jasper/project';
 import { JobError } from '../../jobs/types.ts';
 import { resolveWorkerModule, startWorker } from '../../tools/worker-module.ts';
 import { type PlanHost, type PlanRequest, type PlanResult, planPiece } from './plan.ts';
@@ -61,13 +60,8 @@ export class PlanPool {
 		worker.on('message', (m: FromWorker) => {
 			if ('ready' in m) return;
 			if ('ask' in m) {
-				const answer: Promise<unknown> =
-					m.what === 'measure'
-						? this.host.measure(m.with as Parameters<PlanHost['measure']>[0])
-						: m.what === 'fonts'
-							? this.host.fonts(m.with as string[])
-							: this.host.drawnFile(m.with as MediaHandle);
-				answer.then(
+				const call = this.host[m.what] as (body: unknown) => Promise<unknown>;
+				call(m.with).then(
 					(value) => this.post(t, { answer: m.ask, value }),
 					(e: Error) => this.post(t, { answer: m.ask, error: e?.message ?? String(e) }),
 				);

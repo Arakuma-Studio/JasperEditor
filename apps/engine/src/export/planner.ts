@@ -936,8 +936,9 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 		normalize: audioOut.normalize,
 		...(video?.bitrateKbps ? { bitrateKbps: video.bitrateKbps } : {}),
 		...(video?.proresProfile ? { proresProfile: video.proresProfile } : {}),
+		// (a transparent master is a picture alone)
 		...(video?.alpha ? { alpha: true } : {}),
-		...(settings.videoOnly ? { videoOnly: true } : {}),
+		...(settings.videoOnly || video?.alpha ? { videoOnly: true } : {}),
 		...(video?.keyframeInterval ? { gop: video.keyframeInterval } : {}),
 		...(anamorphic ? { pixelAspect: { ...fmt.par } } : {}),
 	};
@@ -993,6 +994,18 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 	if (settings.engine === 'gpu' && !gpu)
 		throw new PlanError('PATH_NOT_ELIGIBLE', 409, `The GPU renderer cannot make this export: ${gpuWhy}`, {
 			blockers: [{ path: 'gpu', reason: gpuWhy }],
+		});
+	if (
+		gpuWhy &&
+		deps.capabilities.gpu?.ready &&
+		settings.engine === 'auto' &&
+		!input.withoutGpu &&
+		!input.still
+	)
+		warnings.push({
+			code: 'GPU_REFUSED',
+			message: `The GPU renderer cannot make this export: ${gpuWhy}. It is rendered on another path, which takes longer`,
+			level: 'info',
 		});
 	if (gpu) blockers.length = 0;
 	else blockers.unshift(...classifyNative());

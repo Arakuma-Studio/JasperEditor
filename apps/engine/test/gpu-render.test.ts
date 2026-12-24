@@ -1,6 +1,7 @@
 // Exports and stills through jasper-render (docs/wp-notes/gpu-render.md), on OpenGL in software: the same picture and
 // tags as today's path, a clip it refuses drawn by that path within the same file, a still, and a renderer that dies.
 import { spawnSync } from 'node:child_process';
+import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { ExportResultSchema } from '@jasper/api';
 import { compareVideos } from '@jasper/testkit/oracle';
@@ -17,6 +18,7 @@ import {
 	ROOT,
 	register,
 	type TestApp,
+	tempAppdir,
 } from './helpers.ts';
 
 const built = resolveNativeBinary('render').path !== null && resolveNativeBinary('raster').path !== null;
@@ -58,7 +60,12 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		return d;
 	}
 
-	async function run(d: DocBuilder, engine: 'auto' | 'native', codec: 'prores' | 'h264' = 'prores') {
+	async function run(
+		d: DocBuilder,
+		engine: 'auto' | 'native',
+		codec: 'prores' | 'h264' = 'prores',
+		colorSpace = 'working',
+	) {
 		const core = coreServices(app);
 		const settings = {
 			sequenceId: d.seqId,
@@ -67,6 +74,7 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 			engine,
 			video: {
 				codec,
+				colorSpace,
 				width: 960,
 				height: 540,
 				frameRate: { num: 30000, den: 1001 },
@@ -121,6 +129,61 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		},
 	);
 
+	it('an HDR file in the colours and with the tags of today’s path', async () => {
+		const d = await doc();
+		const old = await run(d, 'native', 'prores', 'rec2100-pq');
+		const gpu = await run(d, 'auto', 'prores', 'rec2100-pq');
+		expect(gpu.result.renderPath).toBe('gpu');
+		same(old.file, gpu.file, old.result.frames!, 0.99);
+		expect(streams(gpu.file)).toEqual(streams(old.file));
+	});
+
+	it('a transparent ProRes 4444 keeps straight colours and the transparency of its layers', async () => {
+		const d = new DocBuilder('hd-1080p-30');
+		const { refs } = d.tx([
+			{ type: 'clip.addSolid', at: 0, duration: 15, track: 'V1', color: [0.8, 0.4, 0.2, 1], ref: '$s' },
+		]);
+		d.tx([
+			{ type: 'param.set', target: ['clip', refs.$s!, 'transform', 'scale'], value: 50 },
+			{ type: 'param.set', target: ['clip', refs.$s!, 'opacity'], value: 50 },
+		]);
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/exports',
+			headers: JSON_H,
+			payload: {
+				envelope: d.envelope(),
+				sequenceId: d.seqId,
+				settings: {
+					sequenceId: d.seqId,
+					range: { type: 'entire' },
+					container: 'mov',
+					engine: 'auto',
+					video: {
+						...{ codec: 'prores', proresProfile: '4444', alpha: true, width: 1920, height: 1080 },
+						...{ frameRate: { num: 30, den: 1 }, scaling: 'fit', quality: { mode: 'crf', value: 18 } },
+						encoderSpeed: 'fast',
+					},
+				},
+			},
+		});
+		expect(r.statusCode, r.body).toBe(202);
+		const { queue, exports } = coreServices(app);
+		const done = await queue.wait(r.json().id as string);
+		expect(done.result, JSON.stringify(done.error)).toMatchObject({ renderPath: 'gpu', frames: 15 });
+		const { stdout } = spawnSync(
+			'ffmpeg',
+			[
+				...['-v', 'error', '-i', (await exports.outputFile(done.id))!, '-frames:v', '1'],
+				...['-pix_fmt', 'rgba', '-f', 'rawvideo', '-'],
+			],
+			{ maxBuffer: 16 << 20 },
+		);
+		const at = (x: number, y: number) => [...stdout.subarray((y * 1920 + x) * 4, (y * 1920 + x) * 4 + 4)];
+		expect(at(20, 20)[3]).toBe(0);
+		for (const [i, v] of at(960, 540).entries()) expect(v).toBeCloseTo([204, 102, 51, 128][i]!, -0.6);
+	});
+
 	it('a clip it cannot draw takes today’s path within the same file, and is named', async () => {
 		const d = await doc('imports-interlaced.mkv');
 		const old = await run(d, 'native');
@@ -133,6 +196,57 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 			}),
 		]);
 		same(old.file, gpu.file, old.result.frames!, 0.99);
+	});
+
+	it('drawings, pages, animations, and the models, panoramas and letters of a 3D scene', async () => {
+		const dir = tempAppdir();
+		const file = (name: string, bytes: string | Buffer) => {
+			writeFileSync(join(dir, name), bytes);
+			return join(dir, name);
+		};
+		const flat = new DocBuilder('hd-1080p-30');
+		for (const [i, name] of ['imports-logo.svg', 'imports-doc.pdf', 'imports-anim.json'].entries())
+			flat.tx([
+				{
+					type: 'clip.place',
+					source: { mediaId: flat.addMedia(await register(app, fixture(name))) },
+					at: i * 10,
+					tracks: { video: 'V1' },
+					sourceRange: { in: { sourceFrames: 0 }, out: { sourceFrames: 10 } },
+				},
+			]);
+		const deep = new DocBuilder('hd-1080p-30');
+		const obj = file('tri.obj', 'v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n');
+		const model = deep.addMedia(await register(app, obj));
+		const head = '#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 4\n';
+		const sky = file('sky.hdr', Buffer.concat([Buffer.from(head), Buffer.alloc(4 * 2 * 4, 128)]));
+		const environmentMediaId = deep.addMedia(await register(app, sky));
+		const { refs } = deep.tx([
+			{ type: 'sequence.set3dRenderer', renderer: 'advanced' },
+			{ type: 'clip.place', source: { mediaId: model }, at: 0, tracks: { video: 'V1' } },
+			{ type: 'clip.addText', at: 0, duration: 10, track: 'V2', content: { text: 'GOLD' }, ref: '$t' },
+			{ type: 'clip.set3d', clipIds: ['$t'], enabled: true },
+			{ type: 'clip.addLight', at: 0, duration: 10, lightType: 'environment', environmentMediaId },
+		]);
+		deep.tx([
+			{ type: 'threeD.setGeometry', clipIds: [refs.$t!], extrusionDepth: 40 },
+			{ type: 'threeD.setSurface', clipIds: [refs.$t!], preset: 'gold' },
+		]);
+		const cells = [
+			...[5, 15, 21, 29].map((frame) => ({ document: 0, sequenceId: flat.seqId, frame })),
+			{ document: 1, sequenceId: deep.seqId, frame: 5 },
+		];
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/stills/sheet',
+			headers: JSON_H,
+			payload: { documents: [flat.envelope(), deep.envelope()], cells, width: 640 },
+		});
+		expect(r.statusCode, r.body).toBeLessThan(300);
+		const done = await coreServices(app).queue.wait(r.json().id as string);
+		expect(done.result, JSON.stringify(done.error)).toMatchObject({
+			cells: cells.map(({ frame }, index) => ({ index, frame, renderPath: 'gpu' })),
+		});
 	});
 
 	it('a renderer that dies in the middle of an export is started again', async () => {

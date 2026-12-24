@@ -11,6 +11,7 @@ import {
 	KIND,
 	message,
 	messageReader,
+	PROTOCOL,
 	ProgressSchema,
 	type RenderReport,
 	ReportSchema,
@@ -147,8 +148,11 @@ export class RenderProcess {
 			});
 			const on = (job: number, kind: number, body: Buffer) => {
 				if (kind === KIND.hello) {
+					const hello = HelloSchema.parse(JSON.parse(body.toString()));
+					if (hello.protocol !== PROTOCOL)
+						return end('is of another version than the engine: build it again (pnpm render:build)');
 					clearTimeout(timer);
-					return resolve({ child, hello: HelloSchema.parse(JSON.parse(body.toString())) });
+					return resolve({ child, hello });
 				}
 				this.receive(job, kind, body);
 			};

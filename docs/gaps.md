@@ -103,7 +103,7 @@ with SwiftShader (no GPU drivers); the workflow has never run on GitHub (nothing
 **Done when:** the Audio Meters show live levels (peak and RMS, clipping) during playback and export, an Audio Track
 Mixer and Clip Mixer edit track and clip volume / pan / mute / solo with automation, submixes route tracks, Modify ▸
 Audio Channels maps channels, and exports match the preview mix (sample-level oracle test).
-**Status (merged):** done — see [wp-notes/audio-mix.md](wp-notes/audio-mix.md): meters, both mixers, submixes, sends, automation, loudness (oracle against ffmpeg `ebur128` and EBU Tech 3341/3342), voice-over (takes placed compensating output + input latency, Latency Offset preference: spec 12 WP0.1), exports from the same offline mixer (D-42); Clip ▸ Modify ▸ Audio Channels came with `gaps` (AU-7). Limit: submixes are not timeline rows. Exports and Sound Check mix with `jasper-audio` when it is built; effects on a track, submix or the Mix, expressions on levels and exports of several ranges still go through the slower JavaScript mixer, and an edit that moves later clips keeps little of the last export's sound ([wp-notes/audio-native.md](wp-notes/audio-native.md)).
+**Status (merged):** done — see [wp-notes/audio-mix.md](wp-notes/audio-mix.md): meters, both mixers, submixes, sends, automation, loudness (oracle against ffmpeg `ebur128` and EBU Tech 3341/3342), voice-over (takes placed compensating output + input latency, Latency Offset preference: spec 12 WP0.1), exports from the same offline mixer (D-42); Clip ▸ Modify ▸ Audio Channels came with `gaps` (AU-7). Limit: submixes are not timeline rows. Exports and Sound Check mix with `jasper-audio` when it is built; effects on a track, submix or the Mix and expressions on levels still go through the slower JavaScript mixer, and a cut in the middle encodes up to half of the AAC again ([wp-notes/audio-native.md](wp-notes/audio-native.md)).
 
 ### audio-fx
 **Done when:** the core Premiere audio effects (parametric EQ, compressor, limiter, DeNoise, DeReverb, delay, reverb,
@@ -331,6 +331,18 @@ CANVAS_NESTED.
 compositor for those stacks, golden scenes against computed references. Limits: a flat stack composites in RGBA8
 (≤ 1 code value from Chrome's own compositing); these stacks export through Remotion or the layer bake, as the
 planner already said.
+
+### gpu-render
+- **What the GPU export path leaves to the slower one** ([gpu-render.md](wp-notes/gpu-render.md)): non-square pixels, a
+  file larger than the sequence, another aspect ratio or frame rate, encoders other than NVENC and those whose chunks join
+  by copy, 10-bit H.264, stills that are transparent or not Rec. 709, image sequences, layered pictures, interlaced
+  footage. The plan or the result names the reason.
+- The slower paths and the preview's compositions draw two things differently: a Gaussian Blur alone on an adjustment
+  layer over blend modes (3 px look like ≈ 4.5; the GPU path draws 3), and such a blur over a coloured background darkens
+  the frame's edge.
+- Web compositions captured during a busy cold export can differ from one time to the next, once in a while with a frame
+  that misses a glow (measured, [gpu-render.md](wp-notes/gpu-render.md)). The frames are kept, so later exports repeat it.
+- A full disk during a GPU export is only tested in the renderer, not under the whole engine.
 
 ### ui-perf
 **Done when:** the editor stays responsive at scale: a drag on 1 000 clips within a frame budget, 5 000 clips

@@ -84,8 +84,9 @@ import type { BeatService } from '../audio/beats.ts';
 import { isLoopbackHost } from '../context.ts';
 import { isProjectId } from '../projects/store.ts';
 import type { ProposalService } from '../proposals/service.ts';
+import { CheckAhead } from '../sound-design/ahead.ts';
 import { type BedDeps, BedInputError, planBeds, planRoomTone, runBedJob } from '../sound-design/beds.ts';
-import { runSoundCheck } from '../sound-design/check.ts';
+import { runSoundCheck, type SoundCheckDeps } from '../sound-design/check.ts';
 import { runProposalCheckJob } from '../sound-design/check-proposal.ts';
 import { mixAnalysis, planDelivery, runDelivery } from '../sound-design/delivery.ts';
 import { type EngineCueSource, EngineCueSources } from '../sound-design/engine-cues.ts';
@@ -263,23 +264,32 @@ export default async function soundDesignRoutes(app: FastifyInstance): Promise<v
 		return out;
 	});
 
+	const checkDeps: SoundCheckDeps = {
+		agent: agentOf,
+		engineCues: () => engineCues,
+		sounds: () => services.sounds as SoundService | undefined,
+		ffmpeg: core.ffmpeg,
+		registry: core.registry,
+		get registries() {
+			return defaultRegistries(mgRegistry); // (templates come and go)
+		},
+		mgTemplates: mgRegistry,
+		proposals: proposalsOf,
+		profiles: () => profiles,
+		keptReport: async (pid, sequenceId) => {
+			const r = await reports.get(pid, sequenceId);
+			return r ? { result: r.result, jobId: r.jobId } : null;
+		},
+	};
+	const lastExport = async (pid: string) => (await core.exports.soundAhead.last(pid))?.settings.audio;
+	const ahead = new CheckAhead(checkDeps, lastExport);
+	core.queue.registerRunner('sound-check-ahead', ahead.run);
+	const offAhead = core.idle.register(ahead.source);
+	app.addHook('onClose', async () => offAhead());
 	core.queue.registerRunner('sound-check', async (ctx) => {
 		const proposalCheck = !!(ctx.input as { request?: { proposalId?: unknown } } | null)?.request?.proposalId;
-		const result: SoundCheckResult = await (proposalCheck ? runProposalCheckJob : runSoundCheck)(ctx, {
-			agent: agentOf,
-			engineCues: () => engineCues,
-			sounds: () => services.sounds as SoundService | undefined,
-			ffmpeg: core.ffmpeg,
-			registry: core.registry,
-			registries: defaultRegistries(mgRegistry),
-			mgTemplates: mgRegistry,
-			proposals: proposalsOf,
-			profiles: () => profiles,
-			keptReport: async (pid, sequenceId) => {
-				const r = await reports.get(pid, sequenceId);
-				return r ? { result: r.result, jobId: r.jobId } : null;
-			},
-		});
+		const run = proposalCheck ? runProposalCheckJob : runSoundCheck;
+		const result: SoundCheckResult = await run(ctx, checkDeps);
 		// a proposal check is of a document that does not exist (P6-E5): it never replaces the kept report
 		if (!ctx.signal.aborted && !result.proposal) await reports.save(result.projectId, result, ctx.job.id);
 		return result;

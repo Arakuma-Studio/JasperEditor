@@ -193,7 +193,7 @@ export class RasterService {
 	}
 
 	/** What the process draws: the frames of an animation become SVGs first. */
-	private async drawable(scenes: readonly Scene[]): Promise<(Plain | Refused)[]> {
+	async drawable(scenes: readonly Scene[]): Promise<(Plain | Refused)[]> {
 		const frames = new Map<string, Set<number>>();
 		for (const s of scenes)
 			if (s.type === 'lottie') frames.set(s.file, (frames.get(s.file) ?? new Set()).add(s.frame));

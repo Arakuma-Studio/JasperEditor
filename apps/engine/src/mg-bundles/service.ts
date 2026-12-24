@@ -38,7 +38,7 @@ import { Ffmpeg } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, readJsonOrNull } from '../tools/fs.ts';
 import { binaryNames } from '../tools/lgpl.ts';
 import type { CoreServices } from '../tools/services.ts';
-import { type CaptureRequest, type FrameSpan, IDLE_NICE } from '../web-capture/service.ts';
+import type { CaptureRequest, FrameSpan } from '../web-capture/service.ts';
 import type { FrameStore } from '../web-capture/store.ts';
 import { hashBundleDir, listBundleFiles } from './hash.ts';
 import {
@@ -1186,22 +1186,16 @@ export class MgBundleService {
 		if (!wanted || span.end > wanted.frameCount) return false;
 		try {
 			const lanes = Math.max(1, concurrency ?? (ctx.slots || MG_PRERENDER_SLOTS));
-			const { dir } = await this.core.webCapture.capture(wanted, {
+			await this.core.webCapture.master(ff, wanted, span, out, {
 				signal: ctx.signal,
 				lanes,
-				idle,
-				log: (l) => ctx.log(l),
-				onProgress: (n, total) =>
-					ctx.progress((n / total) * 0.7, { stage: `Capturing frames ${n}/${total}` }),
-			});
-			await this.core.webCapture.encode(ff, dir, span, req.fps, out, {
 				encoders: lanes,
-				...(idle ? { nice: IDLE_NICE } : {}),
-				signal: ctx.signal,
+				idle,
 				trackChild: ctx.trackChild,
-				onFrames: (n) =>
-					ctx.progress(0.7 + (n / req.durationFrames) * 0.15, {
-						stage: `Encoding ${n}/${req.durationFrames}`,
+				log: (l) => ctx.log(l),
+				onProgress: (n, encoded, total) =>
+					ctx.progress((n * 0.7 + encoded * 0.15) / total, {
+						stage: n < total ? `Capturing frames ${n}/${total}` : `Encoding ${encoded}/${total}`,
 					}),
 			});
 			return true;

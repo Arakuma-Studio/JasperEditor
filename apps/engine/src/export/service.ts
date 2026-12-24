@@ -64,7 +64,7 @@ import { layoutOf, type MixdownResult, type MixSource, renderMixdown } from '../
 import { describeEngine } from '../audio/native/mix.ts';
 import type { UrlSigner } from '../auth/signed-url.ts';
 import type { CacheService } from '../cache/service.ts';
-import { writeHdrBoxes } from '../color/hdr-boxes.ts';
+import { BoxError, writeHdrBoxes } from '../color/hdr-boxes.ts';
 import {
 	colorTagArgs,
 	displayLutFilter,
@@ -135,6 +135,14 @@ import {
 	memoryRoom,
 	overlaysFrom,
 } from './memory.ts';
+import {
+	DamagedPieceError,
+	fileChecksum,
+	isQuickTime,
+	joinPieces,
+	type PieceFile,
+	readPiece,
+} from './mp4-join.ts';
 import { buildNativeGraph, coverCandidate, mixAudioFilters, motionCovers } from './native.ts';
 import {
 	type DeferredLayer,
@@ -176,6 +184,7 @@ import {
 	chunkKey,
 	exportChunks,
 	type SegmentCachePolicy,
+	type SegmentMeta,
 	SegmentStore,
 	segmentCachePolicyFromEnv,
 } from './segment-cache.ts';
@@ -200,6 +209,7 @@ import {
 	smartCodecOf,
 	smartPieces,
 } from './smart.ts';
+import { SoundAhead } from './sound-ahead.ts';
 import {
 	CREDITS_DIR,
 	CREDITS_FILE_RE,
@@ -392,6 +402,7 @@ export class ExportService {
 			this.withRequestCleanup(ctx, () => this.runExport(ctx)),
 		);
 		this.deps.queue.registerRunner('export-chunk', this.ahead.run);
+		this.deps.queue.registerRunner('export-sound', this.soundAhead.run);
 		this.deps.queue.registerRunner('still', (ctx) => this.withRequestCleanup(ctx, () => this.runStill(ctx)));
 		this.deps.queue.registerRunner('still-sheet', (ctx) =>
 			this.withRequestCleanup(ctx, () => this.runStillSheet(ctx)),
@@ -1322,6 +1333,7 @@ export class ExportService {
 		const planned = await this.planOnce(req);
 		if (planned.plan.path === 'gpu')
 			await this.ahead.remember(planned.document.projectId, req.sequenceId, req.settings).catch(() => {});
+		await this.soundAhead.remember(req, planned).catch(() => {});
 		const file = await this.storeRequest({ kind: 'export', request: req });
 		const cores = this.deps.queue.totalSlots;
 		const seqName = sequenceName(planned);
@@ -2681,6 +2693,12 @@ export class ExportService {
 				);
 		}
 		if (new Set(checks.map((c) => c.hash)).size > 1) return false;
+		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
+		const pieces = parts.map((p) => Promise.resolve({ file: p.file, crc: null }));
+		if (await report.time('join', () => this.joinFiles(planned, pieces, output, sound, ctx))) {
+			for (const p of parts) await rm(p.file, { force: true });
+			return true;
+		}
 		const scratch = await ctx.scratchDir();
 		const list = join(scratch, 'segments.txt');
 		await writeFile(list, `${parts.map((p) => `file '${p.file.replace(/'/g, "'\\''")}'`).join('\n')}\n`);
@@ -2692,7 +2710,6 @@ export class ExportService {
 			...(ext !== 'webm' ? ['-movflags', '+faststart'] : []),
 			...['-f', ext, output],
 		];
-		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
 		ctx.log(`ffmpeg ${commandLine(args)}`);
 		await report.time('join', () => this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild }));
 		for (const p of parts) await rm(p.file, { force: true });
@@ -2706,7 +2723,12 @@ export class ExportService {
 	private async renderAudio(
 		planned: PlannedExport,
 		ctx: JobContext,
-		opts: { deliver?: boolean; onProgress?: (fraction: number, stage: string) => void } = { deliver: true },
+		opts: {
+			deliver?: boolean;
+			/** `MixdownOptions.background`. */
+			background?: number;
+			onProgress?: (fraction: number, stage: string) => void;
+		} = { deliver: true },
 	): Promise<MixdownResult> {
 		ctx.progress(0, { stage: 'Mixing audio' });
 		const o = planned.output;
@@ -2777,6 +2799,7 @@ export class ExportService {
 						}
 					: {}),
 				scratchDir,
+				...(opts.background ? { background: opts.background } : {}),
 				signal: ctx.signal,
 				onSpawn: ctx.trackChild,
 				onProgress,
@@ -2925,6 +2948,8 @@ export class ExportService {
 		const c = planned.output.color;
 		const container = planned.output.encoder?.container;
 		if (!c?.hdr || (container !== 'mp4' && container !== 'mov')) return;
+		// (jasper-render writes them with its own encoder)
+		if (planned.plan.path === 'gpu' && !('ffmpeg' in gpuEncoder(planned.output))) return;
 		const md = c.hdr.masteringDisplay;
 		const p = MASTERING_PRIMARIES[md.primaries];
 		await writeHdrBoxes(
@@ -3760,37 +3785,50 @@ export class ExportService {
 	}
 	private readonly fontHashes = new FileHashCache();
 
-	/** The frame count, decode order and parameter sets of an encoded chunk; refused when its frames are not exact. */
+	/** What an encoded chunk holds; refused when its frames are not exact. */
 	private async inspectSegment(
 		planned: PlannedExport,
 		p: RangeOutput,
 		signal: AbortSignal,
-	): Promise<{ frames: number; parameters: string; reorder: number }> {
+	): Promise<SegmentMeta> {
+		const [piece, crc] = await Promise.all([
+			readPiece(p.file).catch((e) => {
+				if (!(e instanceof BoxError)) throw e;
+				return this.probePiece(p.file, signal);
+			}),
+			fileChecksum(p.file),
+		]);
+		const expected = p.end - p.start;
+		if (
+			piece.times.length !== expected ||
+			!piece.startsWithKey ||
+			!constantRate(piece.times, planned.output.fps)
+		)
+			throw new JobError(
+				'FRAME_COUNT_MISMATCH',
+				`Expected ${expected} frames in frames ${p.start}–${p.end}, starting with a key frame at a constant rate; the segment has ${piece.times.length}`,
+				true,
+				{ expected, actual: piece.times.length },
+			);
+		return { frames: expected, parameters: piece.parameters, reorder: piece.reorder, crc };
+	}
+
+	/** A piece that is not a plain MP4 / MOV (WebM), read by ffprobe. */
+	private async probePiece(file: string, signal: AbortSignal) {
 		const [packets, streams] = await Promise.all([
-			readSourceFrames(this.deps.ff, p.file, signal),
+			readSourceFrames(this.deps.ff, file, signal),
 			this.deps.ff.probeJson(
 				[
 					...['-show_data_hash', 'SHA256', '-select_streams', 'v:0'],
-					...['-show_entries', 'stream=extradata_hash', p.file],
+					...['-show_entries', 'stream=extradata_hash', file],
 				],
 				{ signal },
 			),
 		]);
-		const expected = p.end - p.start;
-		if (
-			packets.times.length !== expected ||
-			packets.gopStarts[0] !== 0 ||
-			!constantRate(packets.times, planned.output.fps)
-		)
-			throw new JobError(
-				'FRAME_COUNT_MISMATCH',
-				`Expected ${expected} frames in frames ${p.start}–${p.end}, starting with a key frame at a constant rate; the segment has ${packets.times.length}`,
-				true,
-				{ expected, actual: packets.times.length },
-			);
+		const { times, reorder, gopStarts } = packets;
 		const parameters =
 			(streams.streams as { extradata_hash?: string }[] | undefined)?.[0]?.extradata_hash ?? '';
-		return { frames: expected, parameters, reorder: packets.reorder };
+		return { times, reorder, parameters, startsWithKey: gopStarts[0] === 0 };
 	}
 
 	/** Chunks of the next export, drawn while the editor is idle. */
@@ -3823,6 +3861,17 @@ export class ExportService {
 			} finally {
 				await rm(dir, { recursive: true, force: true });
 			}
+		},
+	});
+
+	/** The sound of the next export, rendered while the editor is idle. */
+	readonly soundAhead: SoundAhead = new SoundAhead({
+		dir: () => join(this.deps.rendersDir, '.last'),
+		available: () => !!this.deps.ff.bins.audio?.binary,
+		plan: ({ document, revision, sequenceId, settings }) =>
+			this.planOnce({ envelope: { revision, document: adoptDocument(document) }, sequenceId, settings }),
+		render: async (ctx, planned) => {
+			await this.renderAudio(planned, ctx, { deliver: true, background: ctx.slots });
 		},
 	});
 
@@ -3876,9 +3925,7 @@ export class ExportService {
 		const same = await Promise.all(
 			c.mediaIds.map((id) => (planned.media[id] ? fileMatches(planned.media[id].record) : true)),
 		);
-		return store && same.every(Boolean)
-			? store.commit(c.key, p.file, meta)
-			: { file: p.file, meta: { v: 1, bytes: 1, ...meta } };
+		return store && same.every(Boolean) ? store.commit(c.key, p.file, meta) : { file: p.file, meta };
 	}
 
 	/**
@@ -3895,6 +3942,8 @@ export class ExportService {
 		/** Null = the pieces are not kept (the GPU renderer still draws a long range in several). */
 		policy: SegmentCachePolicy | null,
 		mix?: Promise<MixdownResult | null>,
+		/** Pieces were found damaged and dropped already. */
+		again = false,
 	): Promise<Awaited<ReturnType<ExportService['renderPlanned']>>> {
 		const report = this.report(ctx);
 		const o = planned.output;
@@ -3939,10 +3988,12 @@ export class ExportService {
 			);
 			have.set(c.key, done);
 			if (store && done.file !== p.file) await pin(store.dirOf(c.key));
+			waiting.get(c.key)!.resolve(done);
 		};
 		const warnings: { code: string; message: string }[] = [];
 		const whole = async (why: string) => {
 			ctx.log(`segments: ${why}; rendering the export as one`);
+			await stopJoining();
 			report.reusedFrames = null;
 			return this.renderPlanned(
 				ctx,
@@ -3955,6 +4006,29 @@ export class ExportService {
 		const soxr = await hasSoxr(this.deps.ff);
 		const sound = this.segmentSound(planned, audioP, soxr, ctx, ctx.signal);
 		sound.catch(() => {});
+		const same = `${keyed.map((c) => c.key).join()}|${canonicalJson(o.fps)}`;
+		const joinedBefore = missing.size ? false : await this.reuseJoined(same, await sound, output);
+		// The file is written while the pieces are drawn: each goes in as soon as those before it are there.
+		const stop = new AbortController();
+		const waiting = new Map(keyed.map((c) => [c.key, deferred<CachedSegment>()]));
+		for (const [key, part] of have) waiting.get(key)!.resolve(part);
+		const joining = joinedBefore
+			? Promise.resolve()
+			: this.joinChunks(
+					planned,
+					keyed,
+					keyed.map((c) => waiting.get(c.key)!.promise),
+					output,
+					sound,
+					{ ...ctx, signal: AbortSignal.any([ctx.signal, stop.signal]) },
+					await this.replacesFile(req),
+				);
+		joining.catch(() => {});
+		const stopJoining = async () => {
+			stop.abort();
+			for (const w of waiting.values()) w.reject(stop.signal.reason);
+			await joining.catch(() => {});
+		};
 		try {
 			const native = [...missing.values()].filter((c) => !c.route);
 			const nativeFrames = native.reduce((n, c) => n + c.end - c.start, 0);
@@ -3975,7 +4049,9 @@ export class ExportService {
 						const why = [...new Set(refused.flatMap((r) => r.reasons))];
 						const text = `${why.slice(0, 10).join('; ')}${why.length > 10 ? `; and ${why.length - 10} more` : ''}`;
 						// (nothing for it to join: the other path makes the file at once)
-						if (refused.length === native.length && !reused) {
+						// (nor can another path's pieces of a wide or HDR file be encoded here: they come as Rec. 709)
+						const alone = !('ffmpeg' in gpuEncoder(o)) && !isPlainRec709Output(o.color);
+						if (alone || (refused.length === native.length && !reused)) {
 							const r = await whole(`the GPU renderer cannot draw them (${text})`);
 							return { ...r, warnings: [gpuRefusedWarning(refused, text), ...r.warnings] };
 						}
@@ -4023,8 +4099,24 @@ export class ExportService {
 			const parts = keyed.map((c) => have.get(c.key)!);
 			if (new Set(parts.map((p) => p.meta.parameters)).size > 1)
 				return await whole('the segments were encoded with different parameter sets');
-			await this.joinChunks(planned, keyed, parts, output, await sound, ctx);
+			try {
+				if (!joinedBefore) {
+					const what = `${parts.length} segments${o.videoOnly ? '' : ' and the sound'}`;
+					ctx.progress(0.97, { stage: `Joining ${what}` });
+					await report.time('join', () => joining);
+					await this.keepJoined(same, await sound, output);
+				}
+			} catch (e) {
+				if (!(e instanceof DamagedPieceError) || !store || again) throw e;
+				const bad = new Set<string>();
+				for (const p of new Set(parts))
+					if ((await fileChecksum(p.file).catch(() => null)) !== p.meta.crc) bad.add(p.file);
+				ctx.log(`segments: ${bad.size} kept pieces are damaged; they are drawn again`);
+				for (const file of bad) await store.drop(file);
+				return await this.renderCached(ctx, req, planned, output, policy, audioP, true);
+			}
 		} finally {
+			await stopJoining();
 			for (const dir of own) await rm(dir, { recursive: true, force: true });
 		}
 		return {
@@ -4110,17 +4202,69 @@ export class ExportService {
 		}
 	}
 
-	/** Joins cached chunks and the sound by stream copy, every frame on the export's own frame grid. */
+	/** Files joined lately: the pieces and the sound they were made from → the file as it was written. */
+	private readonly joined = new Map<string, { file: string; size: number; mtimeMs: number }>();
+
+	/** An export of the same pieces and sound is the file of the earlier one, while nobody changed that. */
+	private async reuseJoined(pieces: string, sound: string | null, output: string): Promise<boolean> {
+		const last = this.joined.get(`${pieces}|${sound && (await fileChecksum(sound))}`);
+		if (!last) return false;
+		try {
+			const st = await stat(last.file);
+			if (st.size !== last.size || st.mtimeMs !== last.mtimeMs) return false;
+			await rm(output, { force: true });
+			await link(last.file, output);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	private async keepJoined(pieces: string, sound: string | null, file: string): Promise<void> {
+		const { size, mtimeMs } = await stat(file);
+		this.joined.set(`${pieces}|${sound && (await fileChecksum(sound))}`, { file, size, mtimeMs });
+		if (this.joined.size > 8) this.joined.delete(this.joined.keys().next().value!);
+	}
+
+	/** Whether the export replaces a file: `copyReplacing` then waits until the new one is on the disk. */
+	private async replacesFile(req: ExportStartRequest): Promise<boolean> {
+		const to = req.settings.destination;
+		return to?.type === 'path' && to.overwrite === true && (await exists(to.path));
+	}
+
+	/** Pieces whose checksum was right since the engine started, as they were then: read again only when they changed. */
+	private readonly checkedPieces = new Map<string, string>();
+
+	/** Joins chunks and the sound by stream copy as they come, every frame on the export's own frame grid. */
 	private async joinChunks(
 		planned: PlannedExport,
 		chunks: readonly { start: number; end: number }[],
-		parts: readonly CachedSegment[],
+		coming: readonly Promise<CachedSegment>[],
 		output: string,
-		sound: string | null,
+		soundP: Promise<string | null>,
 		ctx: JobContext,
+		sync: boolean,
 	): Promise<void> {
+		const all = Promise.all(coming);
+		all.catch(() => {});
+		const seen = new Map<string, string>();
+		const pieces = coming.map((c) =>
+			c.then(async (p) => {
+				const { ino, size, mtimeMs } = await stat(p.file);
+				const now = `${ino}:${size}:${mtimeMs}`;
+				seen.set(p.file, now);
+				return { file: p.file, crc: this.checkedPieces.get(p.file) === now ? null : p.meta.crc };
+			}),
+		);
+		for (const p of pieces) p.catch(() => {});
+		const sound = await soundP;
+		if (await this.joinFiles(planned, pieces, output, sound, ctx, sync)) {
+			if (this.checkedPieces.size > 10_000) this.checkedPieces.clear();
+			for (const [file, as] of seen) this.checkedPieces.set(file, as);
+			return;
+		}
 		const o = planned.output;
 		const ext = o.encoder!.container;
+		const parts = await all;
 		const list = join(await ctx.scratchDir(), 'chunks.txt');
 		const files = parts.map((p) => p.file);
 		await writeFile(list, pieceList(files, chunks, o.fps));
@@ -4130,26 +4274,12 @@ export class ExportService {
 			...['-map', '0:v:0'],
 			...(sound ? ['-map', '1:a:0', '-c', 'copy'] : ['-c:v', 'copy', '-an']),
 			...['-bsf:v', joinTiming(Math.max(...parts.map((p) => p.meta.reorder)), o.fps)],
+			...(ext === 'webm' ? [] : ['-movflags', '+faststart']),
+			...['-f', ext, output],
 		];
-		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
-		const mux = (index: readonly string[]) => {
-			const all = [...args, ...index, '-f', ext, output];
-			ctx.log(`ffmpeg ${commandLine(all)}`);
-			return this.deps.ff.run(all, { signal: ctx.signal, onSpawn: ctx.trackChild });
-		};
-		const report = this.report(ctx);
-		await report.time('join', async () => {
-			if (ext === 'webm') return mux([]);
-			// Room for the index in front: `faststart` writes the whole file twice. At most ≈ 44 bytes of index per frame and
-			// 28 per packet of sound; a file that needs more takes the second pass.
-			const seconds = (o.frames * o.fps.den) / o.fps.num;
-			const room = 16_384 + 44 * o.frames + (sound ? Math.ceil(seconds * 100) * 28 : 0);
-			return mux(['-moov_size', String(room)]).catch((e) => {
-				if (ctx.signal.aborted) throw e;
-				return mux(['-movflags', '+faststart']);
-			});
-		});
-		const joined = await report.time('frameCheck', () => readSourceFrames(this.deps.ff, output, ctx.signal));
+		ctx.log(`ffmpeg ${commandLine(args)}`);
+		await this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild });
+		const joined = await readSourceFrames(this.deps.ff, output, ctx.signal);
 		if (joined.times.length !== o.frames || !constantRate(joined.times, o.fps))
 			throw new JobError(
 				'FRAME_COUNT_MISMATCH',
@@ -4157,6 +4287,38 @@ export class ExportService {
 				true,
 				{ expected: o.frames, actual: joined.times.length },
 			);
+	}
+
+	/**
+	 * Joins pieces and sound with this engine's own writer (mp4-join.ts). False = not files it can join: FFmpeg does
+	 * (WebM, sample descriptions that are not the same, a layout it does not read).
+	 */
+	private async joinFiles(
+		planned: PlannedExport,
+		pieces: readonly Promise<PieceFile>[],
+		output: string,
+		sound: string | null,
+		ctx: JobContext,
+		sync = false,
+	): Promise<boolean> {
+		const { encoder, frames, fps } = planned.output;
+		const ext = encoder?.container ?? 'mp4';
+		if (ext === 'webm') return false;
+		try {
+			// (sample descriptions of sound are not the same in the two: FFmpeg writes them for the container)
+			if (sound && (await isQuickTime(sound)) !== (ext === 'mov')) {
+				const file = join(await ctx.scratchDir(), `copied-sound.${ext}`);
+				const args = ['-i', sound, '-map', '0:a:0', '-c', 'copy', '-f', ext, file];
+				await this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild });
+				sound = file;
+			}
+			await joinPieces({ pieces, frames, sound, fps, output, sync, signal: ctx.signal });
+			return true;
+		} catch (e) {
+			if (!(e instanceof BoxError)) throw e;
+			ctx.log(`joining with ffmpeg: ${e.message}`);
+			return false;
+		}
 	}
 
 	/**
@@ -4191,6 +4353,8 @@ export class ExportService {
 			const kept = policy && keepsGpuChunks(planned, policy) ? policy : null;
 			return this.renderCached(ctx, req, planned, output, kept, mix);
 		}
+		const gpu = this.deps.gpu?.known;
+		if (gpu && !gpu.ready) ctx.log(`gpu: not used: ${gpu.reason}`);
 		const encoder = planned.output.encoder;
 		let frames = 0;
 		let remotionOutput: 'direct' | 'intermediate' | undefined;
@@ -5567,9 +5731,9 @@ async function linked(src: string, dest: string): Promise<boolean> {
 
 /**
  * Places a finished file at `dest` (a hard link, or a copy where the disk has none), replacing a file there atomically (start_export `overwrite`): the bytes go to a hidden temporary
- * file in the same folder (claimed through `claimed` first, so a cancelled job deletes it), are synced, and the
- * temporary file is renamed over `dest`, then the folder is synced. The old file stays until the new one is complete;
- * a failure or cancel leaves it untouched. `replaced`: a file was there.
+ * file in the same folder (claimed through `claimed` first, so a cancelled job deletes it), are synced when a file is
+ * there to replace, and the temporary file is renamed over `dest`. The old file stays until the new one is complete; a
+ * failure or cancel leaves it untouched. `replaced`: a file was there.
  */
 export async function copyReplacing(
 	src: string,
@@ -5584,19 +5748,22 @@ export async function copyReplacing(
 	try {
 		if (!(await linked(src, tmp)))
 			await pipeline(createReadStream(src), createWriteStream(tmp, { flags: 'wx' }), { signal: opts.signal });
-		const fh = await open(tmp, 'r+');
-		try {
-			await fh.sync();
-		} finally {
-			await fh.close();
-		}
-		opts.signal?.throwIfAborted();
 		const replaced = await stat(dest).then(
 			(st) => st.isFile(),
 			() => false,
 		);
+		// (the old file goes only when the new one is on the disk; with none there is nothing to keep safe)
+		if (replaced) {
+			const fh = await open(tmp, 'r+');
+			try {
+				await fh.sync();
+			} finally {
+				await fh.close();
+			}
+		}
+		opts.signal?.throwIfAborted();
 		await rename(tmp, dest);
-		await fsyncDir(dir);
+		if (replaced) await fsyncDir(dir);
 		return { path: dest, replaced };
 	} catch (e) {
 		await rm(tmp, { force: true }).catch(() => undefined);
@@ -5661,4 +5828,15 @@ function offlineSpansOf(planned: PlannedExport): OfflineSpan[] {
 		at += part.range.end - part.range.start;
 	}
 	return out;
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve(v: T): void; reject(e: unknown): void } {
+	let resolve!: (v: T) => void;
+	let reject!: (e: unknown) => void;
+	const promise = new Promise<T>((a, b) => {
+		resolve = a;
+		reject = b;
+	});
+	promise.catch(() => {});
+	return { promise, resolve, reject };
 }

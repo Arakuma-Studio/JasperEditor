@@ -1,7 +1,7 @@
 // A planning thread (pool.ts): plans one piece after the other and asks the engine to measure texts.
 import { parentPort } from 'node:worker_threads';
 import { loadExpressionEngine } from '@jasper/expressions';
-import { type PlanHost, type PlanRequest, planPiece } from './plan.ts';
+import { HOST_CALLS, type PlanHost, type PlanRequest, planPiece } from './plan.ts';
 
 export type ToWorker = { plan: PlanRequest } | { answer: number; value?: unknown; error?: string };
 export type FromWorker =
@@ -19,11 +19,9 @@ const ask = (what: keyof PlanHost, body: unknown) =>
 		asked.set(id, { resolve, reject });
 		send({ ask: id, what, with: body });
 	});
-const host: PlanHost = {
-	measure: (items) => ask('measure', items) as ReturnType<PlanHost['measure']>,
-	fonts: (names) => ask('fonts', names) as ReturnType<PlanHost['fonts']>,
-	drawnFile: (media) => ask('drawnFile', media) as ReturnType<PlanHost['drawnFile']>,
-};
+const host = Object.fromEntries(
+	HOST_CALLS.map((what) => [what, (body: unknown) => ask(what, body)]),
+) as unknown as PlanHost;
 
 port.on('message', (m: ToWorker) => {
 	if ('answer' in m) {
