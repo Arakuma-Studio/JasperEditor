@@ -1,25 +1,25 @@
-// Binaries built from this repository's Rust sources (`native/<crate>`): the environment variable, then a dev
-// checkout's release build, then the packaged `resources/bin`.
+// The programs built from this repository's Rust sources (`native/<crate>` → `jasper-<crate>`, ARCHITECTURE §10.2):
+// the environment variable, then a dev checkout's release build, then the packaged `resources/bin`.
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { ENV } from '@jasper/config';
 
-export type NativeTool = {
-	/** File name without `.exe`. */
-	name: string;
-	/** Folder of its Cargo workspace under `native/`. */
-	crate: string;
-	/** Environment variable with an explicit path. */
-	env: string;
-	/** The script that builds it. */
-	build: string;
-};
+/** `off` in the variable switches a program off: the engine does its work the slower way. */
+const VARIABLES = {
+	mg: ENV.MG,
+	raster: ENV.RASTER,
+	render: ENV.RENDER,
+	audio: ENV.AUDIO,
+	track: ENV.TRACK,
+} as const;
+export type NativeCrate = keyof typeof VARIABLES;
 
 export type NativeBinaryResolution =
 	| { path: string; source: 'env' | 'dev' | 'packaged' }
 	| { path: null; reason: string; tried: string[] };
 
-/** Walks up from `start` looking for a checkout containing the tool's Cargo.toml. */
+/** Walks up from `start` looking for a checkout containing the crate. */
 function findRepoRoot(start: string, crate: string, maxLevels = 8): string | null {
 	let dir = resolve(start);
 	for (let i = 0; i <= maxLevels; i++) {
@@ -50,30 +50,28 @@ export type ResolveNativeOptions = {
 };
 
 export function resolveNativeBinary(
-	tool: NativeTool,
+	crate: NativeCrate,
 	opts: ResolveNativeOptions = {},
 ): NativeBinaryResolution {
-	const exe = process.platform === 'win32' ? `${tool.name}.exe` : tool.name;
-	const env = opts.env ?? process.env;
-	const tried: string[] = [];
-	const fromEnv = env[tool.env];
+	const name = `jasper-${crate}`;
+	const exe = process.platform === 'win32' ? `${name}.exe` : name;
+	const variable = VARIABLES[crate];
+	const fromEnv = (opts.env ?? process.env)[variable];
+	if (fromEnv === 'off') return { path: null, reason: `${variable}=off`, tried: [] };
 	if (fromEnv) {
 		// An explicit path is authoritative: never silently fall back to another binary.
 		if (isExecutableFile(fromEnv)) return { path: fromEnv, source: 'env' };
-		return {
-			path: null,
-			reason: `${tool.env}=${fromEnv} is not an executable file`,
-			tried: [fromEnv],
-		};
+		return { path: null, reason: `${variable}=${fromEnv} is not an executable file`, tried: [fromEnv] };
 	}
+	const tried: string[] = [];
 	const here = dirname(fileURLToPath(import.meta.url));
 	const roots = new Set<string>();
 	for (const start of opts.searchFrom ?? [here, process.cwd()]) {
-		const root = findRepoRoot(start, tool.crate);
+		const root = findRepoRoot(start, crate);
 		if (root) roots.add(root);
 	}
 	for (const root of roots) {
-		const candidate = join(root, 'native', tool.crate, 'target', 'release', exe);
+		const candidate = join(root, 'native', crate, 'target', 'release', exe);
 		tried.push(candidate);
 		if (isExecutableFile(candidate)) return { path: candidate, source: 'dev' };
 	}
@@ -88,8 +86,8 @@ export function resolveNativeBinary(
 		path: null,
 		reason:
 			roots.size > 0
-				? `${tool.name} is not built (run \`${tool.build}\`; needs cargo)`
-				: `${tool.name} not found (set ${tool.env})`,
+				? `${name} is not built (run \`pnpm ${crate}:build\`; needs cargo)`
+				: `${name} not found (set ${variable})`,
 		tried,
 	};
 }

@@ -1,19 +1,6 @@
-// jasper-mg binary resolution and startup probe (ARCHITECTURE §10.2):
-// JASPER_MG → native/mg/target/release/jasper-mg (dev checkout) → packaged resources/bin/jasper-mg.
+// The startup probe of jasper-mg (ARCHITECTURE §10.2).
 import { execFile } from 'node:child_process';
-import { ENV } from '@jasper/config';
-import {
-	type NativeBinaryResolution,
-	type ResolveNativeOptions,
-	resolveNativeBinary,
-} from '../tools/native-binary.ts';
-
-export type MgBinaryResolution = NativeBinaryResolution;
-export type ResolveMgOptions = ResolveNativeOptions;
-
-export function resolveMgBinary(opts: ResolveMgOptions = {}): MgBinaryResolution {
-	return resolveNativeBinary({ name: 'jasper-mg', crate: 'mg', env: ENV.MG, build: 'pnpm mg:build' }, opts);
-}
+import type { NativeBinaryResolution } from '../tools/native-binary.ts';
 
 type MgVersionInfo = {
 	name: string;
@@ -56,7 +43,10 @@ function run(file: string, args: string[], timeoutMs: number): Promise<string> {
 }
 
 /** Runs `--version` and `schema`; any failure yields `unavailable` with a reason (never throws). */
-export async function probeMgBinary(resolution: MgBinaryResolution, timeoutMs = 10_000): Promise<MgProbe> {
+export async function probeMgBinary(
+	resolution: NativeBinaryResolution,
+	timeoutMs = 10_000,
+): Promise<MgProbe> {
 	if (resolution.path === null) return { status: 'unavailable', reason: resolution.reason, binary: null };
 	const binary = resolution.path;
 	try {

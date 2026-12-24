@@ -3,7 +3,6 @@ import { z } from 'zod';
 export const JOB_KINDS = [
 	'upload',
 	'probe',
-	'keyframes',
 	'poster',
 	'sprite',
 	'peaks',

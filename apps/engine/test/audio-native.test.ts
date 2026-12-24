@@ -8,14 +8,14 @@ import { measureLoudness } from '@jasper/testkit/oracle';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type MixdownOptions, renderMixdown } from '../src/audio/mixdown.ts';
-import { resolveAudioBinary } from '../src/audio/native/binary.ts';
 import { audioWorld } from '../src/sound-design/bed.ts';
 import { Ffmpeg } from '../src/tools/ffmpeg.ts';
+import { resolveNativeBinary } from '../src/tools/native-binary.ts';
 import { coreServices } from '../src/tools/services.ts';
 import { TEST_FFMPEG } from './fixtures.ts';
 import { closeApps, DocBuilder, makeApp, register, tempAppdir } from './helpers.ts';
 
-const { path: binary } = resolveAudioBinary();
+const { path: binary } = resolveNativeBinary('audio');
 let app: FastifyInstance;
 const files: Record<string, string> = {};
 

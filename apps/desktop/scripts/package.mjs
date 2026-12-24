@@ -194,6 +194,7 @@ for (const [name, without] of [
 	['raster', 'text and shapes are drawn in the browser'],
 	['audio', 'sound is mixed by the slower JavaScript engine'],
 	['render', 'exports are composited by FFmpeg'],
+	['track', 'tracking and picture analyses run in JavaScript, many times slower'],
 ]) {
 	const exe = `jasper-${name}${platform === 'win32' ? '.exe' : ''}`;
 	const built = join(root, 'native', name, 'target', 'release', exe);

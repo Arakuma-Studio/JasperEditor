@@ -7,7 +7,8 @@ import { type EngineJob, EngineJobSchema, MgTemplatesResponseSchema } from '@jas
 import { lowerThird } from '@jasper/mg-templates';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { createServer, engineConfig } from '../src/index.ts';
-import { createMgService, type MgService, resolveMgBinary } from '../src/mg/index.ts';
+import { createMgService, type MgService } from '../src/mg/index.ts';
+import { resolveNativeBinary } from '../src/tools/native-binary.ts';
 import { coreServices } from '../src/tools/services.ts';
 import { TEST_HOST, TEST_PORT } from './helpers.ts';
 
@@ -96,7 +97,7 @@ describe('jasper-mg resolution and capability', () => {
 	});
 });
 
-const resolution = resolveMgBinary({ env: {} });
+const resolution = resolveNativeBinary('mg', { env: {} });
 const hasFfmpeg =
 	spawnSync('ffmpeg', ['-version']).status === 0 && spawnSync('ffprobe', ['-version']).status === 0;
 const canRender = resolution.path !== null && hasFfmpeg;

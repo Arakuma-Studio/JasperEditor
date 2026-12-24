@@ -1,8 +1,9 @@
 // The 3D Camera Tracker on the engine (three-d, docs/wp-notes/three-d.md): `camtrack` jobs run the `jasper-camtrack`
-// child process (feature tracking + camera solve; heavy work never runs in the engine process) on a span of one
-// video and return the `CamTrackResult` the client commits with `cameraTracker.setResult`. Feature tracks are cached
-// under `<cache>/camtrack` by media, span and analysis mode, so re-solving (deleted track points, other settings) skips
-// the tracking. A cancelled job kills the process; a failed solve fails the job with its reason (CAMTRACK_FAILED).
+// child process (feature tracking + camera solve; heavy work never runs in the engine process), or jasper-track when it
+// is there, on a span of one video and return the `CamTrackResult` the client commits with `cameraTracker.setResult`.
+// Feature tracks are cached under `<cache>/camtrack` by media, span and analysis mode, so re-solving (deleted track
+// points, other settings) skips the tracking. A cancelled job kills the process; a failed solve fails the job with its
+// reason (CAMTRACK_FAILED).
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -10,10 +11,13 @@ import { join } from 'node:path';
 import type { CamTrackResult, CamTrackSolveRequest, EngineJob } from '@jasper/api';
 import { type JobContext, JobError } from '../jobs/types.ts';
 import type { MediaRecord } from '../media/registry.ts';
+import { frameArgs } from '../roto/worker/frames.ts';
 import { HttpError } from '../tools/reply.ts';
 import type { CoreServices } from '../tools/services.ts';
+import { nativeTracker, runNativeTracker } from '../tracking/native.ts';
 import { openCvPath } from '../tracking/worker.ts';
 import { camtrackCommand } from './entry.ts';
+import { featureConfig } from './features.ts';
 import type { CamTrackJobOutput, CamTrackJobSpec } from './worker/run.ts';
 
 export const CAMTRACK_METHOD = 'camtrack@1';
@@ -45,9 +49,10 @@ export class CamTrackService {
 		this.core.queue.registerRunner('camtrack', (ctx) => this.run(ctx));
 	}
 
-	/** Whether jobs can run (ffmpeg and OpenCV.js present). */
-	available(): { ok: true } | { ok: false; reason: string } {
+	/** Whether jobs can run (ffmpeg, and jasper-track or OpenCV.js present). */
+	private async available(): Promise<{ ok: true } | { ok: false; reason: string }> {
 		if (!this.core.ffmpeg.bins.ffmpeg) return { ok: false, reason: 'ffmpeg was not found' };
+		if (await nativeTracker()) return { ok: true };
 		try {
 			openCvPath();
 		} catch {
@@ -71,7 +76,7 @@ export class CamTrackService {
 		if (b < a + 1) throw new HttpError(400, 'VALIDATION_FAILED', 'The span must hold at least two frames');
 		if (facts.frameCount !== null && a > facts.frameCount - 2)
 			throw new HttpError(400, 'VALIDATION_FAILED', "The span starts at or after the media's last frame");
-		const ok = this.available();
+		const ok = await this.available();
 		if (!ok.ok) throw new HttpError(409, 'CAMTRACK_UNAVAILABLE', ok.reason);
 		const frames = b - a + 1;
 		const input: CamTrackJobInput = { request: req, file, display: facts.display, rate: facts.rate };
@@ -117,7 +122,8 @@ export class CamTrackService {
 			tracksCache: await this.tracksCache(req),
 		};
 		const t0 = performance.now();
-		const out = await this.runWorker(ctx, spec);
+		const native = await nativeTracker();
+		const out = native ? await this.runNative(native, ctx, spec) : await this.runWorker(ctx, spec);
 		const s = out.solve;
 		const frames: number[] = [];
 		for (const f of s.frames)
@@ -147,6 +153,38 @@ export class CamTrackService {
 			tracks: out.tracks,
 			method: CAMTRACK_METHOD,
 		};
+	}
+
+	private async runNative(bin: string, ctx: JobContext, spec: CamTrackJobSpec): Promise<CamTrackJobOutput> {
+		const { ffmpeg, file, rate, display, settings, deleted, tracksCache } = spec;
+		const [first, last] = spec.span;
+		const features = featureConfig(display, settings.detailed);
+		const { width, height } = features;
+		const source = { ffmpeg, file, rate, width, height, display, still: false };
+		const count = last - first + 1;
+		let out: CamTrackJobOutput | null = null;
+		await runNativeTracker<{ progress: number; stage: string } | CamTrackJobOutput>(
+			bin,
+			{
+				job: 'camera',
+				ffmpeg,
+				span: { first, count, args: frameArgs(source, first, count) },
+				features,
+				display: [display.width, display.height],
+				settings,
+				deleted,
+				tracksCache,
+			},
+			ctx,
+			(line) => {
+				if ('solve' in line) out = line;
+				else ctx.progress(line.progress * 0.99, { stage: line.stage });
+			},
+		).catch((e: Error & { code?: string }) => {
+			throw e.code === 'CAMTRACK_FAILED' ? new JobError('CAMTRACK_FAILED', e.message, false) : e;
+		});
+		if (!out) throw new JobError('CAMTRACK_FAILED', 'jasper-track returned no solve', false);
+		return out;
 	}
 
 	private async runWorker(ctx: JobContext, spec: CamTrackJobSpec): Promise<CamTrackJobOutput> {

@@ -11,14 +11,13 @@ import type { RenderSnapshot } from '@jasper/project';
 import type { JobContext } from '../../jobs/types.ts';
 import { JobError } from '../../jobs/types.ts';
 import type { MediaRecord } from '../../media/registry.ts';
-import { resolveRasterBinary } from '../../raster/binary.ts';
 import { clipsOf } from '../../raster/planner.ts';
 import type { RasterService } from '../../raster/service.ts';
+import { resolveNativeBinary } from '../../tools/native-binary.ts';
 import { type BakedMessage, bakeFrames } from '../../web-capture/baked.ts';
 import { WEB_CAPTURE_VERSION, type WebCaptureService } from '../../web-capture/service.ts';
 import type { PlannedExport } from '../planner.ts';
 import { snapshotOfRanges } from '../range-renderer.ts';
-import { resolveRenderBinary } from './binary.ts';
 import { type GpuEncoder, type GpuState, gpuEncoder } from './eligible.ts';
 import { FILE_MEDIA, fileSnapshot } from './file-snapshot.ts';
 import type { PlanRequest, PlanResult } from './plan.ts';
@@ -105,7 +104,7 @@ export class GpuRenderService {
 	private async ask(): Promise<GpuState> {
 		const no = (reason: string): GpuState => ({ ready: false, reason });
 		if (this.o.env.JASPER_GPU_RENDER === '0') return no('it is switched off (JASPER_GPU_RENDER=0)');
-		const render = resolveRenderBinary({ env: this.o.env });
+		const render = resolveNativeBinary('render', { env: this.o.env });
 		if (render.path === null) return no(render.reason);
 		const raster = this.o.raster.unavailable();
 		if (raster) return no(raster);
@@ -186,7 +185,10 @@ export class GpuRenderService {
 	id(): string {
 		this.identity ??= (() => {
 			const h = createHash('sha256').update(`capture ${WEB_CAPTURE_VERSION}`);
-			for (const b of [resolveRenderBinary({ env: this.o.env }), resolveRasterBinary({ env: this.o.env })])
+			for (const b of [
+				resolveNativeBinary('render', { env: this.o.env }),
+				resolveNativeBinary('raster', { env: this.o.env }),
+			])
 				h.update(b.path ? readFileSync(b.path) : 'none');
 			return h.digest('hex').slice(0, 32);
 		})();
@@ -440,7 +442,7 @@ export class GpuRenderService {
 		signal: AbortSignal,
 	): Promise<number> {
 		const stored = await this.capture(plan, planned, signal);
-		const raster = resolveRasterBinary({ env: this.o.env });
+		const raster = resolveNativeBinary('raster', { env: this.o.env });
 		const draw = async (process: RenderProcess) => {
 			try {
 				return await process.run(

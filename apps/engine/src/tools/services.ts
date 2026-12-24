@@ -6,7 +6,6 @@ import type { EngineJob } from '@jasper/api';
 import { ENV } from '@jasper/config';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { resolveAudioBinary } from '../audio/native/binary.ts';
 import { UrlSigner } from '../auth/signed-url.ts';
 import { CacheService } from '../cache/service.ts';
 import { type EngineConfig, isLoopbackHost } from '../context.ts';
@@ -44,6 +43,7 @@ import { type CapabilityProvider, CapabilityService } from './capabilities.ts';
 import { EncoderService } from './encoders.ts';
 import { Ffmpeg, resolveBinaries, selfCheck } from './ffmpeg.ts';
 import { findVendorDir, resolveRemotionBinaries } from './lgpl.ts';
+import { resolveNativeBinary } from './native-binary.ts';
 
 export type CoreServices = {
 	config: EngineConfig;
@@ -131,7 +131,7 @@ export async function createCoreServices(
 	const vendorDir = findVendorDir({ env });
 	const bins = resolveBinaries({ env, resourcesDir, vendorDir });
 	opts.log?.(`[ffmpeg] ${bins.ffmpeg ?? 'not found'} (${bins.source})`);
-	const audio = resolveAudioBinary({ env, resourcesPath: resourcesDir });
+	const audio = resolveNativeBinary('audio', { env, resourcesPath: resourcesDir });
 	opts.log?.(`[audio] ${audio.path ?? `the JavaScript engine (${audio.reason})`}`);
 	const ffmpeg = new Ffmpeg({
 		...bins,

@@ -22,7 +22,7 @@ Latest `dev` (wp-m2-transitions) is merged in; the audio part of `export/native.
 - `tracker.update` with corners after tracking re-anchors the whole track through the plane motion: correcting the reference never needs a re-track.
 - Split and duplicate give copied trackers new ids; a duplicated target's `trackedBy.effectInstanceId` follows its own pin copy.
 
-**Engine tracker.**
+**Engine tracker.** jasper-track runs these trackers when it is there: [tracking.md](tracking.md).
 - Runs OpenCV.js (`@techstark/opencv-js` 4.12.0-release.1, Apache-2.0) in `worker_threads`, on ffmpeg `gray8` frames at the quality's resolution.
 - Planar (`klt-homography@1`, replaced by `@2`, see "Planar tracker @2" below): Shi–Tomasi features, LK from the reference frame, forward-backward check, re-anchor on low survival, RANSAC homography; `best` added ECC.
 - Point (`template@1`): NCC template plus LK.

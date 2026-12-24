@@ -1,4 +1,4 @@
-// Derivatives (ARCHITECTURE §9.4, S04 §7): keyframe index, poster, filmstrip sprite + index, waveform peaks,
+// Derivatives (ARCHITECTURE §9.4, S04 §7): poster, filmstrip sprite + index, waveform peaks,
 // proxies, playback audio. Content-addressed under `<appdir>/cache/<fingerprintHex>/<kind>-<paramsHash>.<ext>` (S04:CA-001),
 // so the same file in several projects shares artifacts, and a job whose artifact exists completes at once.
 import { createHash } from 'node:crypto';
@@ -27,11 +27,10 @@ import { type Ffmpeg, sec, selfCheck } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, exists } from '../tools/fs.ts';
 import type { SpawnOptions } from '../tools/process.ts';
 import { PEAKS_PER_SECOND, PEAKS_SAMPLE_RATE, planarBytes, reducePeaksFromChild } from './peaks.ts';
-import { keyframeTimes, sparseDecode, takesInputBsf, videoIndex } from './video-index.ts';
+import { sparseDecode, takesInputBsf, videoIndex } from './video-index.ts';
 
 /** Generator versions: bumping one invalidates only that artifact kind (S04:CA-002). */
 const GENERATOR_VERSIONS: Record<DerivativeKind, number> = {
-	keyframes: 1,
 	poster: 1,
 	sprite: 1,
 	// v2: streams are keyed by the container stream index (S01 `channels.streamIndex`), not the audio ordinal.
@@ -47,7 +46,6 @@ const SPRITE_TILES_PER_SHEET = 100;
 const POSTER_WIDTH = 320;
 
 const JOB_KIND: Record<DerivativeKind, JobKind> = {
-	keyframes: 'keyframes',
 	poster: 'poster',
 	sprite: 'sprite',
 	peaks: 'peaks',
@@ -56,7 +54,6 @@ const JOB_KIND: Record<DerivativeKind, JobKind> = {
 	'playback-audio': 'playback-audio',
 };
 const SLOTS: Record<DerivativeKind, number> = {
-	keyframes: 1,
 	poster: 1,
 	sprite: 1,
 	peaks: 1,
@@ -65,7 +62,6 @@ const SLOTS: Record<DerivativeKind, number> = {
 	'playback-audio': 1,
 };
 const TITLES: Record<DerivativeKind, string> = {
-	keyframes: 'Keyframe index',
 	poster: 'Poster frame',
 	sprite: 'Thumbnails',
 	peaks: 'Waveform',
@@ -141,7 +137,6 @@ function applicableKinds(r: KindSource): DerivativeKind[] {
 	switch (r.kind) {
 		case 'video':
 			return [
-				'keyframes',
 				'poster',
 				'sprite',
 				...(r.hasAudio ? (['peaks'] as const) : []),
@@ -164,7 +159,6 @@ function applicableKinds(r: KindSource): DerivativeKind[] {
 function autoKinds(r: KindSource & Pick<MediaRecord, 'browserPlayable'>): DerivativeKind[] {
 	if (r.kind !== 'video') return applicableKinds(r);
 	return [
-		'keyframes',
 		'poster',
 		...(r.hasAudio ? (['peaks'] as const) : []),
 		...(needsPlaybackAudio(r) ? (['playback-audio'] as const) : []),
@@ -187,10 +181,10 @@ export class DerivativeService {
 		},
 	) {}
 
-	/** Registers the job runners for keyframes/poster/sprite/peaks/proxy/playback audio. */
+	/** Registers the job runners for poster/sprite/peaks/proxy/playback audio. */
 	registerRunners(): void {
 		const runner = (ctx: JobContext) => this.run(ctx);
-		for (const k of ['keyframes', 'poster', 'sprite', 'peaks', 'proxy', 'playback-audio'] as const)
+		for (const k of ['poster', 'sprite', 'peaks', 'proxy', 'playback-audio'] as const)
 			this.deps.queue.registerRunner(k, runner);
 	}
 
@@ -218,8 +212,6 @@ export class DerivativeService {
 		const hash = this.hashOf(kind, alpha);
 		const base = join(this.deps.cacheDir, fingerprintHex(fingerprint));
 		switch (kind) {
-			case 'keyframes':
-				return { main: join(base, `keyframes-${hash}.json`), dir: null, hash };
 			case 'poster':
 				return { main: join(base, `poster-${hash}.jpg`), dir: null, hash };
 			case 'sprite':
@@ -242,8 +234,6 @@ export class DerivativeService {
 		const h = this.hashOf(kind, this.alphaProxy(this.deps.registry.get(mediaKey)));
 		const k = encodeURIComponent(mediaKey);
 		switch (kind) {
-			case 'keyframes':
-				return `/media/${k}/keyframes.json?v=${h}`;
 			case 'poster':
 				return `/media/${k}/poster.jpg?v=${h}`;
 			case 'sprite':
@@ -355,9 +345,6 @@ export class DerivativeService {
 			await mkdir(dirname(p.main), { recursive: true });
 			try {
 				switch (input.kind) {
-					case 'keyframes':
-						await this.keyframes(ctx, src, p);
-						break;
 					case 'poster':
 						await this.poster(ctx, r, src, p);
 						break;
@@ -400,24 +387,6 @@ export class DerivativeService {
 
 	private tmpName(file: string): string {
 		return `${file}.${Date.now().toString(36)}.partial${file.slice(file.lastIndexOf('.'))}`;
-	}
-
-	private async keyframes(ctx: JobContext, src: string, p: ArtifactPaths): Promise<void> {
-		const opts = { signal: ctx.signal, onSpawn: ctx.trackChild };
-		const index = await videoIndex(this.deps.ff, src, opts);
-		const times = index ? keyframeTimes(index) : await this.decodedKeyframes(src, opts);
-		await atomicWriteJson(p.main, { version: 1, times });
-	}
-
-	/** Keyframe times of a file whose packets carry none: from the decoded keyframes. */
-	private async decodedKeyframes(src: string, opts: SpawnOptions): Promise<number[]> {
-		const args = ['-select_streams', 'v:0', '-skip_frame', 'nokey', '-show_entries', 'frame=pts_time'];
-		const text = await this.deps.ff.probeText([...args, '-of', 'csv=p=0', src], opts);
-		return text
-			.split('\n')
-			.map((l) => Number.parseFloat(l.trim().split(',')[0] ?? ''))
-			.filter((t) => Number.isFinite(t))
-			.sort((a, b) => a - b);
 	}
 
 	private async poster(ctx: JobContext, r: MediaRecord, src: string, p: ArtifactPaths): Promise<void> {

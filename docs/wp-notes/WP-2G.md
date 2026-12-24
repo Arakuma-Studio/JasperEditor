@@ -14,7 +14,7 @@ Scope: ARCHITECTURE D-12 and §10.2 (R-FF Design C). Delivered:
 | Area | Files | Status |
 |---|---|---|
 | Rust workspace | `native/mg/{Cargo.toml,Cargo.lock}`, `crates/jasper-mg-core`, `crates/jasper-mg-templates`, `crates/jasper-mg-cli`, `fixtures/{lower-third,title-card}.json` | `fframes = "=1.0.3"`, default `cpu_renderer` feature only (no `h264`, no `compile-time-svgtree`). Profiles follow R-FF §8. 18 Rust tests. |
-| Build script | `scripts/mg-build.mjs` (`pnpm mg:build`, `--dev`, `--quiet`) | Runs `cargo build --release --locked` and prints the binary path. Without cargo it prints a skip notice and exits 0. |
+| Build script | `scripts/native-build.mjs` (`pnpm mg:build`, `--dev`, `--quiet`) | Runs `cargo build --release --locked` and prints the binary path. Without cargo it prints a skip notice and exits 0. |
 | TS twins | `packages/mg-templates/src/{core.ts,templates/*.ts,spec.ts,catalog.ts,registry.ts,types.ts}`, `schemas/*.json`, `scripts/generate-schemas.ts` | Catalog of `lower-third@1` and `title-card@1`, zod schemas, `renderSvg` twins, render-spec and cache-key helpers. |
 | Engine | `apps/engine/src/mg/{binary,render,service,index}.ts`, `apps/engine/src/routes/mg.ts` | Binary resolution and probe, render pipe to ProRes 4444 (plus VP9-alpha preview), cache, `mg-render` jobs, routes, `mgMasterProvider`. |
 | Composition | `packages/compositions/src/layers/MotionGraphicLayer.tsx` | Draws the SVG twin through the layer matrix. The render-state badge shows in preview only. |

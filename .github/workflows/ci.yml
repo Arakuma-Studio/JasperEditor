@@ -84,6 +84,28 @@ jobs:
       - run: pnpm fixtures
       - run: pnpm exec vitest run apps/engine/test/gpu-render.test.ts
 
+  track:
+    name: native trackers
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.19
+          cache: pnpm
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: pnpm install --frozen-lockfile
+      - run: cargo test --release --locked --manifest-path native/track/Cargo.toml
+      - run: pnpm track:build
+      - run: native/track/target/release/jasper-track --version
+      - run: pnpm fixtures
+      - run: >-
+          pnpm exec vitest run apps/engine/test/tracking.test.ts apps/engine/test/tracking-native.test.ts
+          apps/engine/test/masks-track.test.ts apps/engine/test/gaps-warp-analysis.test.ts
+          apps/engine/test/camtrack-job.test.ts
+
   test:
     name: test ${{ matrix.shard }}/8
     runs-on: ubuntu-24.04

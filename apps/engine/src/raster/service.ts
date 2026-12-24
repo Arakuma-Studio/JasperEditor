@@ -20,7 +20,7 @@ import {
 	sceneKey,
 	scenesOf,
 } from '@jasper/raster';
-import { resolveRasterBinary } from './binary.ts';
+import { resolveNativeBinary } from '../tools/native-binary.ts';
 import type { RasterFonts } from './fonts.ts';
 import type { HelperRefusal } from './helper.ts';
 import { lottieFrames } from './lottie.ts';
@@ -87,7 +87,7 @@ export class RasterService {
 	/** Why nothing can be drawn, or null. */
 	unavailable(): string | null {
 		if (this.o.binary) return null;
-		const b = resolveRasterBinary();
+		const b = resolveNativeBinary('raster');
 		return b.path === null ? b.reason : null;
 	}
 
@@ -98,7 +98,7 @@ export class RasterService {
 
 	private get raster(): RasterProcess {
 		if (this.process) return this.process;
-		const found = this.o.binary ? { path: this.o.binary } : resolveRasterBinary();
+		const found = this.o.binary ? { path: this.o.binary } : resolveNativeBinary('raster');
 		if (found.path === null) throw new RasterUnavailable(found.reason);
 		this.process = new RasterProcess({
 			binary: found.path,

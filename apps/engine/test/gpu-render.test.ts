@@ -5,8 +5,7 @@ import { join } from 'node:path';
 import { ExportResultSchema } from '@jasper/api';
 import { compareVideos } from '@jasper/testkit/oracle';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
-import { resolveRenderBinary } from '../src/export/gpu-render/binary.ts';
-import { resolveRasterBinary } from '../src/raster/binary.ts';
+import { resolveNativeBinary } from '../src/tools/native-binary.ts';
 import { coreServices } from '../src/tools/services.ts';
 import {
 	closeApps,
@@ -20,7 +19,7 @@ import {
 	type TestApp,
 } from './helpers.ts';
 
-const built = resolveRenderBinary().path !== null && resolveRasterBinary().path !== null;
+const built = resolveNativeBinary('render').path !== null && resolveNativeBinary('raster').path !== null;
 
 describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 	let app: TestApp;

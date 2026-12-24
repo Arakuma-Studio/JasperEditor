@@ -6,13 +6,13 @@ import { type Scene, sceneKey, scenesOf } from '@jasper/raster';
 import { expectGolden, type Rgba8 } from '@jasper/testkit';
 import { describeFuzz, jsonTarget } from '@jasper/testkit/fuzz';
 import { afterAll, describe, expect, it } from 'vitest';
-import { resolveRasterBinary } from '../src/raster/binary.ts';
+import { resolveNativeBinary } from '../src/tools/native-binary.ts';
 import { closeApps, JSON_H, makeApp, tempAppdir } from './helpers.ts';
 import { animations, animators, captions, plainText, shapes, typography } from './raster/cases.ts';
 import { drawCase, startRaster } from './raster/draw.ts';
 import { media } from './raster/media-cases.ts';
 
-const built = resolveRasterBinary().path !== null;
+const built = resolveNativeBinary('raster').path !== null;
 afterAll(closeApps);
 
 const pick = <T extends { name: string }>(list: T[], names: string[]) =>

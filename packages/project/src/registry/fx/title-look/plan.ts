@@ -50,7 +50,7 @@ import {
 	GLSL_TL_UNIT_BOUNDS,
 	GLSL_TL_UNIT_KNOWN,
 } from './glsl.ts';
-import { paintOf, paintParts } from './paint.ts';
+import { gradientRamp, paintOf, paintParts } from './paint.ts';
 import { activeParamSpecs, titleFinish, titleLayerType, withDefaults } from './registry.ts';
 import { type FxTextSpans, GLSL_TL_SPAN_FINISH, textSpanPass, textSpanUniforms } from './spans.ts';
 
@@ -603,6 +603,25 @@ void main() { fragColor = tl_over(texture(u_tlComp, v_uv), tl_layer(tl_surface()
 	});
 	passes.push({ include: [GLSL_TL_SURFACE], frag: FRAG_TL_OUTPUT });
 	return passes;
+}
+
+/** Glass sees through the shape; every other finish returns the alpha of its paint. */
+const SEE_THROUGH: ReadonlySet<string> = new Set(['glass']);
+
+/**
+ * The look only colours the picture: its alpha comes out as it went in, whatever the Intensity. True of a single opaque
+ * `face`; a second layer inside the shape already thickens antialiased edges.
+ */
+export function lookKeepsAlpha(look: ResolvedAppearance, spans?: FxTextSpans | null): boolean {
+	const [layer, second] = plannedLayers(look);
+	if (!layer || second || layer.def.type !== 'face' || num(layer.params.opacity) < 100) return false;
+	if ([String(layer.params.finish ?? 'flat'), ...(spans?.finishes ?? [])].some((f) => SEE_THROUGH.has(f)))
+		return false;
+	const paint = paintOf(layer.params.paint, { kind: 'source' });
+	if (paint.kind === 'source') return true;
+	if (paint.kind === 'gradient')
+		return gradientRamp(paint.gradient, look.palette).every((v, i) => i % 4 !== 3 || v >= 1);
+	return (paint.kind === 'role' ? look.palette[paint.role] : paint.color)[3] >= 1;
 }
 
 /** Media pictures of a look's layers (`gpu.textures`, TL-021). */

@@ -191,8 +191,7 @@ JasperEditor/
 ├── scripts/
 │   ├── check-tokens.mjs          # S05:DT-002 lint
 │   ├── make-fixtures.mjs         # generates fixtures/media/* with ffmpeg (gitignored outputs)
-│   ├── mg-build.mjs              # builds native/mg if cargo exists, else prints a skip notice (exit 0)
-│   └── audio-build.mjs           # the same for native/audio
+│   └── native-build.mjs          # builds the programs under native/ if cargo exists, else prints a skip notice (exit 0)
 ├── fixtures/media/               # generated test media (gitignored)
 ├── e2e/                          # Playwright smoke tests (wave 3)
 ├── native/mg/                    # Rust workspace: jasper-mg CLI + templates (fframes)
@@ -319,7 +318,7 @@ The SPA always uses **relative URLs** (`/api/...`). On startup `apps/web/src/run
   projects/<projectId>/project.jasper-view   # view state (S01:SES-004)
   projects/<projectId>/versions/<savedAt>.jasper
   media/<mediaKey>/<originalName>            # managed copies (uploads)
-  cache/<fingerprintHex>/<kind>-<paramsHash>.<ext>   # derivatives: poster, sprite, peaks, proxy, keyframes
+  cache/<fingerprintHex>/<kind>-<paramsHash>.<ext>   # derivatives: poster, sprite, peaks, proxy
   mg/<renderKey>/{master.mov, preview.webm, poster.png}
   renders/<jobId>/output.<ext>
   remotion/bundle/                           # cached Remotion serveUrl (dev); packaged builds ship a prebuilt bundle
@@ -622,7 +621,7 @@ apps/engine/src/
   jobs/                  # queue: lanes, CPU slots, dedupe, cancel (process tree kill), journal, restart recovery (S04 §17)
   tools/ffmpeg.ts        # spawn wrapper with -progress pipe:1 (R-NVL §4.1), binary resolution + self-check (S04:ENG-011)
   media/                 # fingerprint (S01:AST-003), registry (media-index.json), probe → MediaProbe (S01 shape, S04 PB rules)
-  derivatives/           # poster, sprite+index, peaks, keyframe index, proxy-720/540 (R-NVL §5.1–§5.5)
+  derivatives/           # poster, sprite+index, peaks, proxy-720/540 (R-NVL §5.1–§5.5)
   uploads/               # resumable chunked upload (S04:IN-005)
   projects/              # ProjectStore over the filesystem (envelope, atomic writes, versions, view, leases)
   export/                # planner (native | remotion), native filtergraph builder, output verification
@@ -687,7 +686,6 @@ Events (`{id, type, createdAt, projectId?, payload}`): `engine.heartbeat`, `capa
 
 | Kind | Recipe | Output |
 |---|---|---|
-| `keyframes` | `ffprobe -skip_frame nokey … frame=pts_time` | JSON seconds list |
 | `poster` | `-ss <10%> -frames:v 1 -vf scale=320:-2` | JPEG |
 | `sprite` | adaptive interval (S04:TH-002), 160 px tiles, ≤100 per sheet | `sprite.json` + `sprite/<n>.jpg` |
 | `peaks` | `ffmpeg -vn -ac <ch> -ar 8000 -f f32le pipe:1` → max-abs 100/s per channel in a worker thread | `peaks.json` header + `peaks/<stream>.bin` |
@@ -885,8 +883,7 @@ Root `package.json` scripts (WP-00 creates; later packages must not rename them)
 | `pnpm lint` | `biome check . && node scripts/check-tokens.mjs && node scripts/check-anime.mjs && node scripts/check-layers.mjs` |
 | `pnpm format` | `biome format --write .` |
 | `pnpm build` | `pnpm -r --if-present build` (web: `vite build`; engine: esbuild ESM bundle `dist/engine.mjs` + remotion bundle; desktop: main/preload) |
-| `pnpm mg:build` | `node scripts/mg-build.mjs` (cargo release build of `native/mg`, skip with exit 0 if cargo missing) |
-| `pnpm audio:build` | `node scripts/audio-build.mjs` (cargo release build of `native/audio`, skip with exit 0 if cargo missing) |
+| `pnpm native:build` | `node scripts/native-build.mjs all` (cargo release builds of `native/{mg,raster,render,audio,track}`, skip with exit 0 if cargo missing); `pnpm <name>:build` builds one |
 | `pnpm fixtures` | `node scripts/make-fixtures.mjs` (ffmpeg `testsrc2`/`sine` clips: `clip-a.mp4` 10 s 1080p30 H.264+AAC stereo, `clip-b.mp4` 6 s 720p25, `tone.wav`, `still.png`, `vfr-phone.mp4` rotated 90°) |
 | `pnpm e2e` | `node scripts/e2e-prepare.mjs && playwright test` |
 | `pnpm verify` | `pnpm lint && pnpm typecheck && pnpm test && pnpm build` |
@@ -944,7 +941,7 @@ Commit early and often with Conventional Commits (`feat(project): …`, `fix(eng
 | `apps/web/src/panels/{properties,effectControls,effects,history}/**`, `apps/web/src/commands/inspector.ts`, `packages/project/src/commands/handlers/{keyframe,effect}.ts`, `packages/project/src/registry/{effects,properties}.ts` | WP-2D |
 | `apps/web/src/panels/{project,jobs}/**`, `apps/web/src/home/**`, `apps/web/src/import/**`, `apps/web/src/export/**`, `apps/web/src/commands/{project,export}.ts`, `packages/session/src/persistence/**` | WP-2E |
 | `apps/engine/src/**` except `mg/**`, `agent/**`, `routes/{mg,agent}.ts` and the WP-00 entry files | WP-2F |
-| `native/mg/**`, `packages/mg-templates/**`, `apps/engine/src/mg/**`, `apps/engine/src/routes/mg.ts`, `packages/compositions/src/layers/MotionGraphicLayer.tsx`, `apps/web/src/panels/motionTemplates/**`, `apps/web/src/commands/mg.ts`, `scripts/mg-build.mjs` | WP-2G |
+| `native/mg/**`, `packages/mg-templates/**`, `apps/engine/src/mg/**`, `apps/engine/src/routes/mg.ts`, `packages/compositions/src/layers/MotionGraphicLayer.tsx`, `apps/web/src/panels/motionTemplates/**`, `apps/web/src/commands/mg.ts`, `scripts/native-build.mjs` | WP-2G |
 | `apps/engine/src/agent/**`, `apps/engine/src/routes/agent.ts`, `apps/web/src/agent-bridge/**`, `apps/desktop/**`, `apps/web/public/{manifest.webmanifest,sw.js,icons/**}`, `apps/web/src/pwa/**` (the Agent panel and `commands/agent.ts` it also owned were removed by wp-mcp) | WP-2H |
 | `apps/mcp/**`, `apps/engine/src/routes/mcp.ts`, `apps/web/src/shell/{AgentApprovals,AgentOpenProject,connect-agent}.tsx`, `apps/web/src/commands/help.ts` | wp-mcp |
 | `e2e/**`, `playwright.config.ts`, cross-package fixes | WP-3I |
