@@ -103,24 +103,43 @@ fn end_of(i: usize, phase: usize) -> i64 {
     (i * FRAME) as i64 - phase as i64
 }
 
-/// The phase in which the most of the programme was encoded before (0 when none of it was). What starts at an anchor is
-/// remembered with where in its frame it lay.
-fn phase_of(p: &Programme, s: &Stream, codec: &[String]) -> (usize, Vec<u128>) {
-    let place = |x: usize| hash(("phase", codec, s.names(x, x + 1)));
-    let places: Vec<u128> = p.anchors.iter().map(|x| place(*x)).collect();
+/// Phases remembered for what starts at an anchor.
+const PHASES: usize = 8;
+
+/// The phase in which the most of the programme was encoded before (0 when none of it was), and remembers it: what
+/// starts at an anchor is kept with the places in a frame it had, the last first.
+fn phase_of(p: &Programme, s: &Stream, codec: &[String]) -> usize {
+    let list: Vec<(usize, u128, Vec<f64>)> = p
+        .anchors
+        .iter()
+        .map(|x| {
+            let key = hash(("phase", codec, s.names(*x, x + 1)));
+            let had = p.pack.get(key).map_or(Vec::new(), |v| numbers(&v));
+            (*x, key, had)
+        })
+        .collect();
     let mut votes: HashMap<usize, usize> = HashMap::new();
-    for (i, x) in p.anchors.iter().enumerate() {
-        let was = p.pack.get(places[i]).map(|v| numbers(&v));
-        if let Some([was]) = was.as_deref() {
+    for (i, (x, _, had)) in list.iter().enumerate() {
+        let end = list.get(i + 1).map_or(p.len(), |n| n.0);
+        for was in had {
             let phase = (*was as usize % FRAME + FRAME - x % FRAME) % FRAME;
-            let end = p.anchors.get(i + 1).copied().unwrap_or(p.len());
             *votes.entry(phase).or_default() += end - x;
         }
     }
     let best = votes
         .into_iter()
         .max_by_key(|(phase, n)| (*n, FRAME - phase));
-    (best.map_or(0, |b| b.0), places)
+    let phase = best.map_or(0, |b| b.0);
+    for (x, key, mut had) in list {
+        let now = ((x + phase) % FRAME) as f64;
+        if had.first() != Some(&now) {
+            had.retain(|v| *v != now);
+            had.insert(0, now);
+            had.truncate(PHASES);
+            p.pack.put(key, bytes(&had));
+        }
+    }
+    phase
 }
 
 /// The pieces of `total` frames: they start again at every anchor.
@@ -148,7 +167,7 @@ pub fn encode(p: &Programme, s: &Stream, codec: &[String]) -> Result<Encoded, St
     if n == 0 || sr > 48_000 || ch > 2 {
         return Err("aac: only mono or stereo up to 48 kHz".into());
     }
-    let (phase, places) = phase_of(p, s, codec);
+    let phase = phase_of(p, s, codec);
     let total = (n + phase).div_ceil(FRAME) + 1; // with the priming frame
     let layout = if ch == 1 { "mono" } else { "stereo" };
     let encode = |r: &Range<usize>| -> Result<Arc<Vec<u8>>, String> {
@@ -183,12 +202,6 @@ pub fn encode(p: &Programme, s: &Stream, codec: &[String]) -> Result<Encoded, St
         p.pack.put(key, b.clone());
         Ok(Arc::new(b))
     };
-    for (x, place) in p.anchors.iter().zip(places) {
-        let now = ((x + phase) % FRAME) as f64;
-        if p.pack.get(place).is_none_or(|v| numbers(&v) != [now]) {
-            p.pack.put(place, bytes(&[now]));
-        }
-    }
     let mut ranges = pieces(p, phase, total);
     let count = ranges.len();
     loop {
