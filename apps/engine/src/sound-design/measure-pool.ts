@@ -13,10 +13,11 @@
 //   never hangs. A request is moved at most twice (MEASURE_FAILED after that).
 // - no worker (vitest, `JASPER_SD_MEASURE_WORKER=off`, no bundle, a worker that does not start): the op runs in-thread,
 //   as before, with the job's own ffmpeg and child tracking.
-// Exports run their audio on a second pool of the same workers (`exportAudioWorkers`, up to three).
+// Exports run their audio on a second pool of the same workers (`exportAudioWorkers`, three to six).
 // The worker module is `JASPER_SD_MEASURE_WORKER` (a path, or `off`), else `sd-measure-worker.mjs` next to the engine
 // bundle, else — in a dev engine running under tsx — `measure-worker.ts`.
 import { existsSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { Worker } from 'node:worker_threads';
 import type { DeliveryRunner } from '../audio/deliver.ts';
@@ -30,6 +31,7 @@ import {
 	type RenderEnv,
 	runMeasureOp,
 } from './measure-core.ts';
+import type { StemMeterRequest, StemMeters } from './stem-meters.ts';
 
 const SD_MEASURE_WORKER_ENV = 'JASPER_SD_MEASURE_WORKER';
 const IDLE_MS = 30_000;
@@ -378,9 +380,10 @@ export function soundDesignMeasurer(log?: (m: string) => void): SoundDesignMeasu
 
 /**
  * Workers of the exports' audio (wp-note export-performance "Audio delivery"): the delivery runs a written pass, the
- * round's lower-ceiling candidates and the decoded checks of up to three encodes at once.
+ * round's lower-ceiling candidates and the decoded checks of up to three encodes at once; a Sound Check measures each of
+ * its stems on one.
  */
-const EXPORT_AUDIO_WORKERS = 3;
+const EXPORT_AUDIO_WORKERS = Math.min(6, Math.max(3, Math.floor(availableParallelism() / 4)));
 let exportAudio: SoundDesignMeasurer | null = null;
 
 /**
@@ -395,6 +398,7 @@ export function exportAudioWorkers(
 	log?: (m: string) => void,
 ): {
 	mixPass1(req: MixPass1Request, onProgress?: RenderEnv['onProgress']): Promise<MixPass1>;
+	measureStem(req: StemMeterRequest, onProgress?: RenderEnv['onProgress']): Promise<StemMeters>;
 	runner: DeliveryRunner;
 } {
 	exportAudio ??= new SoundDesignMeasurer(resolveMeasureWorker(), log, { size: EXPORT_AUDIO_WORKERS });
@@ -410,6 +414,8 @@ export function exportAudioWorkers(
 	return {
 		mixPass1: (req, onProgress) =>
 			m.run({ kind: 'mixPass1', req }, onProgress ? { ...env, onProgress } : env, { timeoutMs }),
+		measureStem: (req, onProgress) =>
+			m.run({ kind: 'stemMeters', req }, onProgress ? { ...env, onProgress } : env, { timeoutMs }),
 		runner: {
 			pass: (req, signal) => m.run({ kind: 'deliveryPass', req }, withSignal(signal), { timeoutMs }),
 			measureEncoded: (req, signal) =>

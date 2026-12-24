@@ -13,6 +13,7 @@ import {
 	DELIVERY_LIMITS,
 	type DeliveryCodec,
 	type DeliveryEngine,
+	type DeliveryParams,
 	deliveryContainerOf,
 	isLossyCodec,
 	type Pass1,
@@ -47,6 +48,8 @@ export type NativeMix = {
 	engine: DeliveryEngine;
 	/** Writes the mix as a float32 WAV. */
 	write(path: string): Promise<void>;
+	/** The limiter's gain reduction in a delivery pass, per 10 ms hop (dB). */
+	reduction(p: DeliveryParams): Promise<Float32Array>;
 	use: NativeUse;
 	close(): void;
 };
@@ -70,7 +73,7 @@ function unsuited(o: MixdownOptions): string | null {
 }
 
 /** The JavaScript mixer's render of one clip: a file of interleaved float32 samples after a header. */
-type MixClip = (req: MixPass1Request) => Promise<Pass1>;
+export type MixClip = (req: MixPass1Request) => Promise<Pass1>;
 
 export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promise<NativeMix | NativeUse> {
 	const no = unsuited(o);
@@ -99,11 +102,7 @@ export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promi
 		if (e instanceof NativeUnsupported) return { native: false, reason: e.message };
 		throw e;
 	}
-	const left = [...job.stems];
-	const next = async () => {
-		for (let s = left.shift(); s; s = left.shift()) await renderStem(o, s, mixClip);
-	};
-	await Promise.all(Array.from({ length: Math.min(STEMS_AT_ONCE, left.length) }, next));
+	await renderClips(o, job.stems, mixClip);
 	const session = new NativeAudioSession(audio.binary, job.job, { signal: o.signal, onSpawn: o.onSpawn });
 	try {
 		o.onProgress?.(0.05, 'Mixing audio');
@@ -125,6 +124,7 @@ export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promi
 			write: async (path) => {
 				await session.wav(null, path);
 			},
+			reduction: (p) => session.reduction(p, Math.ceil(length / Math.max(1, Math.round(sampleRate / 100)))),
 			use: { native: true, clips: job.stems.map((s) => ({ clipId: s.clip.clipId, reason: s.reason })) },
 			close: () => session.close(),
 		};
@@ -205,13 +205,30 @@ export async function pcmReady(path: string): Promise<boolean> {
 	}
 }
 
+/** Renders the clips the engine cannot play into the files its job names. */
+export async function renderClips(
+	o: Pick<MixdownOptions, 'snapshot' | 'media' | 'scratchDir'>,
+	clips: readonly ClipStem[],
+	mixClip: MixClip,
+): Promise<void> {
+	const left = [...clips];
+	const next = async () => {
+		for (let s = left.shift(); s; s = left.shift()) await renderClip(o, s, mixClip);
+	};
+	await Promise.all(Array.from({ length: Math.min(STEMS_AT_ONCE, left.length) }, next));
+}
+
 /** Renders one clip alone with the JavaScript mixer into the file the job reads, unless it is there from before. */
-async function renderStem(o: MixdownOptions, s: ClipStem, mixClip: MixClip): Promise<void> {
+async function renderClip(
+	o: Pick<MixdownOptions, 'snapshot' | 'media' | 'scratchDir'>,
+	s: ClipStem,
+	mixClip: MixClip,
+): Promise<void> {
 	if (await pcmReady(s.path)) return;
 	const snapshot = stemSnapshot(o.snapshot, s);
 	const source = o.media(s.clip.mediaId);
 	const from = s.clip.start - (s.clip.headHandle ?? 0);
-	const dir = join(o.scratchDir, `stem-${s.path.split(/[\\/]/).at(-2)}`);
+	const dir = join(o.scratchDir, `clip-${s.path.split(/[\\/]/).at(-2)}`);
 	await mkdir(dir, { recursive: true });
 	try {
 		const alone = await mixClip({

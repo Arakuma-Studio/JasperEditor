@@ -7,6 +7,7 @@
 //
 // Every mixer opens a clip at the same block with the same offset and reads it in the same pattern (the same snapshot,
 // the same latency), so the shared buffer only ever holds about one block per clip.
+// The native engine renders the same stems (audio/native/stems.ts) when it is installed and can.
 import type { ChildProcess } from 'node:child_process';
 import type { Layout } from '@jasper/audio-dsp';
 import {
@@ -22,7 +23,8 @@ import {
 } from '@jasper/project';
 import { ClipDecoders } from '../audio/clip-decoders.ts';
 import { hasSoxr } from '../audio/decode.ts';
-import type { MixSource } from '../audio/mixdown.ts';
+import { clipMixer, type MixSource } from '../audio/mixdown.ts';
+import { renderNativeStems } from '../audio/native/stems.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 
 const BLOCK = 48_000;
@@ -224,7 +226,34 @@ export async function renderStems(o: StemsOptions): Promise<StemsResult> {
 	const start = Math.max(0, Math.floor(o.startSample));
 	const total = Math.max(0, Math.floor(o.samples));
 	const layout = o.outputLayout ?? mixLayoutOf(snap).layout;
-	const decoders = new SharedDecoders(o, await hasSoxr(o.ff));
+	const soxr = await hasSoxr(o.ff);
+	const channels = layout === 'mono' ? 1 : layout === '5.1' ? 6 : 2;
+	const plays = o.stems.flatMap((s, index) => (s.clipIds?.size === 0 ? [] : [index]));
+	const result = { sampleRate: sr, channels, startSample: start, samples: total };
+	if (o.ff.bins.audio && plays.length > 0 && total > 0) {
+		let given = false;
+		try {
+			const decoders = await renderNativeStems({
+				...o,
+				soxr,
+				startSample: start,
+				samples: total,
+				outputLayout: layout,
+				stems: plays.map((i) => o.stems[i]!.clipIds),
+				mixClip: clipMixer(o),
+				block: BLOCK,
+				onBlock: (i, planar, n, at) => {
+					given = true;
+					return o.onBlock(plays[i]!, planar, n, at);
+				},
+			});
+			return { ...result, rendered: plays.map((i) => o.stems[i]!.name), decoders };
+		} catch (e) {
+			// (a mix the native engine cannot do, or a failure of it: the JavaScript mixers render, unless blocks were given)
+			if (given || o.signal?.aborted) throw e;
+		}
+	}
+	const decoders = new SharedDecoders(o, soxr);
 	const mixers: { index: number; mixer: OfflineMixer; block: Float32Array[] }[] = [];
 	const rendered: string[] = [];
 	o.stems.forEach((stem, index) => {
@@ -240,7 +269,6 @@ export async function renderStems(o: StemsOptions): Promise<StemsResult> {
 		mixers.push({ index, mixer, block: Array.from({ length: channels }, () => new Float32Array(BLOCK)) });
 		rendered.push(stem.name);
 	});
-	const channels = layout === 'mono' ? 1 : layout === '5.1' ? 6 : 2;
 	try {
 		for (let done = 0; done < total; ) {
 			if (o.signal?.aborted) throw new Error('aborted');
@@ -258,14 +286,7 @@ export async function renderStems(o: StemsOptions): Promise<StemsResult> {
 		for (const m of mixers) m.mixer.close();
 		decoders.closeAll();
 	}
-	return {
-		sampleRate: sr,
-		channels,
-		startSample: start,
-		samples: total,
-		rendered,
-		decoders: decoders.started,
-	};
+	return { ...result, rendered, decoders: decoders.started };
 }
 
 /** The stems of a Sound Check (spec 12 §2.6): the mix, sound effects, dialogue, music, ambience and the bed. */

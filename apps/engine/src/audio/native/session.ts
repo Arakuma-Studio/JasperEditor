@@ -27,6 +27,8 @@ const Mix = z.object({
 	decoders: z.number().int(),
 });
 const Pass = z.object({ loudness: Loudness });
+const Stem = z.object({ decoders: z.number().int() });
+const Reduction = z.object({ hops: z.array(z.tuple([z.number().int().nonnegative(), z.number()])) });
 const Decoded = z.object({
 	loudness: Loudness,
 	hops: z.array(z.tuple([z.number().int().nonnegative(), z.number()])),
@@ -56,6 +58,8 @@ export class NativeAudioSession {
 	) {
 		this.child = spawnTool(binary, ['session'], {
 			stdin: 'pipe',
+			// (glibc would keep every freed large block of every thread: they go back to the system at once)
+			env: { ...process.env, MALLOC_MMAP_THRESHOLD_: '1000000' },
 			...(o.signal ? { signal: o.signal } : {}),
 			...(o.onSpawn ? { onSpawn: o.onSpawn } : {}),
 		});
@@ -132,6 +136,19 @@ export class NativeAudioSession {
 	/** Writes the mix (`p` null) or a delivery pass as a float32 WAV. */
 	async wav(p: DeliveryParams | null, out: string): Promise<LoudnessSummary> {
 		return (await this.ask(Pass, { op: 'wav', out, ...(p ? { pass: passOf(p) } : {}) })).loudness;
+	}
+
+	/** How much the limiter turns a delivery pass down, per 10 ms hop (dB, at least `count` hops). */
+	async reduction(p: DeliveryParams, count: number): Promise<Float32Array> {
+		const { hops } = await this.ask(Reduction, { op: 'reduction', pass: passOf(p) });
+		const out = new Float32Array(count);
+		for (const [h, db] of hops) if (h < count && db > out[h]!) out[h] = db;
+		return out;
+	}
+
+	/** Writes samples `[from, to)` of the mix of the job's clips `clips` as interleaved float32; returns the decoders so far. */
+	async stem(clips: readonly number[], from: number, to: number, out: string): Promise<number> {
+		return (await this.ask(Stem, { op: 'stem', clips, from, to, out })).decoders;
 	}
 
 	/** Encodes a delivery pass as AAC (`codec`: the encoder's arguments) in an M4A, measured decoded. */
