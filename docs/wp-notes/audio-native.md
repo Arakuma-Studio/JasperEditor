@@ -37,12 +37,13 @@ while the document's revision does not.
 - **JavaScript fallback for the whole mix**: no binary, `JASPER_AUDIO=off`, several ranges joined, effects on a strip,
   expressions or roving keyframes on a lane, measurements under 10 s, or any failure of the process.
 - **JavaScript stem for one clip**: generated sounds, effects without an `AudioKernel` (`audio-fx/core/effect.ts`) or
-  with keyframes, and effects on more than 64 M samples. The clip is rendered alone, once, and its file is kept.
+  with keyframes (a `mute` that comes and goes is native: `onlyGain`), and effects on more than 64 M samples. The clip
+  is rendered alone, once, and its file is kept.
 - **Bounded memory.** The mix is computed in blocks of 65 536 samples; at most 500 MB of computed blocks are kept and
   the others are computed again. Decoded audio is in files the process reads by position.
 - **Exact blocks.** The limiter runs blocks side by side from a guessed state and repeats a block whose real start
   state differs, until every block starts from the state the one before it ended in: the output equals one run.
-- **AAC in pieces.** AAC-LC in stereo or mono at up to 48 kHz is encoded in pieces of 375 frames side by side, each
+- **AAC in pieces.** AAC-LC in stereo or mono at up to 48 kHz is encoded in pieces of 188 frames (4 s) side by side, each
   with 24 frames of lead-in and 8 of overlap. Two pieces join only at a frame where both encodes chose the same window
   sequence and shape; else they are encoded again as one. Every decoded block outside a join is bit-identical to its
   piece's own decode, and the error in the join block is not larger than in its neighbours (`joins_are_exact`). Other
@@ -63,6 +64,20 @@ them; without the binary the JavaScript mixer uses them too.
   the folder holds twice its limit. The first export then decodes nothing.
 - A clip with effects is kept as rendered, named by what it plays and the numbers of its effects.
 
+## What a render leaves for the next
+
+A render that asks for it (`keep`) leaves `audio-pcm/<programme>/mix.pack` (`pack.rs`): loudness blocks, limiter states,
+AAC pieces and decoded checks, each named by a hash of the samples or settings it comes from. Entries carry a checksum,
+the most recently used stay, 128 MB at most. A render computes only what has no entry.
+
+- **The gain stays after an edit.** The pack notes the gain, ceiling and correction the last delivery chose. A later one
+  tries them first and keeps them when that pass is within ±0.1 LU of the aim and its encode passes the same checks;
+  otherwise the search runs as if there were no note. Without this every edit would move the gain a little and nothing
+  kept would fit. So the gain can differ by that tolerance from a render without a pack.
+- **The encoded file alone** (`encodedOnly`): exports take the checked encode and no longer write the mix as a WAV.
+- An edit that moves later clips (a ripple) moves the samples against the blocks, so everything after it is computed
+  again. 5.1, other codecs and resampled deliveries keep no encoded pieces.
+
 ## Sound Check
 
 `sound-design/check.ts` renders the mix it judges with `renderMixdown`, like the export, and measures each stem on a
@@ -72,3 +87,19 @@ JavaScript mixer. The report is the same either way. Stems of the same clips are
 their own, and the cues are derived on the main thread while the workers measure. Trial fixes are checked against a
 document verified once at the start (`verifyDocument`), not in full each time, and the samples around an edit are read
 from the decoded files.
+
+## Measured
+
+A real 12-minute project (43 338 frames, stereo, 48 kHz) on a 24-thread PC with other work on it (load 25–33), sound
+only, through `renderMixdown`. The JavaScript engine took about 81 s, and 137 s for the Sound Check.
+
+| | −14 LUFS, AAC 256 kb/s | no loudness target, AAC |
+|---|---|---|
+| nothing decoded | 8.2 s (7.4 s at load 14–24, pieces of 8 s) | — |
+| sources decoded, nothing kept | 7.0 s (5.3 s at load 14–24, pieces of 8 s) | 5.3 s |
+| the same sound again | 0.28 s | 0.26 s |
+| after the gain of one clip changed | 0.47–0.57 s | 0.39 s |
+
+Encoding AAC is most of a first export (3.3 s at load 14–24, 4.9 s here, on every thread): the floor of any first export
+with this encoder. `jasper-audio` held 813 MB at most. Sound Check: 4.9 s with the results of an export or an earlier
+check, 7.2 s for the first in a process, 10–14 s with nothing kept.

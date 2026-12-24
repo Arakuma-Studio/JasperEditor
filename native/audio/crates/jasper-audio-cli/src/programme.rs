@@ -4,7 +4,7 @@
 //! (`pack.rs`), and only blocks with a new name are rendered. Samples are kept in memory while there is room and
 //! rendered again when they are needed later.
 use crate::files;
-use crate::job::Job;
+use crate::job::{Job, Make};
 use crate::mix;
 use crate::pack::{Pack, bytes, hash, numbers};
 use crate::proc::Ffmpeg;
@@ -249,6 +249,15 @@ impl Programme {
 
     fn block_start(&self, b: usize) -> i64 {
         self.job.start + (b * BLOCK) as i64
+    }
+
+    /// Makes every decoded file of the job that only needs ffmpeg.
+    pub fn decode(&self) -> Result<(), String> {
+        let files = self.job.files.iter().enumerate();
+        let wanted = files.filter_map(|(i, f)| matches!(f.make, Make::Decode { .. }).then_some(i));
+        let n = files::ensure(&self.job, &self.ff, wanted.collect())?;
+        self.decoders.fetch_add(n, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Makes the decoded files that the blocks `blocks` of the mix read.

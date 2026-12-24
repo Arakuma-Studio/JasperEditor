@@ -19,7 +19,7 @@ import {
 	type Pass1,
 	verifyEncodeArgs,
 } from '../deliver.ts';
-import type { MixdownOptions, MixPass1 } from '../mixdown.ts';
+import type { EncodedMix, MixdownOptions, MixPass1 } from '../mixdown.ts';
 import { pcmReady, writePcm } from '../pcm-files.ts';
 import { type ClipStem, NativeUnsupported, nativeJob, stemSnapshot } from './job.ts';
 import { NativeAudioSession } from './session.ts';
@@ -49,11 +49,16 @@ export type NativeMix = {
 	engine: DeliveryEngine;
 	/** Writes the mix as a float32 WAV. */
 	write(path: string): Promise<void>;
+	/** Encodes the mix as it is into an M4A in `dir`, and measures it decoded; null: not a codec it encodes itself. */
+	encode(codec: DeliveryCodec, dir: string): Promise<EncodedMix | null>;
 	/** The limiter's gain reduction in a delivery pass, per 10 ms hop (dB). */
 	reduction(p: DeliveryParams): Promise<Float32Array>;
 	use: NativeUse;
 	close(): void;
 };
+
+/** Results of finished renders still being written, by file: the next render of the programme waits for them. */
+const saving = new Map<string, Promise<void>>();
 
 /** The render's start and length in samples. */
 function rangeOf(o: MixdownOptions): { sr: number; start: number; length: number } {
@@ -98,14 +103,18 @@ export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promi
 			onlyTracks: o.onlyTracks,
 			onlyClips: o.onlyClips,
 			tap: inputs ? 'track-inputs' : 'master',
+			keep: !o.onlyTracks && !o.onlyClips && !inputs,
 		});
 	} catch (e) {
 		if (e instanceof NativeUnsupported) return { native: false, reason: e.message };
 		throw e;
 	}
-	await renderClips(o, job.stems, mixClip);
+	const { pack } = job;
+	if (pack) await saving.get(pack);
 	const session = new NativeAudioSession(audio.binary, job.job, { signal: o.signal, onSpawn: o.onSpawn });
 	try {
+		// (the sources decode while the JavaScript mixer is busy)
+		if (job.stems.length > 0) await Promise.all([session.decode(), renderClips(o, job.stems, mixClip)]);
 		o.onProgress?.(0.05, 'Mixing audio');
 		const t0 = performance.now();
 		const m = await session.mix();
@@ -125,9 +134,22 @@ export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promi
 			write: async (path) => {
 				await session.wav(null, path);
 			},
+			encode: async (codec, dir) => {
+				if (!inPieces(codec, sampleRate, job.channels)) return null;
+				const file = join(dir, 'mix.m4a');
+				const { loudness } = await session.aac(null, encoderArgs(codec), file, 0, sampleRate);
+				return { file, codec, loudness };
+			},
 			reduction: (p) => session.reduction(p, Math.ceil(length / Math.max(1, Math.round(sampleRate / 100)))),
 			use: { native: true, clips: job.stems.map((s) => ({ clipId: s.clip.clipId, reason: s.reason })) },
-			close: () => session.close(),
+			close: () => {
+				session.close();
+				if (!pack) return;
+				const saved = session.ended.then(() => {
+					if (saving.get(pack) === saved) saving.delete(pack);
+				});
+				saving.set(pack, saved);
+			},
 		};
 	} catch (e) {
 		session.close();
@@ -147,10 +169,10 @@ function deliveryEngine(
 	return {
 		pass: (p) => session.pass(p),
 		write: (p, path) => session.wav(p, path),
+		note: (name, value) => session.note(name, value),
 		async encode(params, codec, file) {
 			if (inPieces(codec, mixRate, channels)) {
-				const args = audioEncodeArgs(codec.codec, codec.bitrateKbps, codec.channels, codec.bits);
-				return session.aac(params, args, file, overDb, mixRate);
+				return session.aac(params, encoderArgs(codec), file, overDb, mixRate);
 			}
 			const wav = `${file}.wav`;
 			await session.wav(params, wav);
@@ -171,6 +193,8 @@ function deliveryEngine(
 	};
 }
 
+const encoderArgs = (c: DeliveryCodec) => audioEncodeArgs(c.codec, c.bitrateKbps, c.channels, c.bits);
+
 /** Whether the engine encodes this codec itself, in pieces side by side (aac.rs). */
 function inPieces(c: DeliveryCodec, mixRate: number, channels: number): boolean {
 	const plain = c.sampleRate === mixRate && c.channels === channels;
@@ -178,7 +202,7 @@ function inPieces(c: DeliveryCodec, mixRate: number, channels: number): boolean 
 	return c.codec === 'aac' && m4a && plain && channels <= 2 && mixRate <= 48_000;
 }
 
-/** Renders the clips the engine cannot play into the files its job names. */
+/** Renders the clips the engine cannot play into the files its job names (those that are not there from before). */
 export async function renderClips(
 	o: Pick<MixdownOptions, 'snapshot' | 'media' | 'scratchDir'>,
 	clips: readonly ClipStem[],
@@ -186,18 +210,18 @@ export async function renderClips(
 ): Promise<void> {
 	const left = [...clips];
 	const next = async () => {
-		for (let s = left.shift(); s; s = left.shift()) await renderClip(o, s, mixClip);
+		for (let s = left.shift(); s; s = left.shift())
+			if (!(await pcmReady(s.path))) await renderClip(o, s, mixClip);
 	};
 	await Promise.all(Array.from({ length: Math.min(STEMS_AT_ONCE, left.length) }, next));
 }
 
-/** Renders one clip alone with the JavaScript mixer into the file the job reads, unless it is there from before. */
+/** Renders one clip alone with the JavaScript mixer into the file the job reads. */
 async function renderClip(
 	o: Pick<MixdownOptions, 'snapshot' | 'media' | 'scratchDir'>,
 	s: ClipStem,
 	mixClip: MixClip,
 ): Promise<void> {
-	if (await pcmReady(s.path)) return;
 	const snapshot = stemSnapshot(o.snapshot, s);
 	const source = o.media(s.clip.mediaId);
 	const from = s.clip.start - (s.clip.headHandle ?? 0);

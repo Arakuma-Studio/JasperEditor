@@ -1827,10 +1827,10 @@ export class ExportService {
 				trackStreams: process.env.JASPER_EXPORT_TRACK_STREAMS !== '0',
 				coverBase: process.env.JASPER_EXPORT_COVER_BASE !== '0',
 				extensions: { list: exts, prepared },
-				...(audio?.path && !split
+				...(audio && !split
 					? {
 							audio: {
-								file: audio.path,
+								file: audioStream(planned, audio, soxr)!.file,
 								sampleRate: audio.sampleRate,
 								soxr,
 								// the delivery's checked encode: muxed by stream copy
@@ -2461,6 +2461,7 @@ export class ExportService {
 		const audio = await audioP;
 		const encoded = deliveredEncode(planned, audio);
 		if (encoded) return encoded;
+		if (audio) audioStream(planned, audio, soxr); // (refuses a mix that was encoded for another format)
 		const ext = o.encoder?.container ?? 'mp4';
 		const file = join(await ctx.scratchDir(), `sound.${ext}`);
 		const layout = o.audioChannels === 1 ? 'mono' : o.audioChannels === 6 ? '5.1' : 'stereo';
@@ -2618,7 +2619,11 @@ export class ExportService {
 				normalize: o.normalize,
 				// the deliverable's encoding: a lossy codec's limiter headroom and the decoded check (deliver.ts)
 				...(opts.deliver
-					? { deliver: deliveryCodecOf(planned), parallel: Math.min(3, Math.max(1, ctx.slots)) }
+					? {
+							deliver: deliveryCodecOf(planned),
+							encodedOnly: true,
+							parallel: Math.min(3, Math.max(1, ctx.slots)),
+						}
 					: {}),
 				scratchDir,
 				signal: ctx.signal,
@@ -3953,7 +3958,7 @@ export class ExportService {
 		// (when the file's audio stream is the delivery's checked encode, copied, its decoded numbers are the check's: the
 		// same bits, decoded by the same ffmpeg — no second decode)
 		const copied = audio ? deliveredEncode(planned, audio) : null;
-		const checked = copied ? audio?.normalized?.delivery.decoded : null;
+		const checked = copied ? audio?.encoded?.loudness : null;
 		const decodeFile = async () => {
 			try {
 				return await measureEncodedAudio({
@@ -4570,11 +4575,9 @@ export function killedComposite(e: unknown, inputs: number, cancelled: boolean):
 }
 
 function deliveredEncode(p: PlannedExport, audio: MixdownResult | null): string | null {
-	const n = audio?.normalized;
-	const file = n?.delivery.encoded;
-	if (!file || !n.codec) return null;
+	if (!audio?.encoded) return null;
+	const { file, codec: c } = audio.encoded;
 	const want = deliveryCodecOf(p);
-	const c = n.codec;
 	return want.codec === c.codec &&
 		want.bits === c.bits &&
 		want.bitrateKbps === c.bitrateKbps &&
@@ -4593,9 +4596,10 @@ function audioStream(
 	audio: MixdownResult | null,
 	soxr: boolean,
 ): { file: string; args: string[] } | null {
-	if (!audio?.path) return null;
+	if (!audio) return null;
 	const enc = deliveredEncode(p, audio);
 	if (enc) return { file: enc, args: ['-c:a', 'copy'] };
+	if (!audio.path) throw new JobError('MIXDOWN_FAILED', 'The mix was encoded for another format', true);
 	const o = p.output;
 	return {
 		file: audio.path,
@@ -4721,7 +4725,7 @@ function deliveryWarnings(
 function preEncodePeakOf(
 	audio: MixdownResult | null,
 ): { truePeakDbtp: number; atSec: number | null; integratedLufs: number | null } | null {
-	if (!audio?.path || audio.normalized || !Number.isFinite(audio.loudness.truePeakDb)) return null;
+	if (!audio || audio.normalized || !Number.isFinite(audio.loudness.truePeakDb)) return null;
 	const at = audio.truePeakAt;
 	return {
 		truePeakDbtp: audio.loudness.truePeakDb,

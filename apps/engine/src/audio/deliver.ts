@@ -37,6 +37,7 @@ import {
 	TruePeakDetector,
 	TruePeakLimiter,
 } from '@jasper/audio-dsp';
+import { z } from 'zod';
 import { audioEncodeArgs } from '../tools/encoders.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { PcmStreamReader, resamplerArgs } from './decode.ts';
@@ -302,6 +303,8 @@ export type DeliveryEngine = {
 	write(params: DeliveryParams, path: string): Promise<LoudnessSummary>;
 	/** Encodes the pass into `file` as the export's mux would, and measures it decoded. */
 	encode(params: DeliveryParams, codec: DeliveryCodec, file: string): Promise<EncodedMeasure>;
+	/** Reads, and with `value` replaces, a text kept with the programme between runs. */
+	note(name: string, value?: string): Promise<string | null>;
 };
 
 /** A measured (not written) delivery pass: the loudness of the chain's output, with the true peak when asked. */
@@ -505,6 +508,50 @@ type CachedDelivery = { params: DeliveryParams; aim: number; limited: boolean };
 const DELIVERY_CACHE = new Map<string, CachedDelivery>();
 const DELIVERY_CACHE_SIZE = 32;
 
+/** A solved delivery kept with its programme (`DeliveryEngine.note`): the last one, with the content it was solved for. */
+const DeliveryNote = z.object({
+	contentHash: z.string(),
+	gainDb: z.number(),
+	ceilingDb: z.number(),
+	/** The hops that have a correction. */
+	correction: z.array(
+		z.tuple([z.number().int().nonnegative(), z.number().min(0).max(DELIVERY_LIMITS.maxCorrectionDb)]),
+	),
+	aim: z.number(),
+	limited: z.boolean(),
+});
+
+function readNote(text: string | null, hops: number): (CachedDelivery & { contentHash: string }) | null {
+	if (!text) return null;
+	let n: z.infer<typeof DeliveryNote>;
+	try {
+		n = DeliveryNote.parse(JSON.parse(text));
+	} catch {
+		return null;
+	}
+	const correction = n.correction.length ? new Float32Array(hops) : null;
+	for (const [h, v] of n.correction) if (correction && h < hops) correction[h] = v;
+	const { contentHash, gainDb, ceilingDb, aim, limited } = n;
+	return { contentHash, params: { gainDb, ceilingDb, correction }, aim, limited };
+}
+
+function writeNote(contentHash: string, v: CachedDelivery): string {
+	const correction: [number, number][] = [];
+	v.params.correction?.forEach((db, h) => {
+		if (db > 0) correction.push([h, db]);
+	});
+	const { gainDb, ceilingDb } = v.params;
+	const n: z.infer<typeof DeliveryNote> = {
+		contentHash,
+		gainDb,
+		ceilingDb,
+		correction,
+		aim: v.aim,
+		limited: v.limited,
+	};
+	return JSON.stringify(n);
+}
+
 function deliveryCacheKey(o: {
 	contentHash: string;
 	sampleRate: number;
@@ -583,6 +630,8 @@ export async function solveDelivery(o: {
 	parallel?: number | undefined;
 	/** Measured passes and decoded checks run here (worker threads); absent = this thread. */
 	runner?: DeliveryRunner | undefined;
+	/** With an `engine` and a checked encode: `outPath` is not written. */
+	encodedOnly?: boolean | undefined;
 	/** Runs every pass, write and encode instead (`pass1`, `write`, `ff` and `runner` are then not used). */
 	engine?: DeliveryEngine | undefined;
 	signal?: AbortSignal | undefined;
@@ -601,19 +650,21 @@ export async function solveDelivery(o: {
 	const hops = Math.ceil(o.total / (sr * L.hopSec)) + 1;
 	const timings = { passesMs: 0, encodeMs: 0, decodeMs: 0 };
 	const parallel = Math.max(1, Math.floor(o.parallel ?? 3));
-	const key = o.contentHash
-		? deliveryCacheKey({
-				contentHash: o.contentHash,
-				sampleRate: sr,
-				channels: o.channels,
-				total: o.total,
-				targetLufs: target,
-				truePeakDb: tpTarget,
-				codec: o.codec,
-				soxr: o.soxr,
-			})
-		: null;
-	const hit = key ? cacheGet(key) : undefined;
+	const keyFor = (contentHash: string) =>
+		deliveryCacheKey({
+			contentHash,
+			sampleRate: sr,
+			channels: o.channels,
+			total: o.total,
+			targetLufs: target,
+			truePeakDb: tpTarget,
+			codec: o.codec,
+			soxr: o.soxr,
+		});
+	const key = o.contentHash ? keyFor(o.contentHash) : null;
+	const last = engine ? readNote(await engine.note(keyFor('')), hops) : null;
+	const hit =
+		(key ? cacheGet(key) : undefined) ?? (last && last.contentHash === o.contentHash ? last : undefined);
 	let params: DeliveryParams = { gainDb: initialGainDb, ceilingDb: tpTarget - headroom, correction: null };
 	let passes = 0;
 	const passKinds = { converge: 0, rewrite: 0, alternative: 0, probe: 0 };
@@ -764,13 +815,26 @@ export async function solveDelivery(o: {
 		Math.max(target - L.maxLoudnessOffsetLu, Math.min(target + L.maxLoudnessOffsetLu, a));
 	// a lossy codec decodes a little quieter than its input: the PCM aim starts over the target by its typical loss
 	let aim = clampAim(target + (verify && o.codec ? codecLoudnessLossLu(o.codec) : 0));
-	let r: Converged;
+	let r: Converged = { params, pcm: o.before, limited: false, points: [] };
+	let kept: Converged | null = null;
 	if (hit) {
 		// the same mix delivered before to this target and codec: start from its parameters (one pass)
 		params = copyParams(hit.params);
 		aim = hit.aim;
 		r = { params, pcm: await measure(params, true), limited: hit.limited, points: [] };
 	} else {
+		// the programme's last delivery, edited since: its gain stays when it still lands the aim (the rest of the
+		// programme then sounds exactly as before, and an engine renders only what the edit changed)
+		const same = last && !last.limited ? copyParams(last.params) : null;
+		const pcm = same && (await measure(same, true));
+		if (same && pcm && last && Math.abs(last.aim - pcm.integrated) <= L.loudnessTolLu) {
+			params = same;
+			aim = last.aim;
+			kept = { params, pcm, limited: false, points: [{ g: params.gainDb, i: pcm.integrated }] };
+		}
+	}
+	if (kept) r = kept;
+	else if (!hit) {
 		// §14: the first pass at the gain that lands the aim where nothing is limited; where the limiter will act (the mix's
 		// true peak at that gain passes the ceiling) a probe 0.5 dB higher beside it (on the runner's workers, or
 		// interleaved here) gives the first step the curve's slope
@@ -1086,8 +1150,10 @@ export async function solveDelivery(o: {
 	} else if (writes && writtenWith !== params) {
 		r = { ...r, pcm: await measure(params, true, undefined, 'rewrite') };
 	}
-	if (engine && o.outPath) await engine.write(params, o.outPath);
-	if (key) cacheSet(key, { params: copyParams(params), aim: solvedAim, limited: r.limited });
+	if (engine && o.outPath && !(o.encodedOnly && encoded)) await engine.write(params, o.outPath);
+	const solved = { params: copyParams(params), aim: solvedAim, limited: r.limited };
+	if (key) cacheSet(key, solved);
+	if (engine && o.contentHash) await engine.note(keyFor(''), writeNote(o.contentHash, solved));
 	let corrHops = 0;
 	let corrMax = 0;
 	for (const v of params.correction ?? []) {
@@ -1106,7 +1172,7 @@ export async function solveDelivery(o: {
 		decoded,
 		truePeakMet,
 		corrections: { hops: corrHops, maxDb: corrMax },
-		written: writes && writtenWith === params,
+		written: writes && writtenWith === params && !(engine && o.encodedOnly && encoded),
 		encoded,
 		cached: !!hit,
 		timings,

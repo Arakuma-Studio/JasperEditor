@@ -28,6 +28,7 @@ const Mix = z.object({
 });
 const Pass = z.object({ loudness: Loudness });
 const Stem = z.object({ decoders: z.number().int() });
+const Note = z.object({ value: z.string().nullable() });
 const Reduction = z.object({ hops: z.array(z.tuple([z.number().int().nonnegative(), z.number()])) });
 const Decoded = z.object({
 	loudness: Loudness,
@@ -47,6 +48,8 @@ export class NativeAudioSession {
 	private next = 1;
 	private stderr = '';
 	private failure: Error | null = null;
+	/** Settles when the process is gone. */
+	readonly ended: Promise<void>;
 
 	constructor(
 		binary: string,
@@ -62,6 +65,10 @@ export class NativeAudioSession {
 			env: { ...process.env, MALLOC_MMAP_THRESHOLD_: '1000000' },
 			...(o.signal ? { signal: o.signal } : {}),
 			...(o.onSpawn ? { onSpawn: o.onSpawn } : {}),
+		});
+		this.ended = new Promise((resolve) => {
+			this.child.once('error', () => resolve());
+			this.child.once('close', () => resolve());
 		});
 		this.child.stderr?.setEncoding('utf8').on('data', (c: string) => {
 			this.stderr = (this.stderr + c).slice(-4000);
@@ -128,6 +135,16 @@ export class NativeAudioSession {
 		return this.ask(Mix, { op: 'mix', ...(clips ? { clips } : {}) });
 	}
 
+	/** Decodes the sources that are not there yet, ahead of `mix`. */
+	async decode(): Promise<void> {
+		await this.ask(Stem, { op: 'decode' });
+	}
+
+	/** Reads, and with `value` replaces, a text kept with the results of earlier runs. */
+	async note(name: string, value?: string): Promise<string | null> {
+		return (await this.ask(Note, { op: 'note', name, ...(value === undefined ? {} : { value }) })).value;
+	}
+
 	/** The loudness of a delivery pass. */
 	async pass(p: DeliveryParams): Promise<LoudnessSummary> {
 		return (await this.ask(Pass, { op: 'pass', pass: passOf(p) })).loudness;
@@ -151,15 +168,18 @@ export class NativeAudioSession {
 		return (await this.ask(Stem, { op: 'stem', clips, from, to, out })).decoders;
 	}
 
-	/** Encodes a delivery pass as AAC (`codec`: the encoder's arguments) in an M4A, measured decoded. */
+	/** Encodes the mix (`p` null) or a delivery pass as AAC (`codec`: the encoder's arguments) in an M4A, measured decoded. */
 	async aac(
-		p: DeliveryParams,
+		p: DeliveryParams | null,
 		codec: readonly string[],
 		out: string,
 		overDb: number,
 		sampleRate: number,
 	): Promise<EncodedMeasure> {
-		return measured(await this.ask(Decoded, { op: 'aac', pass: passOf(p), codec, out, overDb }), sampleRate);
+		return measured(
+			await this.ask(Decoded, { op: 'aac', ...(p ? { pass: passOf(p) } : {}), codec, out, overDb }),
+			sampleRate,
+		);
 	}
 
 	/** Measures what ffmpeg writes (interleaved f32le) for `args`. */

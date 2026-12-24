@@ -86,7 +86,34 @@ pub fn run(chain: &[Kernel], ch: &mut [Vec<f32>]) {
                     }
                 }
             }
+            Kernel::Gain { value, ramp, steps } => {
+                for c in ch.iter_mut() {
+                    gain(*value, *ramp, steps, c);
+                }
+            }
         }
+    }
+}
+
+/// `Smoothed` (audio-dsp/smooth.ts).
+fn gain(value: f64, ramp: u32, steps: &[(u64, f64)], c: &mut [f32]) {
+    let (mut now, mut target, mut step, mut left) = (value, value, 0f64, 0u32);
+    let mut steps = steps.iter().peekable();
+    for (i, v) in c.iter_mut().enumerate() {
+        while let Some((_, t)) = steps.next_if(|s| s.0 <= i as u64) {
+            target = *t;
+            left = ramp;
+            if ramp == 0 {
+                now = target;
+            } else {
+                step = (target - now) / ramp as f64;
+            }
+        }
+        if left > 0 {
+            left -= 1;
+            now = if left == 0 { target } else { now + step };
+        }
+        *v = (*v as f64 * now) as f32;
     }
 }
 
