@@ -9,6 +9,7 @@
 //   its next call with other fetches, so each set of cache fetches has a session of its own (made when first used),
 //   and the passes without cache outputs (language, alignment) run on one without resident outputs. Stale cache
 //   tensors are disposed by the caller.
+import { fromHalf, toHalf } from '../../tools/half.ts';
 import {
 	type Ort,
 	type OrtSession,
@@ -48,45 +49,6 @@ function sessionOptions(provider: ProviderId, threads: number, location?: Record
 	} as unknown as import('onnxruntime-node').InferenceSession.SessionOptions;
 }
 
-// float16 ↔ float32 (IEEE 754 half, round to nearest even)
-const f32 = new Float32Array(1);
-const u32 = new Uint32Array(f32.buffer);
-function toHalf(v: number): number {
-	f32[0] = v;
-	const x = u32[0];
-	const sign = (x >>> 16) & 0x8000;
-	const e8 = (x >>> 23) & 0xff;
-	let mant = x & 0x7fffff;
-	if (e8 === 0xff) return sign | 0x7c00 | (mant ? 0x200 : 0);
-	const exp = e8 - 127 + 15;
-	if (exp >= 31) return sign | 0x7c00;
-	if (exp <= 0) {
-		if (exp < -10) return sign;
-		mant |= 0x800000;
-		const shift = 14 - exp;
-		const half = mant >> shift;
-		const rem = mant & ((1 << shift) - 1);
-		const mid = 1 << (shift - 1);
-		return sign | (rem > mid || (rem === mid && half & 1) ? half + 1 : half);
-	}
-	const h = sign | (exp << 10) | (mant >> 13);
-	const rem = mant & 0x1fff;
-	return rem > 0x1000 || (rem === 0x1000 && h & 1) ? h + 1 : h;
-}
-const halfTable = new Float32Array(65536);
-for (let h = 0; h < 65536; h++) {
-	const s = h & 0x8000 ? -1 : 1;
-	const e = (h >> 10) & 0x1f;
-	const m = h & 0x3ff;
-	halfTable[h] =
-		e === 0
-			? s * m * 2 ** -24
-			: e === 31
-				? m
-					? Number.NaN
-					: s * Number.POSITIVE_INFINITY
-				: s * (1 + m / 1024) * 2 ** (e - 15);
-}
 type Meta = { name: string; type?: string };
 function halfNames(meta: unknown): Set<string> {
 	const list = Array.isArray(meta) ? (meta as Meta[]) : [];
@@ -106,18 +68,14 @@ function withHalf(ort: Pick<Ort, 'Tensor'>, s: OrtSession): OrtSession['run'] {
 		for (const [k, v] of Object.entries(feeds)) {
 			if (inHalf.has(k) && v.type === 'float32' && v.location !== 'gpu-buffer') {
 				const src = v.data as Float32Array;
-				const dst = new Uint16Array(src.length);
-				for (let i = 0; i < src.length; i++) dst[i] = toHalf(src[i]);
-				f2[k] = new ort.Tensor('float16', dst, v.dims as number[]);
+				f2[k] = new ort.Tensor('float16', toHalf(src), v.dims as number[]);
 			} else f2[k] = v;
 		}
 		const out = await run(f2, fetches);
 		for (const [k, v] of Object.entries(out))
 			if (v.type === 'float16' && v.location !== 'gpu-buffer') {
 				const src = v.data as Uint16Array;
-				const dst = new Float32Array(src.length);
-				for (let i = 0; i < src.length; i++) dst[i] = halfTable[src[i]];
-				out[k] = new ort.Tensor('float32', dst, v.dims as number[]);
+				out[k] = new ort.Tensor('float32', fromHalf(src), v.dims as number[]);
 			}
 		return out;
 	}) as OrtSession['run'];

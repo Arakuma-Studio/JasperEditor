@@ -5,8 +5,12 @@
 //   CoreML is not used: onnxruntime-node cannot cache compiled CoreML models, so every load recompiles (measured
 //   410–844 s for medium/turbo; re-evaluate on ORT upgrades). DirectML is not used: its DLL is under a proprietary
 //   Microsoft licence outside the licence allowlist (SG-007, AGENTS §2.5; wp-note §11).
-// - Per session (SG-002): the encoder on the best GPU provider; the decoder on the CPU, except a GPU decoder with
-//   greedy decoding when the calibration of that model on this computer measured it faster.
+// - Per session (SG-002): Whisper's encoder on the best GPU provider; its decoder on the CPU, except with greedy
+//   decoding when the calibration of that model on this computer measured the GPU faster. That decoder prefers WebGPU,
+//   also beside a CUDA encoder: only there the key/value cache stays on the GPU between steps and chunks decode
+//   side by side (one CUDA step copies the cache to the CPU and back).
+// - Parakeet: the GPU needs its half-precision weights (the int8 ones have no GPU kernels). Its small joint network
+//   runs on CUDA too; WebGPU has no kernel for its LSTM, so there it stays on the CPU.
 // - Threads (SG-005): performance cores, at most 8 (measured: 10 threads slower than 4 on an M4 Max, 8 faster
 //   than 4 on the 16-vCPU build VM).
 // - Recommendation (SG-021) and speed estimates (SG-030).
@@ -89,15 +93,18 @@ export function planDevices(opts: {
 	beamSize: number;
 	modelId: string;
 	calibrations: readonly StoredCalibration[];
-	/** The model has no GPU kernels (Parakeet's int8 weights). */
-	cpuOnly?: boolean;
+	engine?: 'whisper' | 'parakeet';
+	/** Parakeet: its half-precision weights are there. */
+	gpuWeights?: boolean;
 }): DevicePlan {
-	if (opts.request === 'cpu' || opts.cpuOnly)
+	const parakeet = opts.engine === 'parakeet';
+	if (opts.request === 'cpu' || (parakeet && !opts.gpuWeights))
 		return {
 			encoder: 'cpu',
 			decoder: 'cpu',
 			calibrate: null,
-			unavailableReason: opts.request === 'gpu' ? 'this model runs on the CPU only' : null,
+			unavailableReason:
+				opts.request === 'gpu' ? 'the half-precision weights of this model are not downloaded' : null,
 		};
 	const gpu = bestGpu(opts.providers, opts.order);
 	if (!gpu) {
@@ -113,21 +120,53 @@ export function planDevices(opts: {
 				opts.request === 'gpu' ? `no usable GPU (${reasons.join('; ') || 'none found'})` : null,
 		};
 	}
+	if (parakeet)
+		return {
+			encoder: gpu.id,
+			decoder: gpu.id === 'cuda' ? 'cuda' : 'cpu',
+			calibrate: null,
+			unavailableReason: null,
+		};
 	let decoder: ProviderId = 'cpu';
 	let calibrate: ProviderId | null = null;
 	if (opts.beamSize === 1 && (gpu.id === 'cuda' || gpu.id === 'webgpu')) {
-		const c = opts.calibrations.find((x) => x.modelId === opts.modelId && x.provider === gpu.id);
+		const candidate = opts.providers.some((p) => p.id === 'webgpu' && p.available) ? 'webgpu' : gpu.id;
+		const c = opts.calibrations.find((x) => x.modelId === opts.modelId && x.provider === candidate);
 		if (c) decoder = c.decoder;
-		else calibrate = gpu.id;
+		else calibrate = candidate;
 	}
 	return { encoder: gpu.id, decoder, calibrate, unavailableReason: null };
 }
 
-/** "NVIDIA GeForce RTX 3060 (CUDA)", "Apple M4 Max GPU (WebGPU)", "CPU". */
-export function deviceLabel(p: { encoder: ProviderId; decoder: ProviderId }, gpuName: string | null): string {
-	const gpu = (id: ProviderId) => `${gpuName ?? 'GPU'} (${PROVIDER_LABEL[id]})`;
+/** Spans that decode side by side when the card has room for them. */
+const MAX_BATCH = 8;
+
+/**
+ * GPU memory of a run (MB) with `batch` spans side by side, from the sizes of its weights: measured on an RTX 3080 Ti
+ * (turbo fp16 4 504 / 5 174 / 5 972 with 1 / 4 / 8 spans, turbo fp32 6 950 with 4, Parakeet fp16 3 640). The decoder
+ * counts three times (its sessions, worker/sessions.ts).
+ */
+export const gpuNeedMb = (weights: { encoderMb: number; decoderMb: number }, batch: number): number =>
+	Math.round(weights.encoderMb + 3 * weights.decoderMb + 2200 + 210 * batch);
+
+/** More that WebGPU takes when it keeps its buffers between passes (tools/ort.ts, measured: turbo fp16, 8 spans). */
+export const KEPT_BUFFERS_MB = 1800;
+
+/** How many spans fit in `freeMb` (0: not even one); all of them when it is not known. */
+export function gpuBatch(weights: { encoderMb: number; decoderMb: number }, freeMb: number | null): number {
+	if (freeMb === null) return MAX_BATCH;
+	return Math.max(0, Math.min(MAX_BATCH, Math.floor((freeMb - gpuNeedMb(weights, 0)) / 210)));
+}
+
+/** "NVIDIA GeForce RTX 3060 (CUDA)", "NVIDIA GeForce RTX 3060 (CUDA + WebGPU)", "Apple M4 Max GPU (WebGPU)", "CPU". */
+export function deviceLabel(
+	p: { encoder: ProviderId; decoder: ProviderId; halfPrecision?: boolean },
+	gpuName: string | null,
+): string {
+	const gpu = (...ids: ProviderId[]) =>
+		`${gpuName ?? 'GPU'} (${[...new Set(ids)].map((id) => PROVIDER_LABEL[id]).join(' + ')}${p.halfPrecision ? ', half precision' : ''})`;
 	if (p.encoder === 'cpu' && p.decoder === 'cpu') return 'CPU';
-	if (p.encoder !== 'cpu' && p.decoder !== 'cpu') return gpu(p.encoder);
+	if (p.encoder !== 'cpu' && p.decoder !== 'cpu') return gpu(p.encoder, p.decoder);
 	return p.encoder !== 'cpu'
 		? `${gpu(p.encoder)} encoder · CPU decoder`
 		: `CPU encoder · ${gpu(p.decoder)} decoder`;
@@ -182,6 +221,8 @@ const CPU_RTF_BEAM5: Array<[test: (id: string, params: number) => boolean, rtf: 
 
 /** Encoder on a GPU: share of the CPU time left (turbo: M4 Max WebGPU 0.215/0.256; RTX 3060 CUDA greedy 0.155/0.454). */
 const GPU_FACTOR: Partial<Record<ProviderId, number>> = { webgpu: 0.84, cuda: 0.45 };
+/** Parakeet from half-precision weights: measured 0.0038 (CUDA) and 0.0084 (WebGPU) on an RTX 3080 Ti, doubled too. */
+const PARAKEET_GPU_FACTOR: Partial<Record<ProviderId, number>> = { webgpu: 0.7, cuda: 0.3 };
 
 export function estimateRtf(o: {
 	modelId: string;
@@ -195,7 +236,8 @@ export function estimateRtf(o: {
 	let rtf = row[1] * (o.accuracy === 'best' ? 1 : row[2]);
 	// 4 threads: turbo 0.623 vs 0.454 at 8 on the build VM → (8 / t)^0.45
 	rtf *= (8 / Math.max(1, o.threads)) ** 0.45;
-	if (o.encoder !== 'cpu') rtf *= GPU_FACTOR[o.encoder] ?? 1;
+	const onGpu = o.modelId.includes('parakeet') ? PARAKEET_GPU_FACTOR : GPU_FACTOR;
+	if (o.encoder !== 'cpu') rtf *= onGpu[o.encoder] ?? 1;
 	else if (o.precision === 'fp16') rtf *= 3;
 	return Math.round(rtf * 1000) / 1000;
 }

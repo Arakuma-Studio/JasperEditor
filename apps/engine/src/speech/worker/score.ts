@@ -208,6 +208,7 @@ async function score(
 			let encoderPasses = 0;
 			let windowSec = 0;
 			let done = 0;
+			const before = model.timing;
 			for (const i of order) {
 				if (opts.signal?.aborted) throw new CancelledError();
 				const w = spec.windows[i]!;
@@ -235,7 +236,15 @@ async function score(
 					`Scoring ${done}/${totalReadings}`,
 				);
 			}
-			profile = { ...profile, encoderPasses, windowSec: Math.round(windowSec * 100) / 100, ...model.timing };
+			const { encoderMs, decoderMs, decoderRuns } = model.timing;
+			profile = {
+				...profile,
+				encoderPasses,
+				windowSec: Math.round(windowSec * 100) / 100,
+				encoderMs: encoderMs - before.encoderMs,
+				decoderMs: decoderMs - before.decoderMs,
+				decoderRuns: decoderRuns - before.decoderRuns,
+			};
 			return results;
 		},
 		0.05,

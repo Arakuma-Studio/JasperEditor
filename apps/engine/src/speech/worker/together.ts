@@ -66,7 +66,9 @@ export class Together {
 		let settle: () => void;
 		try {
 			const got = await best[0]!.kind.run(best.map((w) => w.req));
-			settle = () => best.forEach((w, i) => w.resolve(got[i]));
+			settle = () => {
+				for (const [i, w] of best.entries()) w.resolve(got[i]);
+			};
 		} catch (e) {
 			this.failed = true;
 			settle = () => {

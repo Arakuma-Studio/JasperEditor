@@ -1,6 +1,8 @@
 // Parakeet is the default speech model; what it cannot do (translation, a glossary, languages outside its 25) runs on
 // the best installed Whisper model and the result says why. A request that names Parakeet is never swapped. Fake
-// `jasper-speech` worker (JASPER_SPEECH): Parakeet refuses the speech when no language is given.
+// `jasper-speech` worker (JASPER_SPEECH): Parakeet refuses the speech when no language is given, CUDA works, and the
+// parts run where the spec says. A finished worker waits for the next job; its result counts the jobs before it
+// (`timings.loadMs`).
 import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -14,6 +16,7 @@ import { closeApps, JSON_H, makeApp, ROOT, register, TEST_HOST, type TestApp } f
 const H = { host: TEST_HOST };
 const FIXTURE = join(ROOT, 'fixtures', 'speech', 'lj-composite.flac');
 const PARAKEET = 't-parakeet';
+const PARAKEET_GPU = 't-parakeet-fp16';
 const WHISPER = 't-small';
 let app: TestApp;
 let dir: string;
@@ -21,14 +24,17 @@ let url: string;
 
 const FAKE_WORKER = `
 import { readFileSync, writeFileSync } from 'node:fs';
+import { createInterface } from 'node:readline';
 const [cmd, a, b] = process.argv.slice(2);
 const emit = (o) => process.stdout.write(JSON.stringify(o) + '\\n');
 if (cmd === 'probe') {
-	writeFileSync(b, JSON.stringify({ ortVersion: '1.30.0', providers: [{ id: 'cpu', available: true }] }));
+	writeFileSync(b, JSON.stringify({ ortVersion: '1.30.0', providers: [{ id: 'cuda', available: true }, { id: 'cpu', available: true }] }));
 	emit({ type: 'done' });
 	process.exit(0);
 }
-const spec = JSON.parse(readFileSync(cmd, 'utf8'));
+let jobs = 0;
+const run = ([specPath, a]) => {
+const spec = JSON.parse(readFileSync(specPath, 'utf8'));
 if ((spec.engine === 'parakeet') !== (spec.modelId === '${PARAKEET}')) process.exit(3);
 if (spec.engine === 'parakeet' && !spec.language) {
 	emit({ type: 'error', code: 'SPEECH_LANGUAGE_UNSUPPORTED', message: 'The speech is in no language it knows.' });
@@ -40,13 +46,17 @@ writeFileSync(a, JSON.stringify({
 	samples: 16000 * 2, speakers: 0,
 	words: [{ text: 'hola', start: 16000, end: 24000, confidence: 0.9, speaker: null }],
 	segments: [],
-	timings: { decodeMs: 1, loadMs: 1, transcribeMs: 10 },
-	device: { encoder: 'cpu', decoder: 'cpu', threads: spec.threads, fallbacks: [] },
+	timings: { decodeMs: 1, loadMs: jobs++, transcribeMs: 10 },
+	device: { encoder: spec.device.encoder, decoder: spec.device.decoder, threads: spec.threads, fallbacks: [], ...(spec.gpu ? { halfPrecision: true } : {}) },
 	calibration: null,
 	guard: { skippedWindows: 0, droppedWords: 0, removed: [], frames: 'energy' },
 	profile: { encoderMs: 1, decoderMs: 1, jsMs: 1, decoderRuns: 1, windows: 1 },
 }));
 emit({ type: 'done' });
+emit({ type: 'idle' });
+};
+run([cmd, a]);
+for await (const line of createInterface({ input: process.stdin })) run(JSON.parse(line));
 process.exit(0);
 `;
 
@@ -90,7 +100,7 @@ beforeAll(async () => {
 		sourceUrl: 'https://example.invalid/model',
 		upstreamUrl: 'https://example.invalid/upstream',
 		revision: '0123456789abcdef0123456789abcdef01234567',
-		files: files.map((f) => file(f, `${id} ${f}`)),
+		files: files.map((f) => ({ ...file(`${id}-${f}`, `${id} ${f}`), path: f })),
 		...extra,
 	});
 	writeFileSync(
@@ -103,6 +113,13 @@ beforeAll(async () => {
 					['nemo128.onnx', 'encoder-model.int8.onnx', 'decoder_joint-model.int8.onnx', 'vocab.txt'],
 					{ engine: 'parakeet', languages: ['en', 'es'], recommend: 'parakeet' },
 				),
+				entry(PARAKEET_GPU, ['nemo128.onnx', 'e.fp16.onnx', 'd.fp16.onnx', 'vocab.txt'], {
+					engine: 'parakeet',
+					precision: 'fp16',
+					gpuOnly: true,
+					encoderFile: 'e.fp16.onnx',
+					decoderFile: 'd.fp16.onnx',
+				}),
 				entry(
 					WHISPER,
 					[
@@ -165,5 +182,31 @@ describe('Parakeet as the default speech model', () => {
 		expect((await transcribe({ model: PARAKEET })).error).toMatchObject({
 			code: 'SPEECH_LANGUAGE_UNSUPPORTED',
 		});
+	});
+
+	it.runIf(process.platform === 'linux' && process.arch === 'x64')(
+		'runs on the GPU once its half-precision weights are there, and says so until then',
+		async () => {
+			const device = async () =>
+				((await transcribe({ language: 'es' })).result as TranscriptionResult).device;
+			const before = await device();
+			expect(before).toMatchObject({ encoder: 'cpu', label: 'CPU' });
+			expect(before?.hint).toContain(`Test ${PARAKEET_GPU}`);
+			await install(PARAKEET_GPU);
+			const after = await device();
+			expect(after).toMatchObject({ encoder: 'cuda', decoder: 'cuda', halfPrecision: true });
+			expect(after?.hint).toBeUndefined();
+		},
+	);
+
+	it('gives the next job to the worker that waits, and starts another one after a failure', async () => {
+		const earlier = async () => {
+			const res = (await transcribe({ language: 'es', model: WHISPER })).result as TranscriptionResult;
+			return res.timings.loadMs;
+		};
+		// ends the waiting worker
+		await transcribe({ model: PARAKEET });
+		expect(await earlier()).toBe(0);
+		expect(await earlier()).toBe(1);
 	});
 });

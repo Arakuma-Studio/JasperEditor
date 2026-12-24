@@ -8,12 +8,13 @@
 // (providers.ts, SG-002); a GPU failure mid-job runs the job again on the CPU (SG-003); the device, fallbacks,
 // calibration and measured speed are kept (state.ts) and reported in results, capabilities and the model list;
 // the NVIDIA CUDA provider downloads on request on Linux x64 (cuda.ts, SG-006).
-import { type ChildProcess, execFileSync, spawn } from 'node:child_process';
+import { type ChildProcess, type ChildProcessByStdio, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { availableParallelism, cpus, arch as osArch, platform as osPlatform, totalmem } from 'node:os';
 import { join } from 'node:path';
+import type { Readable, Writable } from 'node:stream';
 import {
 	type EngineJob,
 	type M2Features,
@@ -45,7 +46,15 @@ import { type JobContext, JobError } from '../jobs/types.ts';
 import type { MediaRecord } from '../media/registry.ts';
 import type { ProcessingService } from '../processing/service.ts';
 import { DownloadError } from '../tools/download.ts';
-import { ortPackageDir, ortVersion, type ProviderId, shortReason } from '../tools/ort.ts';
+import { DESKTOP_VRAM_MB, freeVramMb } from '../tools/gpu-memory.ts';
+import {
+	KEEP_BUFFERS_ENV,
+	ortPackageDir,
+	ortVersion,
+	outOfMemory,
+	type ProviderId,
+	shortReason,
+} from '../tools/ort.ts';
 import { terminateTree } from '../tools/process.ts';
 import type { CoreServices } from '../tools/services.ts';
 import type { VoiceAnalysisService } from '../voice/service.ts';
@@ -59,7 +68,10 @@ import {
 	type DevicePlan,
 	deviceLabel,
 	estimateRtf,
+	gpuBatch,
 	gpuCandidates,
+	gpuNeedMb,
+	KEPT_BUFFERS_MB,
 	PROVIDER_LABEL,
 	type ProviderStatus,
 	planDevices,
@@ -111,6 +123,8 @@ type WorkerHost = {
 	trackChild?(child: ChildProcess): void;
 	/** Kill the worker this many ms after cancellation at the latest (scoring, SC-036). */
 	killGraceMs?: number;
+	/** GPU memory the job takes (MB). */
+	needMb: number;
 };
 
 /** Spec 17 SC-092: how `SpeechService.score` reports and where it keeps its files. */
@@ -131,6 +145,10 @@ export type SpeechScoreOptions = {
 /** SC-036: a cancelled scoring worker is killed this long after the request at the latest. */
 const SCORE_KILL_GRACE_MS = 1000;
 
+type SpeechWorker = ChildProcessByStdio<Writable, Readable, Readable>;
+/** A worker waits this long for the next job before it frees the model's memory (the desktop uses the GPU too). */
+const IDLE_WORKER_MS = 60_000;
+
 type Machine = { ramBytes: number; cores: number; performanceCores: number | null };
 
 export class SpeechService {
@@ -141,6 +159,7 @@ export class SpeechService {
 	private probing: Promise<StoredProbe> | null = null;
 	private machineInfo: Machine | null = null;
 	private settingsCache: SpeechSettings | null = null;
+	private idle: { child: SpeechWorker; env: string; timer: NodeJS.Timeout; needMb: number } | null = null;
 
 	constructor(
 		private readonly core: CoreServices,
@@ -433,9 +452,8 @@ export class SpeechService {
 			order,
 			request: s.processor,
 			beamSize: s.accuracy === 'best' ? 5 : 1,
-			modelId: this.models.defaultId(),
+			...(await this.planned(this.models.entry(this.models.defaultId()))),
 			calibrations,
-			cpuOnly: this.cpuOnly(this.models.defaultId()),
 		});
 		const providers = [...probe.providers];
 		for (const ex of policyExcluded(this.platform, this.arch))
@@ -458,8 +476,18 @@ export class SpeechService {
 		};
 	}
 
-	private cpuOnly(modelId: string): boolean {
-		return this.models.entry(modelId)?.engine === 'parakeet';
+	/** What the device plan needs to know of a model. */
+	private async planned(e: SpeechCatalogEntry | null): Promise<{
+		modelId: string;
+		engine: 'whisper' | 'parakeet';
+		gpuWeights: boolean;
+	}> {
+		const half = e && this.models.halfOf(e);
+		return {
+			modelId: e?.id ?? '',
+			engine: e?.engine ?? 'whisper',
+			gpuWeights: e?.precision === 'fp16' || (!!half && (await this.models.installed(half))),
+		};
 	}
 
 	/**
@@ -497,9 +525,8 @@ export class SpeechService {
 				order: gpuCandidates(this.platform, this.arch),
 				request: s.processor,
 				beamSize: s.accuracy === 'best' ? 5 : 1,
-				modelId: this.models.defaultId(),
+				...(await this.planned(this.models.entry(this.models.defaultId()))),
 				calibrations: await this.state.calibrations(),
-				cpuOnly: this.cpuOnly(this.models.defaultId()),
 			});
 			chosen = { encoder: plan.encoder, decoder: plan.calibrate ? 'cpu' : plan.decoder };
 		}
@@ -530,16 +557,16 @@ export class SpeechService {
 		const measurements = await this.state.measurements();
 		const threads = this.threads();
 		const order = gpuCandidates(this.platform, this.arch);
-		return list.map((m) => {
+		const planned = await Promise.all(list.map((m) => this.planned(this.models.entry(m.id))));
+		return list.map((m, i) => {
 			const e = this.models.entry(m.id) as SpeechCatalogEntry;
 			const plan = planDevices({
 				providers: probe?.providers ?? [{ id: 'cpu', available: true }],
 				order,
 				request: s.processor,
 				beamSize: s.accuracy === 'best' ? 5 : 1,
-				modelId: m.id,
+				...planned[i]!,
 				calibrations,
-				cpuOnly: this.cpuOnly(m.id),
 			});
 			const decoder = plan.calibrate ? 'cpu' : plan.decoder;
 			// Parakeet has one way of decoding
@@ -575,14 +602,18 @@ export class SpeechService {
 		});
 	}
 
-	/** SG-008: the upscaler's providers from this probe (`probe`: run it when none is cached). */
+	/** SG-008: the providers of the upscaler and of the roto model, best first, from this probe (`probe`: run it when none is cached). */
 	async upscalerProviders(probe: boolean): Promise<{ providers: string[]; env: Record<string, string> }> {
 		const p = probe ? await this.probe() : this.memProbe;
 		if (!p) return { providers: this.ortAvailable() ? ['cpu'] : [], env: {} };
-		const cuda = !!p.providers.find((x) => x.id === 'cuda')?.available;
+		const has = (id: ProviderId) => !!p.providers.find((x) => x.id === id)?.available;
+		const cuda = has('cuda');
 		const cpu = p.providers.find((x) => x.id === 'cpu')?.available ?? this.ortAvailable();
 		const env = cuda ? ((await this.cudaUse(await this.settings())).env ?? {}) : {};
-		return { providers: [...(cuda ? ['cuda'] : []), ...(cpu ? ['cpu'] : [])], env };
+		return {
+			providers: [...(cuda ? ['cuda'] : []), ...(has('webgpu') ? ['webgpu'] : []), ...(cpu ? ['cpu'] : [])],
+			env,
+		};
 	}
 
 	// ---------------------------------------------------------------- CUDA provider (SG-006)
@@ -630,6 +661,7 @@ export class SpeechService {
 	}
 
 	async removeCuda(): Promise<{ freedBytes: number }> {
+		this.close();
 		const r = await this.cuda.remove();
 		this.memProbe = null;
 		this.core.capabilities.changed();
@@ -805,26 +837,120 @@ export class SpeechService {
 		return { accuracy, beamSize, request };
 	}
 
+	/**
+	 * Where one run goes: its providers and worker environment, the half-precision weights a GPU runs instead of the
+	 * model's own, and why an NVIDIA GPU of this computer is left out (`hint`).
+	 */
 	private async devicePlan(
-		modelId: string,
+		entry: SpeechCatalogEntry,
 		request: 'auto' | 'cpu' | 'gpu',
 		beamSize: number,
-	): Promise<{ plan: DevicePlan; env: Record<string, string>; gpuName: string | null }> {
-		const cpuOnly = this.cpuOnly(modelId);
-		const probe = request === 'cpu' || cpuOnly ? null : await this.probe().catch(() => null);
+	): Promise<{
+		plan: DevicePlan;
+		env: Record<string, string>;
+		gpuName: string | null;
+		weights: Pick<SpeechJobSpec, 'gpu' | 'batch'>;
+		/** GPU memory it takes (MB). */
+		needMb: number;
+		hint: string | null;
+	}> {
+		const half = request === 'cpu' ? null : this.models.halfOf(entry);
+		// damaged files: the model runs without them (the hint asks to download them)
+		const halfDir =
+			half && (await this.models.installed(half))
+				? await this.models.resolve(half.id).then(
+						(r) => r.dir,
+						() => null,
+					)
+				: null;
+		const engine = entry.engine ?? 'whisper';
+		const probe = request === 'cpu' ? null : await this.probe().catch(() => null);
 		const plan = planDevices({
 			providers: probe?.providers ?? [{ id: 'cpu', available: true }],
 			order: gpuCandidates(this.platform, this.arch),
 			request,
 			beamSize,
-			modelId,
+			modelId: entry.id,
+			engine,
+			gpuWeights: halfDir !== null || entry.precision === 'fp16',
 			calibrations: await this.state.calibrations(),
-			cpuOnly,
 		});
-		if (probe === null && request === 'gpu' && !cpuOnly) plan.unavailableReason = 'the provider probe failed';
+		if (probe === null && request === 'gpu') plan.unavailableReason = 'the provider probe failed';
+		// a Whisper decoder on the CPU is 2–4× slower with half-precision weights
+		const useHalf =
+			!!half &&
+			!!halfDir &&
+			plan.encoder !== 'cpu' &&
+			(engine === 'parakeet' || (plan.calibrate ?? plan.decoder) !== 'cpu');
+		let batch = 0;
+		let needMb = 0;
+		let keepsBuffers = false;
+		let hint: string | null = null;
+		if (plan.encoder !== 'cpu') {
+			const decoder = plan.calibrate ?? plan.decoder;
+			const size = weightsMb(useHalf ? half : entry, decoder !== 'cpu');
+			const free = await freeVramMb();
+			// what a waiting worker holds is ours
+			const room = free === null ? null : free + (this.idle?.needMb ?? 0) - DESKTOP_VRAM_MB;
+			batch = gpuBatch(size, room);
+			needMb = gpuNeedMb(size, Math.max(1, batch));
+			keepsBuffers = decoder === 'webgpu' && room !== null && room >= needMb + KEPT_BUFFERS_MB;
+			if (keepsBuffers) needMb += KEPT_BUFFERS_MB;
+			if (batch === 0) {
+				hint = `Only ${gb(free!)} GB of the graphics card's memory was free and ${entry.name} needs ${gb(needMb + DESKTOP_VRAM_MB)} GB: it ran on the CPU. Close programs that use the card and transcribe again`;
+				plan.encoder = 'cpu';
+				plan.decoder = 'cpu';
+				plan.calibrate = null;
+				needMb = 0;
+			}
+		}
 		const usesCuda = [plan.encoder, plan.decoder, plan.calibrate].includes('cuda');
-		const env = usesCuda ? ((await this.cudaUse(await this.settings())).env ?? {}) : {};
-		return { plan, env, gpuName: probe?.gpu?.name ?? null };
+		const env = {
+			...(usesCuda ? (await this.cudaUse(await this.settings())).env : {}),
+			...(keepsBuffers ? { [KEEP_BUFFERS_ENV]: '1' } : {}),
+		};
+		const weights: Pick<SpeechJobSpec, 'gpu' | 'batch'> = {
+			...(useHalf && batch ? { gpu: { modelDir: halfDir, ...filesOf(half) } } : {}),
+			...(batch ? { batch } : {}),
+		};
+		return {
+			plan,
+			env,
+			gpuName: probe?.gpu?.name ?? null,
+			weights,
+			needMb,
+			hint: hint ?? (request === 'cpu' ? null : this.gpuHint(entry, plan, probe, halfDir ? null : half)),
+		};
+	}
+
+	/** Why the NVIDIA GPU of this computer does not run (all of) a job, and what enables it; null: it does, or none. */
+	private gpuHint(
+		entry: SpeechCatalogEntry,
+		plan: DevicePlan,
+		probe: StoredProbe | null,
+		/** Its half-precision weights, when they are not here. */
+		half: SpeechCatalogEntry | null,
+	): string | null {
+		if (!gpuCandidates(this.platform, this.arch).includes('cuda')) return null;
+		const cuda = probe?.providers.find((p) => p.id === 'cuda');
+		if (!cuda?.available) {
+			const gpu = this.cuda.runtime().gpu;
+			return gpu ? `CUDA was not used on the ${gpu}: ${cuda?.reason ?? 'the provider probe failed'}` : null;
+		}
+		if (!half) return null;
+		const get = `download "${half.name}" in Preferences ▸ Transcription`;
+		return plan.encoder === 'cpu'
+			? `${entry.name} ran on the CPU: to run it on the GPU, ${get}`
+			: `To make ${entry.name} faster on the GPU, ${get}`;
+	}
+
+	private async resolveModel(id: string): Promise<{ dir: string; entry: SpeechCatalogEntry }> {
+		try {
+			return await this.models.resolve(id);
+		} catch (e) {
+			if (e instanceof SpeechModelError) throw new JobError(e.code, e.message, false);
+			throw e;
+		}
 	}
 
 	/** `swap`: another model than the submitted one, chosen while running (the speech is in no language it knows). */
@@ -836,23 +962,15 @@ export class SpeechService {
 		const options = input.target === 'media' ? input.options : pickOptions(input.request);
 		const modelId = swap?.id ?? options.model ?? this.models.defaultId();
 		const modelFallback = swap?.fallback ?? input.modelFallback;
-		let modelDir: string;
-		let entry: SpeechCatalogEntry;
-		try {
-			const r = await this.models.resolve(modelId);
-			modelDir = r.dir;
-			entry = r.entry;
-		} catch (e) {
-			if (e instanceof SpeechModelError) throw new JobError(e.code, e.message, false);
-			throw e;
-		}
+		const { dir: modelDir, entry } = await this.resolveModel(modelId);
 		const ffmpeg = this.core.ffmpeg.bins.ffmpeg;
 		if (!ffmpeg) throw new JobError('BINARY_MISSING', 'ffmpeg was not found', false);
 		const scratch = await ctx.scratchDir();
 		const { accuracy, beamSize, request } = await this.decodingOf(options, entry);
 		ctx.progress(0, { stage: 'Choosing the processor' });
-		const { plan, env, gpuName } = await this.devicePlan(modelId, request, beamSize);
+		const { plan, env, gpuName, weights, needMb, hint } = await this.devicePlan(entry, request, beamSize);
 		const threads = Math.max(1, Math.min(ctx.slots, this.threads()));
+		if (hint) ctx.log(hint);
 		let target: TranscriptionResult['target'];
 		let offsetFlicks = 0;
 		let span: [number, number] = [0, 1];
@@ -866,8 +984,8 @@ export class SpeechService {
 			if (!file) throw new JobError('MEDIA_OFFLINE', 'The media file is not available on the engine', false);
 			source = { path: file, ffmpeg, ...(input.streamIndex !== null ? { stream: input.streamIndex } : {}) };
 			durationSec = input.durationSec;
-			voiceAnalysis = await this.voiceAnalysisFor(record, input.mediaKey, input.streamIndex, ctx);
 			target = { type: 'media', mediaKey: input.mediaKey, streamIndex: input.streamIndex };
+			voiceAnalysis = await this.voiceAnalysisFor(record, input.mediaKey, input.streamIndex, ctx);
 		} else {
 			const req = input.request;
 			ctx.progress(0, { stage: 'Mixing the sequence audio' });
@@ -875,6 +993,14 @@ export class SpeechService {
 				throw e instanceof JobError ? e : new JobError('PLAN_FAILED', String((e as Error).message), false);
 			});
 			const snap = planned.snapshot;
+			// the fingerprint of the document the client sent, so it can tell whether the sequence changed since
+			const mixHash = mixFingerprint(req.envelope.document as ProjectDocument, req.sequenceId);
+			target = {
+				type: 'sequence',
+				sequenceId: planned.sequenceId,
+				range: { startFrame: planned.range.start, endFrame: planned.range.end },
+				mixHash,
+			};
 			const mix = await renderMixdown({
 				ff: this.core.ffmpeg,
 				snapshot: snap,
@@ -904,13 +1030,6 @@ export class SpeechService {
 			);
 			span = [0.15, 1];
 			source = { path: mix.path, ffmpeg };
-			target = {
-				type: 'sequence',
-				sequenceId: planned.sequenceId,
-				range: { startFrame: planned.range.start, endFrame: planned.range.end },
-				// the fingerprint of the document the client sent, so it can tell whether the sequence changed since
-				mixHash: mixFingerprint(req.envelope.document as ProjectDocument, req.sequenceId),
-			};
 		}
 		const spec: SpeechJobSpec = {
 			modelDir,
@@ -921,14 +1040,8 @@ export class SpeechService {
 			beamSize,
 			threads,
 			device: { encoder: plan.encoder, decoder: plan.decoder, calibrate: plan.calibrate },
-			...(entry.encoderFile || entry.decoderFile
-				? {
-						files: {
-							...(entry.encoderFile ? { encoder: entry.encoderFile } : {}),
-							...(entry.decoderFile ? { decoder: entry.decoderFile } : {}),
-						},
-					}
-				: {}),
+			...filesOf(entry),
+			...weights,
 			scratch,
 			...(durationSec ? { durationSec } : {}),
 			...(voiceAnalysis ? { voiceAnalysis } : {}),
@@ -947,6 +1060,7 @@ export class SpeechService {
 			progress: (f, stage) => ctx.progress(f, { stage }),
 			log: (t) => ctx.log(t),
 			trackChild: (c) => ctx.trackChild(c),
+			needMb,
 		};
 		let run = await this.runWorker<SpeechJobOutput>(host, 'transcribe', spec, scratch, span, env, gpuName);
 		if (!run.out && run.code === 'SPEECH_LANGUAGE_UNSUPPORTED') {
@@ -997,14 +1111,22 @@ export class SpeechService {
 		const speakers: Record<string, { name: string }> = {};
 		for (let i = 0; i < out.speakers; i++) speakers[`S${i + 1}`] = { name: `Speaker ${i + 1}` };
 		const offsetSec = offsetFlicks / FLICKS_PER_SECOND;
+		// the memory was free when the job was planned, and another program took it before the model loaded
+		const told =
+			hint ??
+			(out.device.encoder === 'cpu' && fallbacks.some((f) => outOfMemory(f.reason))
+				? "Another program took the graphics card's memory while the model loaded: it ran on the CPU. Close programs that use the card and transcribe again"
+				: null);
 		const device: SpeechDeviceReport = {
 			encoder: out.device.encoder,
 			decoder: out.device.decoder,
 			label: deviceLabel(out.device, gpuName),
 			threads: out.device.threads,
 			fallbacks,
+			...(out.device.halfPrecision ? { halfPrecision: true } : {}),
+			...(told ? { hint: told } : {}),
 		};
-		return {
+		const result: TranscriptionResult = {
 			target,
 			model: modelId,
 			...(modelFallback ? { modelFallback } : {}),
@@ -1073,6 +1195,7 @@ export class SpeechService {
 			accuracy,
 			beamSize,
 		};
+		return result;
 	}
 
 	/**
@@ -1113,22 +1236,13 @@ export class SpeechService {
 			{ ...(req.model ? { model: req.model } : {}), language: req.language },
 			true,
 		);
-		let modelDir: string;
-		let entry: SpeechCatalogEntry;
-		try {
-			const r = await this.models.resolve(modelId);
-			modelDir = r.dir;
-			entry = r.entry;
-		} catch (e) {
-			if (e instanceof SpeechModelError) throw new JobError(e.code, e.message, false);
-			throw e;
-		}
+		const { dir: modelDir, entry } = await this.resolveModel(modelId);
 		const file = await this.core.registry.resolvePath(req.mediaId);
 		if (!file) throw new JobError('MEDIA_OFFLINE', 'The media file is not available on the engine', false);
 		const ffmpeg = this.core.ffmpeg.bins.ffmpeg;
 		if (!ffmpeg) throw new JobError('BINARY_MISSING', 'ffmpeg was not found', false);
 		const { request: processor } = await this.decodingOf({ ...(req.device ? { device: req.device } : {}) });
-		const { plan, env, gpuName } = await this.devicePlan(modelId, processor, 1);
+		const { plan, env, gpuName, weights, needMb } = await this.devicePlan(entry, processor, 1);
 		const threads = Math.max(1, Math.min(opts.threads ?? this.threads(), this.threads()));
 		const owned = !opts.scratchDir;
 		const scratch =
@@ -1139,6 +1253,7 @@ export class SpeechService {
 			progress: (f, stage) => opts.onProgress?.(Math.min(1, Math.max(0, f)), stage),
 			log: (t) => opts.log?.(t),
 			...(opts.trackChild ? { trackChild: opts.trackChild } : {}),
+			needMb,
 			killGraceMs: SCORE_KILL_GRACE_MS,
 		};
 		try {
@@ -1152,14 +1267,8 @@ export class SpeechService {
 				threads,
 				// scoring runs no greedy steps, so no decoder calibration: the decoder stays where it was calibrated
 				device: { encoder: plan.encoder, decoder: plan.calibrate ? 'cpu' : plan.decoder, calibrate: null },
-				...(entry.encoderFile || entry.decoderFile
-					? {
-							files: {
-								...(entry.encoderFile ? { encoder: entry.encoderFile } : {}),
-								...(entry.decoderFile ? { decoder: entry.decoderFile } : {}),
-							},
-						}
-					: {}),
+				...filesOf(entry),
+				...weights,
 				scratch,
 				...(Number.isFinite(duration) && duration > 0 ? { durationSec: duration } : {}),
 				...(voiceAnalysis ? { voiceAnalysis } : {}),
@@ -1301,16 +1410,7 @@ export class SpeechService {
 			...(req.model ? { model: req.model } : {}),
 			...(language ? { language } : {}),
 		});
-		let modelDir: string;
-		let entry: SpeechCatalogEntry;
-		try {
-			const r = await this.models.resolve(modelId);
-			modelDir = r.dir;
-			entry = r.entry;
-		} catch (e) {
-			if (e instanceof SpeechModelError) throw new JobError(e.code, e.message, false);
-			throw e;
-		}
+		const { dir: modelDir, entry } = await this.resolveModel(modelId);
 		const file = await this.core.registry.resolvePath(req.mediaKey);
 		if (!file) throw new JobError('MEDIA_OFFLINE', 'The media file is not available on the engine', false);
 		const ffmpeg = this.core.ffmpeg.bins.ffmpeg;
@@ -1319,7 +1419,7 @@ export class SpeechService {
 			{ accuracy: req.accuracy ?? 'best', ...(req.device ? { device: req.device } : {}) },
 			entry,
 		);
-		const { plan, env, gpuName } = await this.devicePlan(modelId, processor, beamSize);
+		const { plan, env, gpuName, weights, needMb } = await this.devicePlan(entry, processor, beamSize);
 		const threads = Math.max(1, Math.min(opts.threads ?? this.threads(), this.threads()));
 		const owned = !opts.scratchDir;
 		const scratch =
@@ -1330,6 +1430,7 @@ export class SpeechService {
 			progress: (f, stage) => opts.onProgress?.(Math.min(1, Math.max(0, f)), stage),
 			log: (t) => opts.log?.(t),
 			...(opts.trackChild ? { trackChild: opts.trackChild } : {}),
+			needMb,
 		};
 		try {
 			const duration = Number((record.probe as { duration?: unknown }).duration);
@@ -1344,14 +1445,8 @@ export class SpeechService {
 				beamSize,
 				threads,
 				device: { encoder: plan.encoder, decoder: plan.decoder, calibrate: plan.calibrate },
-				...(entry.encoderFile || entry.decoderFile
-					? {
-							files: {
-								...(entry.encoderFile ? { encoder: entry.encoderFile } : {}),
-								...(entry.decoderFile ? { decoder: entry.decoderFile } : {}),
-							},
-						}
-					: {}),
+				...filesOf(entry),
+				...weights,
 				scratch,
 				chunking: 'vad',
 				redecode: false,
@@ -1458,6 +1553,36 @@ export class SpeechService {
 		}
 	}
 
+	/** The worker that waits with its model loaded, when it runs in the environment `env`; another one ends. */
+	private takeIdle(env: string): SpeechWorker | null {
+		const { idle } = this;
+		this.idle = null;
+		if (!idle) return null;
+		clearTimeout(idle.timer);
+		if (idle.env === env && idle.child.exitCode === null && idle.child.signalCode === null) return idle.child;
+		idle.child.stdin.end();
+		return null;
+	}
+
+	/** The next job within `IDLE_WORKER_MS` finds the process started and its model loaded. */
+	private keepIdle(child: SpeechWorker, env: string, needMb: number): void {
+		this.close();
+		child.stdout.resume();
+		child.stderr.resume();
+		child.on('error', () => undefined);
+		const timer = setTimeout(() => this.close(), IDLE_WORKER_MS);
+		timer.unref();
+		this.idle = { child, env, timer, needMb };
+	}
+
+	/** Ends the waiting worker, which holds the model's memory. */
+	close(): void {
+		if (!this.idle) return;
+		clearTimeout(this.idle.timer);
+		this.idle.child.stdin.end();
+		this.idle = null;
+	}
+
 	private async runWorker<T>(
 		host: WorkerHost,
 		mode: 'transcribe' | 'score',
@@ -1471,15 +1596,24 @@ export class SpeechService {
 		const specPath = join(scratch, `${tag}-spec.json`);
 		const outPath = join(scratch, `${tag}-out.json`);
 		await writeFile(specPath, JSON.stringify(spec));
-		const cmd = speechCommand(this.env);
-		const child = spawn(
-			cmd.command,
-			[...cmd.args, ...(mode === 'score' ? ['score'] : []), specPath, outPath],
-			{
-				stdio: ['ignore', 'pipe', 'pipe'],
+		const args = [...(mode === 'score' ? ['score'] : []), specPath, outPath];
+		const env = JSON.stringify(extraEnv);
+		const kept = this.takeIdle(env);
+		let child: SpeechWorker;
+		if (kept) {
+			child = kept;
+			child.stdin.write(`${JSON.stringify(args)}\n`);
+		} else {
+			const cmd = speechCommand(this.env);
+			child = spawn(cmd.command, [...cmd.args, ...args, '--keep'], {
+				stdio: ['pipe', 'pipe', 'pipe'],
 				env: { ...process.env, ...extraEnv, OMP_NUM_THREADS: String(spec.threads ?? 1) },
-			},
-		);
+			});
+			// every job adds its listener
+			child.setMaxListeners(0);
+			// a worker that ends says so with its exit code
+			child.stdin.on('error', () => undefined);
+		}
 		host.trackChild?.(child);
 		const onAbort = () => void terminateTree(child, host.killGraceMs);
 		if (host.killGraceMs !== undefined) {
@@ -1492,7 +1626,10 @@ export class SpeechService {
 		let device: WorkerRun<T>['device'] = null;
 		let deviceText = '';
 		let buf = '';
-		child.stdout.on('data', (c: Buffer) => {
+		let heard = false;
+		let idle: () => void = () => undefined;
+		const onOut = (c: Buffer) => {
+			heard = true;
 			buf += c.toString();
 			let nl = buf.indexOf('\n');
 			while (nl >= 0) {
@@ -1525,24 +1662,41 @@ export class SpeechService {
 					} else if (ev.type === 'error') {
 						failure = ev.message ?? 'failed';
 						if (typeof ev.code === 'string') failureCode = ev.code.slice(0, 64);
-					}
+					} else if (ev.type === 'idle') idle();
 				} catch {
 					host.log(line);
 				}
 			}
-		});
-		child.stderr.on('data', (c: Buffer) => {
+		};
+		const onErr = (c: Buffer) => {
 			const t = c.toString();
 			if (stderr.length < 8000) stderr += t;
 			host.log(t.trimEnd());
-		});
+		};
+		child.stdout.on('data', onOut);
+		child.stderr.on('data', onErr);
 		const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
 			(resolve, reject) => {
-				child.on('error', reject);
-				child.on('close', (c, s) => resolve({ code: c, signal: s }));
+				child.once('error', reject);
+				child.once('close', (c, s) => resolve({ code: c, signal: s }));
+				idle = () => resolve({ code: 0, signal: null });
 			},
-		).finally(() => host.signal.removeEventListener('abort', onAbort));
-		if (host.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
+		).finally(() => {
+			host.signal.removeEventListener('abort', onAbort);
+			child.stdout.off('data', onOut);
+			child.stderr.off('data', onErr);
+			child.removeAllListeners('error');
+			child.removeAllListeners('close');
+		});
+		if (host.signal.aborted) {
+			void terminateTree(child, host.killGraceMs);
+			throw new JobError('JOB_CANCELLED', 'Cancelled');
+		}
+		// the waiting worker had ended, or ended before it took the job
+		if (kept && code !== 0 && !heard)
+			return this.runWorker(host, mode, spec, scratch, span, extraEnv, gpuName);
+		if (code === 0 && child.exitCode === null)
+			this.keepIdle(child, env, spec.device?.encoder === 'cpu' ? 0 : host.needMb);
 		if (code !== 0)
 			return {
 				out: null,
@@ -1614,6 +1768,26 @@ function validScoreOutput(out: ScoreJobOutput, spec: ScoreJobSpec): boolean {
 			);
 		});
 	});
+}
+
+const gb = (mb: number) => (mb / 1024).toFixed(1);
+
+/** Sizes of the weights a GPU holds (MB). */
+function weightsMb(e: SpeechCatalogEntry, gpuDecoder: boolean): { encoderMb: number; decoderMb: number } {
+	const of = (part: RegExp) =>
+		e.files.reduce((sum, f) => (part.test(f.path) ? sum + f.sizeBytes / 1024 ** 2 : sum), 0);
+	return { encoderMb: of(/encoder/), decoderMb: gpuDecoder ? of(/decoder/) : 0 };
+}
+
+/** `files` of a job spec: the names of the entry's encoder and decoder when they are not the usual ones. */
+function filesOf(e: SpeechCatalogEntry): Pick<SpeechJobSpec, 'files'> {
+	if (!e.encoderFile && !e.decoderFile) return {};
+	return {
+		files: {
+			...(e.encoderFile ? { encoder: e.encoderFile } : {}),
+			...(e.decoderFile ? { decoder: e.decoderFile } : {}),
+		},
+	};
 }
 
 function pickOptions(o: TranscribeOptions): TranscribeOptions {

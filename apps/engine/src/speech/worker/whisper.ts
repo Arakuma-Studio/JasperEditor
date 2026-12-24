@@ -445,7 +445,7 @@ export class WhisperModel {
 		if (xas.length === 1) return xas[0]!;
 		const [, frames = 0, dim = 0] = xas[0]!.dims as number[];
 		const out = new Float32Array(xas.length * frames * dim);
-		xas.forEach((x, i) => out.set(x.data as Float32Array, i * frames * dim));
+		for (const [i, x] of xas.entries()) out.set(x.data as Float32Array, i * frames * dim);
 		return new this.ort.Tensor('float32', out, [xas.length, frames, dim]);
 	}
 

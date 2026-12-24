@@ -50,7 +50,7 @@ export const SpeechModelSchema = z.object({
 	installed: z.boolean(),
 	/** Bytes still to download (files already present are kept). */
 	missingBytes: z.number().int().min(0),
-	/** Weight precision; fp16 models are meant for GPUs (2–4× slower on a CPU), int8 ones run on the CPU only. */
+	/** Weight precision; fp16 models are meant for GPUs (2–4× slower on a CPU), int8 ones run on the CPU only (`gpuModel`). */
 	precision: z.enum(['fp32', 'fp16', 'int8']).optional(),
 	/** Number of languages (1 for English-only models). */
 	languages: z.number().int().min(1).optional(),
@@ -58,6 +58,8 @@ export const SpeechModelSchema = z.object({
 	languageCodes: z.array(z.string()).optional(),
 	/** "Recommended for this computer" (SG-021). */
 	recommended: z.boolean().optional(),
+	/** The model holding its half-precision weights: a GPU runs those instead once they are downloaded. */
+	gpuModel: z.string().optional(),
 	/** Where it would run with the current Processor setting (SG-030). */
 	runsOn: SpeechRunsOnSchema.optional(),
 	speed: SpeechSpeedSchema.optional(),
@@ -188,6 +190,10 @@ export const SpeechDeviceReportSchema = z.object({
 	label: z.string(),
 	threads: z.number().int().min(1),
 	fallbacks: z.array(SpeechFallbackSchema),
+	/** The GPU ran the model's half-precision weights. */
+	halfPrecision: z.boolean().optional(),
+	/** Why this computer's NVIDIA GPU was not used, or not fully, and what enables it. */
+	hint: z.string().optional(),
 });
 export type SpeechDeviceReport = z.infer<typeof SpeechDeviceReportSchema>;
 

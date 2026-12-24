@@ -86,6 +86,8 @@ export type SpeechJobSpec = {
 	files?: ModelFiles;
 	/** The same model's weights for a GPU encoder (half precision); on the CPU, `modelDir` and `files`. */
 	gpu?: { modelDir: string; files?: ModelFiles };
+	/** Whisper: chunks decoded side by side on a GPU (default 8). */
+	batch?: number;
 	verbatim?: boolean;
 	initialPrompt?: string;
 	conditionOnPreviousText?: boolean;
@@ -370,6 +372,8 @@ export type RunOptions = {
 	audio?: Float32Array;
 	/** Injected ONNX Runtime (tests). */
 	ort?: LoadOptions['ort'];
+	/** Keeps the model for the next job of this process. */
+	kept?: KeptModel;
 	/** Diagnostic lines for the job log (the worker writes them to stderr, which the engine logs). */
 	onLog?(line: string): void;
 	/**
@@ -418,15 +422,34 @@ type ModelSpec = {
 	gpu?: { modelDir: string; files?: ModelFiles };
 };
 
+/** The model of the last job of a worker that waits for the next one (`cli.ts --keep`), with its sessions open. */
+export class KeptModel {
+	private kept: { key: string; model: Pick<Recogniser, 'release'> } | null = null;
+
+	/** The kept model when it is the one of `key`; another one is released first, so two never share the memory. */
+	async take(key: string): Promise<Pick<Recogniser, 'release'> | null> {
+		const { kept } = this;
+		this.kept = null;
+		if (kept?.key === key) return kept.model;
+		await kept?.model.release();
+		return null;
+	}
+
+	keep(key: string, model: Pick<Recogniser, 'release'>): void {
+		this.kept = { key, model };
+	}
+}
+
 /**
  * Loads the model on the planned providers and runs `use` (spec 16 SG-003): session fallbacks are recorded; a GPU
  * error during `use` runs it once more with a CPU-only model, and when that fails too the original error is thrown.
- * Cancellation and refusals (`SpeechRefusal`) are never retried. The model is released after each attempt.
+ * Cancellation and refusals (`SpeechRefusal`) are never retried. The model is released after each attempt, or kept
+ * in `opts.kept` after a good one.
  */
 export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>(
 	spec: ModelSpec,
-	opts: Pick<RunOptions, 'onProgress' | 'onDevice' | 'signal' | 'ort' | 'onLog'>,
-	use: (model: M) => Promise<T>,
+	opts: Pick<RunOptions, 'onProgress' | 'onDevice' | 'signal' | 'ort' | 'onLog' | 'kept'>,
+	use: (model: M, on: UsedProviders) => Promise<T>,
 	progressAt = 0.02,
 	load: (dir: string, opts: LoadOptions) => Promise<Recogniser> = WhisperModel.load,
 ): Promise<{
@@ -456,7 +479,11 @@ export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>
 				...(files?.decoder ? { decoderFile: files.decoder } : {}),
 			})) as M;
 		const half = p.encoder !== 'cpu' && spec.gpu;
-		let model = await open(half || spec);
+		const key = (on: { encoder: ProviderId; decoder: ProviderId }) =>
+			JSON.stringify([half || [spec.modelDir, spec.files], on.encoder, on.decoder, threads]);
+		// a calibration needs both decoders
+		const warm = (await opts.kept?.take(p.calibrate ? '' : key(p))) as M | null | undefined;
+		let model = warm ?? (await open(half || spec));
 		const reloaded = half && model.fallbacks.length > 0;
 		if (reloaded) {
 			// a part that fell back to the CPU is several times slower there with half-precision weights
@@ -464,6 +491,7 @@ export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>
 			model = await open(spec);
 		}
 		loadMs += Date.now() - tl;
+		let keep = false;
 		try {
 			for (const f of model.fallbacks)
 				fallbacks.push({ stage: 'session', part: f.part, from: f.from, to: 'cpu', reason: f.reason });
@@ -473,7 +501,8 @@ export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>
 				...(half && !reloaded ? { halfPrecision: true } : {}),
 			});
 			opts.onDevice?.({ ...providers(), attempt: n });
-			const value = await use(model);
+			const value = await use(model, providers());
+			keep = !!opts.kept && !model.fallbacks.length;
 			return {
 				value,
 				providers: providers(),
@@ -481,7 +510,8 @@ export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>
 				calibration: model.calibration,
 			};
 		} finally {
-			await model.release();
+			if (keep) opts.kept?.keep(key(model.providers), model);
+			else await model.release();
 		}
 	};
 	let result: Awaited<ReturnType<typeof attempt>>;
@@ -1016,6 +1046,7 @@ async function recognise(
 		...(spec.glossary?.length ? { glossary: spec.glossary } : {}),
 		...(spec.conditionOnPreviousText === false ? { conditionOnPreviousText: false } : {}),
 		...(parakeet ? { singlePass: true } : {}),
+		...(spec.batch ? { batch: spec.batch } : {}),
 		signal: opts.signal,
 	};
 	// what guards against Whisper's inventions takes quiet asides from Parakeet, which writes nothing over music or noise;

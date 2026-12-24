@@ -8,6 +8,7 @@ import {
 	DML_REASON,
 	deviceLabel,
 	estimateRtf,
+	gpuBatch,
 	gpuCandidates,
 	type ProviderStatus,
 	planDevices,
@@ -50,7 +51,8 @@ describe('provider policy (SG-001, SG-002, SG-005, SG-021)', () => {
 		expect(planDevices({ ...base, order: [...base.order], request: 'auto', beamSize: 1 })).toEqual({
 			encoder: 'cuda',
 			decoder: 'cpu',
-			calibrate: 'cuda',
+			// the cache of a CUDA decoder leaves the GPU at every step; WebGPU's does not
+			calibrate: 'webgpu',
 			unavailableReason: null,
 		});
 		// beam search: no GPU decoder candidate
@@ -59,7 +61,7 @@ describe('provider policy (SG-001, SG-002, SG-005, SG-021)', () => {
 			decoder: 'cpu',
 			calibrate: null,
 		});
-		const calibrated = [{ modelId: 'm', provider: 'cuda' as const, decoder: 'cuda' as const }];
+		const calibrated = [{ modelId: 'm', provider: 'webgpu' as const, decoder: 'webgpu' as const }];
 		expect(
 			planDevices({
 				...base,
@@ -68,7 +70,23 @@ describe('provider policy (SG-001, SG-002, SG-005, SG-021)', () => {
 				beamSize: 1,
 				calibrations: calibrated,
 			}),
-		).toMatchObject({ encoder: 'cuda', decoder: 'cuda', calibrate: null });
+		).toMatchObject({ encoder: 'cuda', decoder: 'webgpu', calibrate: null });
+		// Parakeet: on the GPU only with its half-precision weights
+		const parakeet = {
+			...base,
+			order: [...base.order],
+			request: 'auto',
+			beamSize: 1,
+			engine: 'parakeet',
+		} as const;
+		expect(planDevices(parakeet)).toMatchObject({ encoder: 'cpu', decoder: 'cpu', calibrate: null });
+		expect(planDevices({ ...parakeet, gpuWeights: true })).toMatchObject({
+			encoder: 'cuda',
+			decoder: 'cuda',
+		});
+		// fewer spans side by side on a card in use, none on a full one
+		const turbo = { encoderMb: 1215, decoderMb: 330 };
+		expect([null, 9000, 5400, 4000].map((free) => gpuBatch(turbo, free))).toEqual([8, 8, 4, 0]);
 		expect(planDevices({ ...base, order: [...base.order], request: 'cpu', beamSize: 1 })).toMatchObject({
 			encoder: 'cpu',
 			decoder: 'cpu',
@@ -167,7 +185,9 @@ describe('provider policy (SG-001, SG-002, SG-005, SG-021)', () => {
 		expect(deviceLabel({ encoder: 'cuda', decoder: 'cpu' }, 'RTX 3060')).toBe(
 			'RTX 3060 (CUDA) encoder · CPU decoder',
 		);
-		expect(deviceLabel({ encoder: 'cuda', decoder: 'cuda' }, 'RTX 3060')).toBe('RTX 3060 (CUDA)');
+		expect(deviceLabel({ encoder: 'cuda', decoder: 'webgpu', halfPrecision: true }, 'RTX 3060')).toBe(
+			'RTX 3060 (CUDA + WebGPU, half precision)',
+		);
 		expect(deviceLabel({ encoder: 'cpu', decoder: 'cpu' }, null)).toBe('CPU');
 	});
 

@@ -276,7 +276,8 @@ whisper evaluation (53 configurations; the numbers of spec 16 §0). This section
   provider state and the NVIDIA setting; probed at the first speech use (model list, transcription), again on
   *Check the GPUs again* / `POST /api/speech/probe` (which also clears the decoder calibrations).
 - **Per session** (`planDevices`): encoder on the best GPU provider; decoder on the CPU, except — greedy only — a
-  GPU decoder that the calibration of that model measured ≥ 10 % faster per token. The calibration runs on the first
+  GPU decoder (WebGPU where it runs, also beside a CUDA encoder: only there the cache stays on the GPU and chunks share
+  the passes, §16) that the calibration of that model measured ≥ 10 % faster per token. The calibration runs on the first
   window of the first greedy job of a model on a GPU (24 steps of each decoder, median of the last 20; ≈ 0.2–1 s) and
   is stored. Extension of the spec (decision): WebGPU decoders are calibrated as well (the spec names CUDA only);
   research measured them slower on the M4 Max (turbo 10.6 vs 7.5 ms/token), so there the calibration keeps the CPU.
@@ -295,7 +296,9 @@ whisper evaluation (53 configurations; the numbers of spec 16 §0). This section
   probe's reasons. A CUDA library failure (ONNX Runtime's "CUDNN / CUBLAS / CUFFT / CURAND / CUDA failure N: …"
   status) runs the job once more on the GPU before the CPU: run 5 of the hidden-retake test (RTX 3080 Ti, another
   job on the GPU) hit `CUDNN failure` mid-job and fell back to the CPU, 249 s instead of ≈ 5 s. *Assumption*: such
-  failures under contention are transient (not measured; the retry costs one model load, ≈ 3.5 s for turbo). Every
+  failures under contention are transient (not measured; the retry costs one model load, ≈ 3.5 s for turbo). When the
+  card has too little free memory for the model, or another program takes it while the model loads, the job runs on the
+  CPU and the result's `hint` says what to do. Every
   failed GPU attempt is written in full (stack, ≤ 8000 characters) to the worker's stderr, which the job log keeps;
   the fallback reason (`shortReason`, `tools/ort.ts`, ≤ 300 characters) drops ONNX Runtime's source locations and the
   C++ signature it prints before a CUDA status, and keeps the status when it shortens (run 5's reason was 300
@@ -711,7 +714,8 @@ NVIDIA Parakeet TDT 0.6B v3 (CC BY 4.0), int8 ONNX by Ilya Stupakov, pinned in t
 windows with a language model. It runs in the same worker on the same ONNX Runtime (`worker/parakeet.ts`).
 
 **What it does not do.** 25 European languages; no translation, prompt, glossary, verbatim mode or accuracy setting;
-no reading scores (Fix Transcript); CPU only (ONNX Runtime's GPU providers do not run its int8 products).
+no reading scores (Fix Transcript). ONNX Runtime's GPU providers do not run its int8 products: a GPU needs its
+half-precision weights (§16); the CPU keeps the int8 ones.
 
 **Choice** (`SpeechService.checkModel`, `modelRefusal`). It is the recommended model on every computer. A request that
 names no model and asks for something it cannot do runs on an installed Whisper model, the recommended one first, and
@@ -760,3 +764,31 @@ enum value would need a schema bump and make the projects read-only in older bui
 
 Tests: `speech-parakeet.test.ts` (worker, fake runtime), `speech-parakeet-choice.test.ts` (choice of model),
 `speech-model.e2e.test.ts` (real weights when installed).
+
+## 16. Speed on a GPU
+
+Measured on a Ryzen 5900X with an RTX 3080 Ti (12 GB) that other work shared, private Spanish recordings, whole worker
+process (start, model load, voice detection, words). "Before" is `f0c426ebf`.
+
+| | Before | Now | Words that differ |
+|---|---|---|---|
+| Parakeet, 722 s of a sequence mix | 56.0 s (int8, CPU, 8 threads) | **6.6 s** cold, 2.5–2.7 s warm (CUDA) | 1.50 %, starts 3 ms apart on average, 380 ms at most |
+| Parakeet, 300 s, WebGPU encoder | 15.1 s | 7.4 s | not compared |
+| Whisper turbo, 300 s, glossary and safety passes, WebGPU only | 106.1 s | 48.3 s (fp32) | none, 20 ms at most |
+| The same, CUDA encoder and WebGPU decoder, fp16 | 106.1 s | **24.7–27.0 s** | 0.63 % (4 of 632), starts 4 ms apart on average, 6 words over 80 ms |
+
+- **CUDA and its visibility.** A new app directory starts without the CUDA provider (236 MB) and with *Enable NVIDIA GPU*
+  off, so jobs ran on WebGPU or the CPU and said so nowhere. The result's `device.hint` now names the missing step
+  (turn it on, download the half-precision weights, close programs), in the job log, the Jobs panel and Preferences.
+- **Half precision** (`halfOf` in the catalogue): the GPU weights are a download of their own. A job uses
+  them when they are installed and the GPU runs the decoder too (Parakeet: whenever a GPU runs the encoder).
+- **Together** (`worker/together.ts`): up to 8 Whisper chunks share the decoder passes; Parakeet joins pieces of similar
+  length in an encoder pass and up to 128 in a joint step.
+- **Memory** (`gpuNeedMb`): encoder + 3 × decoder + 2.2 GB + 210 MB per chunk, fitted to measured peaks (turbo fp16
+  4.5 / 5.3 / 6.0 GB with 1 / 4 / 8 chunks, fp32 7.0 GB with 4, Parakeet 3.6 GB). The batch is what fits in the free
+  memory with 1 GB left for the desktop; none fits → CPU. With 1.8 GB more to spare WebGPU keeps its buffers
+  (`JASPER_WEBGPU_KEEP_BUFFERS`): 24.7–27.0 s against 30.3 s. A batch that still finds too little runs again in halves.
+- **Warm process.** The worker waits 60 s with its model loaded and serves the next job of the same environment; another
+  environment, the end of the wait or the engine's stop ends it. Its graphics memory stays taken meanwhile.
+- **Tried, no gain:** the encoder of turbo in batches (97 ms a window either way), the Parakeet front end with more
+  threads, in batches or on CUDA; WebGPU's `simple` buffer mode runs out of memory.
