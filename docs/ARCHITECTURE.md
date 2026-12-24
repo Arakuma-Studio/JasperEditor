@@ -246,6 +246,7 @@ project        → zod, immer, audio-dsp           (no DOM, no Node built-ins, n
 audio-fx       → project (light ./audio subpath), audio-dsp   (audio effect DSP; no DOM, no Node; audio-fx)
 mg-templates   → zod, project (types)
 expressions    → project, quickjs-emscripten (WebAssembly), acorn   (no DOM, no Node, no UI, no Remotion; expressions)
+frame-program  → project                         (snapshot + frame → GPU passes; pure: no DOM, no Node, no GL objects)
 interchange    → project                         (FCP7 XML, FCPXML, OTIO, EDL, AAF, OMF, ALE; pure: no DOM, no Node, no fs)
 api            → zod, project
 engine-client  → api                             (fetch + ReadableStream; runs in browser and Node 20)

@@ -1,0 +1,251 @@
+// The frame program: a pure description of finished video frames as an ordered list of GPU passes over named sources.
+// Two executors run it with the same GLSL: WebGL2 in the preview and a native OpenGL ES 3 process in exports. This
+// file is the frozen contract between the planner (this package) and every executor and producer; a change that an
+// older executor would misread bumps `FRAME_PROGRAM_VERSION`.
+//
+// PIXEL RULES (every executor)
+// 1. Row 0 of every texture is the TOP row of the picture; `v_uv` (0,0) is the top-left corner. No pass flips. An
+//    executor that shows or encodes the output with another origin flips there. `u_flipY` is always 0.
+// 2. Colour is display-encoded in the sequence's working space and PREMULTIPLIED by alpha, in every texture.
+// 3. `rgba8` targets store round-to-nearest; the rounding between passes is part of the picture. Dithering is off.
+// 4. Samplers clamp to edge. `linear` filters premultiplied texels, `nearest` picks one; with `mips` minification is
+//    trilinear over a chain made by `generateMipmap` after the texture was last written (sources and targets alike).
+// 5. Vertex attributes are never used. A pass without `vertex` is one triangle that covers the target:
+//    `p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); v_uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);`
+// 6. GLSL is ES 3.00. Needed extensions: EXT_color_buffer_float, EXT_float_blend. The planner never uses a name a
+//    native driver reserves (the package's own test compiles every program without ANGLE).
+// 7. All sizes, regions and paddings are whole pixels.
+
+export const FRAME_PROGRAM_VERSION = 1;
+
+export type TextureFormat = 'rgba8' | 'rgba16f' | 'rgba32f';
+export type Filter = 'linear' | 'nearest';
+
+// --- tables: written once per range, append-only, referred to by index -------------------------------------------------
+
+/** GLSL sources. `vertex` absent = the covering triangle of rule 5. */
+export type ProgramDef = { fragment: string; vertex?: string };
+
+export type UniformType =
+	| 'float'
+	| 'vec2'
+	| 'vec3'
+	| 'vec4'
+	| 'mat3'
+	| 'int'
+	| 'bool'
+	| 'ivec2'
+	| 'ivec3'
+	| 'ivec4';
+
+/**
+ * A uniform of a pass shape. Its words lie one after another in `PassRecord.values`, in table order: `float`, `vecN` and
+ * `mat3` (column-major) as float32; `int`, `ivecN` and `bool` (0 / 1) as int32 BITS. `count` > 1 = an array (`float x[8]`).
+ */
+export type UniformDef = { name: string; type: UniformType; count: number };
+
+/** A sampler of a pass shape; `PassRecord.inputs` holds its resources, `layers` of them for an array. */
+export type SamplerDef = {
+	name: string;
+	/** `2d` (default) · `3d` = a `lut3d` source · `array` = `sampler2DArray` over `layers` pictures of one size. */
+	dim?: '3d' | 'array';
+	filter: Filter;
+	mips?: boolean;
+	/**
+	 * `array` only: how many inputs it takes (0…8). An `EMPTY` layer is transparent. All other layers of one
+	 * array have the same size (none: 1 × 1) and are `rgba8`; executors copy them into one array texture.
+	 */
+	layers?: number;
+};
+
+/**
+ * Everything of a pass that does not change from frame to frame. `blend` says how fragments meet the target: `replace`
+ * writes, `over` = premultiplied source-over (ONE, ONE_MINUS_SRC_ALPHA), `add`, `max`, `min`.
+ */
+export type PassShape = {
+	program: number;
+	format: TextureFormat;
+	blend: 'replace' | 'over' | 'add' | 'max' | 'min';
+	samplers: SamplerDef[];
+	uniforms: UniformDef[];
+	/** What asked for the pass, for errors and profiles: `<clip id>/<effect id>#<pass>`, `composite`, … */
+	label: string;
+};
+
+/** How stored video samples become RGB. Always filled in by the planner: executors never guess from the file. */
+export type VideoColor = {
+	/** Kr, Kb of the matrix: bt601 0.299 / 0.114, bt709 0.2126 / 0.0722, bt2020 (non-constant) 0.2627 / 0.0593. */
+	matrix: 'bt601' | 'bt709' | 'bt2020' | 'rgb';
+	/** `tv`: luma 16…235, chroma 16…240 (×2^(depth−8)); `pc`: the full code range, chroma centred on 2^(depth−1). */
+	range: 'tv' | 'pc';
+	/**
+	 * Where subsampled chroma lies: `center` = in the middle of its luma pixels, `left` = horizontally on the left one,
+	 * `topleft` = on the top-left one. Chroma is brought up bilinearly from those positions, clamped to the edge.
+	 * The default is `center`, what browsers draw, so that preview and export agree.
+	 */
+	siting: 'center' | 'left' | 'topleft';
+	bitDepth: number;
+};
+
+/**
+ * Pictures that enter a program from outside the GPU. A source is a texture for the passes: sampled with normalized
+ * coordinates, premultiplied, upright (rotation applied), the whole picture. `width` × `height` is the size the
+ * planner used; the real texture may be larger or smaller (a proxy, anamorphic pixels), never cropped.
+ */
+export type SourceDef = { width: number; height: number; opaque: boolean } & (
+	| {
+			/**
+			 * A decoded video. RGB = the matrix equation on the exact code values, clamped to 0…1 and rounded to `store`; no
+			 * transfer or primaries conversion (effects do that). `alpha`: `straight` is multiplied in, `premultiplied`
+			 * stays, `none` = opaque whatever the file has; `invert` flips the stored alpha first.
+			 */
+			kind: 'video';
+			mediaId: string;
+			/** A derived file instead of the media's own (an alpha master, a rendered nest), resolved by the host. */
+			file?: string;
+			color: VideoColor;
+			alpha: 'none' | 'straight' | 'premultiplied';
+			invertAlpha?: boolean;
+			rotation: 0 | 90 | 180 | 270;
+			/** Interlaced footage: deinterlace with this field first. An executor that cannot refuses the range. */
+			deinterlace?: 'top' | 'bottom';
+			store: 'rgba8' | 'rgba16f';
+	  }
+	/** A still: upright (EXIF), converted to sRGB if it carries a profile, premultiplied with rounding to nearest. */
+	| { kind: 'image'; mediaId: string }
+	/**
+	 * A picture (or `frames` pictures) a producer rasterises: text, captions, shapes, vector, Lottie, HTML. Already
+	 * premultiplied. `bake` is the index of its `BakeRequest`; the same `key` always means the same pixels, so
+	 * producers and executors may cache it on disk. `width`, `height` are its exact pixels.
+	 */
+	| { kind: 'baked'; bake: number; key: string; frames: number }
+	/** One premultiplied RGBA colour, 0…1. */
+	| { kind: 'solid'; color: [number, number, number, number] }
+	/** Numbers a program reads with `texelFetch`; `data` = index of a `DataBlock`, rows from the top. */
+	| { kind: 'texels'; format: 'rgba32f' | 'rgba8'; data: number }
+	/** `size`³ RGB float32 table (red fastest); read with `texelFetch` or `linear` as the sampler says. */
+	| { kind: 'lut3d'; size: number; data: number }
+);
+
+/** Bytes of a `texels` or `lut3d` source. `transient`: only the next frame uses it, it may be dropped afterwards. */
+export type DataBlock = { bytes: Uint8Array; transient?: boolean };
+
+/**
+ * What a producer needs to make a baked picture: the producer's name, its own JSON payload, and the pixels it must
+ * return (`frames` pictures of `width` × `height`, premultiplied RGBA8). The picture shows the rectangle `rect` of the
+ * layer (layer pixels, y down) at `scale` picture pixels per layer pixel.
+ */
+export type BakeRequest = {
+	key: string;
+	producer: 'text' | 'captions' | 'shape' | 'vector' | 'lottie' | 'html' | 'mg' | 'generator' | 'scene3d';
+	clipId: string;
+	width: number;
+	height: number;
+	rect: [x: number, y: number, width: number, height: number];
+	scale: number;
+	/**
+	 * Clip-local sequence frame of each picture (`null` = the picture does not change with time) and the content time in
+	 * flicks it shows.
+	 */
+	frames: null | { local: number; content: number }[];
+	payload: unknown;
+};
+
+export type RangeHeader = {
+	version: typeof FRAME_PROGRAM_VERSION;
+	/** The output picture in pixels. */
+	width: number;
+	height: number;
+	/** Output pixels per sequence pixel: 1 = full size, 0.5 = a half-size preview. Baked pictures are asked at this scale. */
+	scale: number;
+	sequence: { id: string; width: number; height: number };
+	fps: { num: number; den: number };
+	/** Sequence frames [start, end) this range describes, in order, none missing. */
+	start: number;
+	end: number;
+};
+
+/** The append-only tables of a range. A record only refers to entries that came before it in the stream. */
+export type RangeTables = {
+	programs: ProgramDef[];
+	shapes: PassShape[];
+	sources: SourceDef[];
+	data: DataBlock[];
+	bakes: BakeRequest[];
+};
+
+// --- records: one per frame --------------------------------------------------------------------------------------------
+
+/**
+ * A resource of one frame. `>= 0`: the output of pass n of this frame (always an earlier one: no feedback).
+ * `EMPTY`: one transparent texel (a zero table for `3d`). `<= -2`: `FrameRecord.sources[-2 - ref]`.
+ */
+export type ResourceRef = number;
+export const EMPTY: ResourceRef = -1;
+export const sourceRef = (use: number): ResourceRef => -2 - use;
+export const isSourceRef = (r: ResourceRef): boolean => r <= -2;
+export const sourceUseOf = (r: ResourceRef): number => -2 - r;
+
+/**
+ * A source at the time this frame needs it.
+ *
+ * Video, choosing the picture from integers (never from floating-point seconds):
+ * - `nearest`: `time` is the start of the wanted picture; show the picture whose timestamp is nearest to it (the earlier
+ *   one on a tie). `index` is its number in presentation order. Used whenever the planner knows the frame rate or the
+ *   file's timestamps, so rounded container timestamps cannot select a neighbour.
+ * - `at`: show the last picture whose timestamp is <= `time`, plus half a tick of the stream's time base when its frame
+ *   duration is not a whole number of ticks; the first picture before it, the last one after the end. `index` is -1.
+ * `time` is FILE time in flicks (1 s = 705 600 000), measured from the video stream's first presentation timestamp.
+ * Compare `pts × 705600000 × tb.num` with `time × tb.den` as integers.
+ *
+ * Baked pictures with several frames: `index` = the picture, `time` 0. Every other kind: `index` 0, `time` 0.
+ * A held or frozen frame simply repeats the same use.
+ */
+export type SourceUse = { source: number; pick: 'nearest' | 'at'; index: number; time: number };
+
+/**
+ * One pass. It makes a new texture of `width` × `height` and runs its program inside `region` only (a scissor in target
+ * pixels; `v_uv` still spans the whole target).
+ *
+ * `base` `EMPTY`: everything outside `region` — and what lies under a blended draw — is transparent.
+ * `base` >= 0: everything starts as a copy of that earlier output (same size and format). An executor draws in place when
+ * nothing later reads `base` and the pass does not sample it; otherwise it copies first.
+ *
+ * `key` names the pixels: two passes of a range with equal keys have equal outputs, in any frame. An executor may keep a
+ * result and skip a later pass with the same key, and everything that only fed it.
+ */
+export type PassRecord = {
+	shape: number;
+	width: number;
+	height: number;
+	region: [x: number, y: number, width: number, height: number];
+	base: ResourceRef;
+	/** In the order of `PassShape.samplers`, arrays expanded. */
+	inputs: ResourceRef[];
+	/** The words of `PassShape.uniforms` (integers as bits: see `UniformDef`). */
+	values: Float32Array;
+	/** Vertices and instances of a program with its own vertex shader; [3, 1] otherwise. */
+	draw: [vertices: number, instances: number];
+	/** An integer below 2^53. */
+	key: number;
+};
+
+/** A feature this frame needs that no pass can draw: executors must refuse the frame, never skip the feature. */
+export type Refusal = { clipId: string | null; feature: string; detail: string };
+
+export type FrameRecord = {
+	/** Sequence frame. */
+	frame: number;
+	/** The picture is identical to the previous record's: `sources` and `passes` are empty, repeat that output. */
+	same: boolean;
+	sources: SourceUse[];
+	passes: PassRecord[];
+	/**
+	 * The finished picture: always opaque, `width` × `height` of the header. `EMPTY` = opaque black. May be a source ref when one opaque source fills the frame unchanged.
+	 */
+	output: ResourceRef;
+	unsupported: Refusal[];
+};
+
+/** A whole range in memory: what the preview executor takes and what the transport carries. */
+export type FrameRange = { header: RangeHeader; tables: RangeTables; frames: FrameRecord[] };
