@@ -395,15 +395,22 @@ impl Renderer {
         Ok(())
     }
 
-    /// Runs `make`; when the card is full, once more after making room.
+    /// Runs `make`; when the card is full, again after making room, and for a few seconds more: what fills the card is
+    /// often another job that is about to end.
     fn with_room<T>(&mut self, make: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
-        match make(self) {
-            Err(e) if e.code == "E_GPU_MEMORY" => {
-                self.relieve();
-                make(self)
+        let mut r = make(self);
+        for wait in [0, 50, 200, 500, 1000, 2000] {
+            if !matches!(&r, Err(e) if e.code == "E_GPU_MEMORY") {
+                break;
             }
-            r => r,
+            std::thread::sleep(std::time::Duration::from_millis(wait));
+            self.relieve();
+            // What a single frame needs at once may exceed the limit.
+            self.targets.strict = false;
+            r = make(self);
+            self.targets.strict = true;
         }
+        r
     }
 
     fn target(&mut self, w: u32, h: u32, format: Format, mipmaps: bool) -> Result<Target> {

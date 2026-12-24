@@ -40,11 +40,32 @@ pub struct Options {
     pub discard: bool,
     /// GPU memory for pictures: half for passes, a fifth for stills and text, the rest for decoded frames.
     pub memory: u64,
+    /// Machines like this one that may work at the same time.
+    pub machines: usize,
+}
+
+/// What a machine takes besides `Options::memory` (contexts, decoders, the encoder), and what it leaves to others, measured
+/// with 1080p footage. It uses about three quarters of `memory` at its peak.
+const FIXED: u64 = 1700 << 20;
+const SPARE: u64 = 300 << 20;
+const LEAST: u64 = 512 << 20;
+
+impl Options {
+    /// Less memory and fewer decoders when the card has not enough left.
+    fn within(mut self, free: u64) -> Self {
+        let room = (free / self.machines.max(1) as u64).saturating_sub(FIXED + SPARE) * 4 / 3;
+        if room < self.memory {
+            self.memory = room.clamp(LEAST.min(self.memory), self.memory);
+            let lanes = if self.memory < 768 << 20 { 2 } else { 4 };
+            self.pool.gpu_lanes = self.pool.gpu_lanes.min(lanes);
+        }
+        self
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pool: Config { gpu_lanes: 6, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_host: 256, stock_rgba: 24, stock_least: 18, memory: 0, host_memory: 4 << 30 }, batch: 8, window: 768, device: None, lenient: false, discard: false, memory: 2 << 30 }
+        Self { pool: Config { gpu_lanes: 6, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_host: 256, stock_rgba: 24, stock_least: 18, memory: 0, host_memory: 4 << 30 }, batch: 8, window: 768, device: None, lenient: false, discard: false, memory: 2 << 30, machines: 1 }
     }
 }
 
@@ -352,6 +373,7 @@ impl Machine {
             },
             _ => None,
         };
+        let opt = &cuda.as_ref().map_or(Ok(*opt), |c| c.memory().map(|m| opt.within(m.0 as u64)))?;
         let cx = Context::new(opt.device.unwrap_or(if cuda.is_some() { Device::Cuda(0) } else { Device::Any }))?;
         let name = format!("{} ({})", cx.renderer, cx.version);
         let renderer = Renderer::new(cx, cuda.as_ref(), opt.memory / 2, opt.memory / 5)?;

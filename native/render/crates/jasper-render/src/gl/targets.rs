@@ -133,11 +133,13 @@ pub struct Targets {
     /// Bytes of every texture handed out or free.
     used: u64,
     limit: u64,
+    /// Refuses to go over the limit.
+    pub strict: bool,
 }
 
 impl Targets {
     pub fn new(limit: u64) -> Self {
-        Self { free: vec![], used: 0, limit }
+        Self { free: vec![], used: 0, limit, strict: true }
     }
 
     pub fn take(&mut self, cx: &Context, width: u32, height: u32, format: Format, mipmaps: bool) -> Result<Target> {
@@ -161,8 +163,8 @@ impl Targets {
             self.used -= old.bytes();
             old.delete(&cx.gl);
         }
-        if self.used + need > self.limit {
-            return Err(Error::new("E_GPU_MEMORY", "a frame needs more texture memory than allowed"));
+        if self.strict && self.used + need > self.limit {
+            return Err(Error::new("E_GPU_MEMORY", "the pictures of a job take more memory than allowed"));
         }
         let make = || if samples > 0 { Target::buffer(cx, width, height, format, samples) } else { Target::new(cx, width, height, format, mipmaps) };
         let t = match make() {
