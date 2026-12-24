@@ -104,6 +104,9 @@ function transformShutterSamples(
 	const shutter = transformShutterFrames(p);
 	const at = ctx.paramsAt;
 	if (!(shutter > 0) || !at) return mbStaticPlan(2);
+	const window = centredShutter(shutter);
+	// The same params at both ends: nothing is keyed in between.
+	if (at(ctx.frame + window.start) === at(ctx.frame + window.end)) return mbStaticPlan(2);
 	const px = ctx.pxScale ?? 1;
 	const W = ctx.width;
 	const H = ctx.height;
@@ -116,7 +119,7 @@ function transformShutterSamples(
 	];
 	return planMotionBlur({
 		frame: ctx.frame,
-		window: centredShutter(shutter),
+		window,
 		poseAt: (f) => {
 			const q = at(f);
 			return { inv: transformInverse(q, ctx), opacity: num(q.opacity, 100) };

@@ -220,7 +220,7 @@ function video(
 				const pick = file.pick(t, mode);
 				if (!pick)
 					env.emit.refuse(clip.clipId, mode, 'the timestamps of this variable-frame-rate file are not known');
-				else if (pick.w > 0) return { ...between(scene, clip, file, pick, m, mode), rect: box, opaque };
+				else if (pick.w > 0) return { ...between(scene, file, pick, m, mode), rect: box, opaque };
 				else return { ref: file.frame(pick.a), size: def, rect: box, opaque };
 			}
 			return { ref: file.at(t), size: def, rect: box, opaque };
@@ -231,7 +231,6 @@ function video(
 /** A picture between two decoded ones: Frame Blending, or Optical Flow (compositions/src/retime/flow-gl.ts). */
 function between(
 	scene: ChainScene,
-	clip: RenderVisualClip,
 	file: VideoFile,
 	pick: FramePick,
 	m: MediaHandle,
