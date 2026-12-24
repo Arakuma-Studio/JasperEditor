@@ -88,8 +88,8 @@ export type WebCaptureOptions = {
 
 /** Frames a lane takes at a time. */
 const CHUNK_FRAMES = 8;
-/** A lane costs a page load (≈ 0.3–0.6 s): it must have at least this many frames to be worth it. */
-const FRAMES_PER_LANE = 12;
+/** Lanes a capture starts with: one for so many frames. More join when the page turns out to be slow. */
+const FRAMES_PER_LANE = 80;
 /** Pictures of one lane waiting for the workers and the disk (an uncompressed 4K picture is 33 MB). */
 const PICTURES_PER_LANE = 3;
 /** After this many frames in a row without a change a picture is taken anyway and compared. */
@@ -296,11 +296,7 @@ export class WebCaptureService {
 		const t0 = performance.now();
 		let unsaved = null as Error | null;
 		try {
-			const want = Math.min(
-				o.lanes ?? this.maxLanes,
-				Math.ceil(missing.length / FRAMES_PER_LANE),
-				byMemory(),
-			);
+			const want = Math.min(o.lanes ?? this.maxLanes, byMemory());
 			await this.runLanes(task, Math.max(1, want), o.signal);
 		} catch (e) {
 			if (o.signal?.aborted) throw cancelled();
@@ -334,8 +330,8 @@ export class WebCaptureService {
 	}
 
 	/**
-	 * Runs up to `most` lanes of `task`: the first as soon as the engine has a lane free, the others when there is one
-	 * and chunks are left for it. Settles when every lane ended; fails with the first failure.
+	 * Runs up to `most` lanes of `task`: the first as soon as the engine has a lane free, the others while there is one
+	 * and work for it. Settles when every lane ended; fails with the first failure.
 	 */
 	private async runLanes(task: CaptureTask, most: number, signal: AbortSignal | undefined): Promise<void> {
 		const running = new Set<Promise<void>>();
@@ -354,7 +350,7 @@ export class WebCaptureService {
 			running.add(lane);
 		};
 		const grow = () => {
-			while (running.size < most && this.lanes < this.maxLanes && task.left > running.size) {
+			while (running.size < most && this.lanes < this.maxLanes && task.wants(running.size + 1)) {
 				this.lanes++;
 				start();
 			}
@@ -445,6 +441,9 @@ class CaptureTask {
 	private done = 0;
 	private readonly total: number;
 	private stopped = false;
+	/** Time the lanes spent on their frames, and the last page load. */
+	private busyMs = 0;
+	private loadMs = 0;
 	/** Pictures Chrome made. */
 	pictures = 0;
 
@@ -473,9 +472,15 @@ class CaptureTask {
 		while (this.work.size) await Promise.allSettled([...this.work]);
 	}
 
-	/** Chunks nobody has taken. */
-	get left(): number {
-		return this.stopped ? 0 : this.chunks.length;
+	/**
+	 * Whether a `count`th lane is worth its page load: there are frames enough for it, or what is left takes the lanes
+	 * there are more than twice the time a page took to load.
+	 */
+	wants(count: number): boolean {
+		if (this.stopped || this.chunks.length < count) return false;
+		if (count <= Math.ceil(this.total / FRAMES_PER_LANE)) return true;
+		if (this.done === 0) return false;
+		return (this.chunks.length * CHUNK_FRAMES * (this.busyMs / this.done)) / count > 2 * this.loadMs;
 	}
 
 	/** Captures chunks until none is left; `grow` is told whenever one is done. */
@@ -553,8 +558,11 @@ class CaptureTask {
 					if (page) await audit(page);
 					await page?.close();
 					last = null;
+					const loading = performance.now();
 					page = await PageDriver.open(browser, this.program, { timeoutMs: this.ports.timeoutMs });
+					this.loadMs = performance.now() - loading;
 				}
+				const t = performance.now();
 				const changed = await page.seek(frame);
 				if (changed || this.every || !last) {
 					last = await shoot(page);
@@ -564,6 +572,7 @@ class CaptureTask {
 					if (unseen.length >= AUDIT_FRAMES) await audit(page);
 				}
 				frames.push(this.track(last.number.then((n) => this.give(frame, n))));
+				this.busyMs += performance.now() - t;
 				this.o.onProgress?.(++this.done, this.total);
 				chunk.shift();
 			}

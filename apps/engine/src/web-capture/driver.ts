@@ -182,7 +182,7 @@ export class PageDriver {
 			url: 'about:blank',
 			width: program.width,
 			height: program.height,
-			...(options.controlled ? { enableBeginFrameControl: true } : {}),
+			...(options.controlled ? { enableBeginFrameControl: true } : { newWindow: true }),
 		});
 		const { sessionId } = await cdp.send('Target.attachToTarget', {
 			targetId: targetId as string,
