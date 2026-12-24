@@ -71,6 +71,7 @@ async function main() {
 				}),
 			),
 		];
+		const total = sequenceFrames(seq);
 		const webgl = await core.remotion.probeWebgl();
 		const manifest: Manifest = {
 			commit: commitOf(ROOT),
@@ -109,9 +110,13 @@ async function main() {
 			const prepared = await exports.prepareForRemotion(planned, ctx);
 			const tmp = join(await ctx.scratchDir(), 'still.png');
 			await core.remotion.renderStill({
-				inputProps: exports.remotionProps(planned, prepared),
+				// The whole sequence, as the Program monitor plays it: prepared for this frame, not cut to it.
+				inputProps: exports.remotionProps(
+					flag('cut') ? planned : { ...planned, range: { start: 0, end: total } },
+					prepared,
+				),
 				output: tmp,
-				frame: 0,
+				frame: flag('cut') ? 0 : frame,
 				...(width ? { scale: width / seq.settings.width } : {}),
 				signal: ctx.signal,
 			});
