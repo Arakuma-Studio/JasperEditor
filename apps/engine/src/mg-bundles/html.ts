@@ -477,24 +477,34 @@ export async function renderHtmlProRes(
 		await lease?.close();
 		await served.close();
 	}
+	await joinProRes(ff, segments, p.out, opts);
+}
+
+/** Segments one after the other as one file, losslessly; they are gone afterwards. */
+export async function joinProRes(
+	ff: Ffmpeg,
+	segments: readonly string[],
+	out: string,
+	opts: SinkOptions = {},
+): Promise<void> {
 	if (segments.length === 1) {
-		await rename(segments[0]!, p.out);
+		await rename(segments[0]!, out);
 		return;
 	}
-	const list = join(p.scratch, 'html-segments.txt');
+	const list = `${segments[0]!}.txt`;
 	await writeFile(list, `${segments.map((s) => `file '${s.replace(/'/g, "'\\''")}'`).join('\n')}\n`);
 	await ff.run(
 		[
 			...['-f', 'concat', '-safe', '0', '-i', list, '-map', '0:v:0', '-c', 'copy'],
 			...['-color_primaries', 'bt709', '-color_trc', 'bt709', '-colorspace', 'bt709'],
-			...['-movflags', '+write_colr', '-f', 'mov', p.out],
+			...['-movflags', '+write_colr', '-f', 'mov', out],
 		],
 		{
 			...(opts.signal ? { signal: opts.signal } : {}),
 			...(opts.trackChild ? { onSpawn: opts.trackChild } : {}),
 		},
 	);
-	for (const s of segments) await rm(s, { force: true });
+	for (const s of [...segments, list]) await rm(s, { force: true });
 }
 
 /** One frame of a page as a PNG (straight alpha). */

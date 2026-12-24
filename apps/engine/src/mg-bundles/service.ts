@@ -1173,7 +1173,8 @@ export class MgBundleService {
 				onProgress: (n, total) =>
 					ctx.progress((n / total) * 0.7, { stage: `Capturing frames ${n}/${total}` }),
 			});
-			await this.core.webCapture.encode(ff, dir, span.start, req.durationFrames, req.fps, out, {
+			await this.core.webCapture.encode(ff, dir, span, req.fps, out, {
+				encoders: lanes,
 				signal: ctx.signal,
 				trackChild: ctx.trackChild,
 				onFrames: (n) =>

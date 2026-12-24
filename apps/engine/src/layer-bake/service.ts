@@ -1546,7 +1546,8 @@ export class LayerBakeService {
 			);
 			this.framesCaptured(ctx.job.id);
 			const ff = this.ffmpeg();
-			await webCapture.encode(ff, dir, 0, frameCount, fps, out, {
+			await webCapture.encode(ff, dir, { start: 0, end: frameCount }, fps, out, {
+				encoders: o.concurrency ?? 1,
 				signal: ctx.signal,
 				trackChild: ctx.trackChild,
 				onFrames: (n) =>

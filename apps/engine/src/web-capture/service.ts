@@ -6,12 +6,12 @@
 // later captures of the same page complete.
 import { type ChildProcess, execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { stat } from 'node:fs/promises';
+import { rm, stat } from 'node:fs/promises';
 import { availableParallelism, freemem } from 'node:os';
 import { join } from 'node:path';
 import { canonicalJson } from '@jasper/project';
 import { JobError } from '../jobs/types.ts';
-import { proResSink, serveHtmlPage } from '../mg-bundles/html.ts';
+import { joinProRes, proResSink, serveHtmlPage, splitFrames } from '../mg-bundles/html.ts';
 import { serveBundleForMeasuring } from '../mg-bundles/text-measure.ts';
 import { BrowserPool, type PooledBrowser } from '../remotion/browser-pool.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
@@ -99,6 +99,9 @@ const AUDIT_FRAMES = 120;
 const MAX_LOSSES = 3;
 /** Frames `read` prepares ahead of the one being written. */
 const READ_AHEAD = 4;
+/** ProRes encoders of one master, and the frames that keep one more of them busy. */
+const MAX_ENCODERS = 4;
+const FRAMES_PER_ENCODER = 60;
 const LANE_BYTES = 400 * 1024 * 1024;
 const PAGE_TIMEOUT_MS = 60_000;
 
@@ -212,34 +215,62 @@ export class WebCaptureService {
 		}
 	}
 
-	/** Frames `[start, start + count)` of a store as ProRes 4444, encoded as the pages' masters are. */
+	/**
+	 * Frames `[start, start + count)` of a store as ProRes 4444, encoded as the pages' masters are: up to `encoders` at a
+	 * time write a part each beside `out` (every ProRes frame stands alone), joined losslessly.
+	 */
 	async encode(
 		ff: Ffmpeg,
 		dir: string,
-		start: number,
-		count: number,
+		range: FrameSpan,
 		rate: { num: number; den: number },
 		out: string,
-		o: { signal?: AbortSignal; trackChild?(c: ChildProcess): void; onFrames?(done: number): void } = {},
+		o: {
+			encoders?: number;
+			signal?: AbortSignal;
+			trackChild?(c: ChildProcess): void;
+			onFrames?(done: number): void;
+		} = {},
 	): Promise<void> {
 		const store = await FrameStore.load(dir);
 		if (!store) throw new JobError('MG_RENDER_FAILED', 'The captured frames cannot be read', true);
-		const sink = proResSink(ff, { rate, raw: store.index }, out, o);
+		const count = range.end - range.start;
+		const parts = splitFrames(
+			range.start,
+			count,
+			Math.min(o.encoders ?? 1, MAX_ENCODERS, Math.ceil(count / FRAMES_PER_ENCODER)),
+		).map((part, i) => {
+			const file = `${out}.${i}.mov`;
+			return { ...part, file, sink: proResSink(ff, { rate, raw: store.index }, file, o) };
+		});
 		let n = 0;
 		try {
-			await this.read(
-				store,
-				start,
-				count,
-				async (frame) => {
-					await sink.write(frame);
-					o.onFrames?.(++n);
-				},
-				o.signal,
+			await Promise.all(
+				parts.map(async ({ start, count, sink }) => {
+					await this.read(
+						store,
+						start,
+						count,
+						async (frame) => {
+							await sink.write(frame);
+							o.onFrames?.(++n);
+						},
+						o.signal,
+					);
+					await sink.end();
+				}),
 			);
-			await sink.end();
+			await joinProRes(
+				ff,
+				parts.map((p) => p.file),
+				out,
+				o,
+			);
 		} catch (e) {
-			sink.kill();
+			for (const p of parts) {
+				p.sink.kill();
+				await rm(p.file, { force: true }).catch(() => undefined);
+			}
 			throw o.signal?.aborted ? cancelled() : e;
 		}
 	}
