@@ -3,12 +3,13 @@
 // passes run on the page's shared GPU host (fx/host.ts) and are copied into the chain's 2D canvases. The same
 // descriptors run in `Internals.runEffectChain` (FxPicture, Player and renders) and in `<HtmlInCanvas effects>`
 // (DOM layers). Crop and flips are 2D passes here because inside the chain they must happen in stack order.
+import { type FxMaskGeometry, packedMasks } from '@jasper/frame-program';
 import { cropEdgeCoverage, type FxEffectPlan, type Lut } from '@jasper/project';
 import { createEffect } from 'remotion';
 import type { LayerTap } from '../types.ts';
 import { planComposite } from './composite-plan.ts';
 import { type FxRunInputs, FxShaderError, fxHost, runLutPass, runShaderPlan } from './host.ts';
-import { type FxMaskGeometry, packedMasks, runMaskPass } from './mask.ts';
+import { runMaskPass } from './mask.ts';
 import { fxStatus } from './status.ts';
 
 export type FxShaderParams = {

@@ -720,16 +720,11 @@ vec4 fx_unpremultiply(vec4 c) { return c.a > 0.0 ? vec4(c.rgb / c.a, c.a) : vec4
 `;
 
 /** The vertex shader of a draw pass (declarations limited to what its code mentions, as `buildPassSource`). */
-export function buildVertexSource(
-	pass: ShaderPass,
-	decls: {
-		params: readonly string[];
-		textures: readonly string[];
-		outputs: readonly string[];
-		uniforms: readonly string[];
-		lut?: readonly string[];
-	},
-): string {
+export function buildVertexSource(pass: ShaderPass, decls: PassDecls): string {
+	return cachedSource(vertexSources, pass.draw?.vert ?? '', pass, decls, writeVertexSource);
+}
+
+function writeVertexSource(pass: ShaderPass, decls: PassDecls): string {
 	const vert = pass.draw?.vert ?? '';
 	const includes = resolveIncludes(pass.include);
 	const text = `${includes.map((c) => c.source).join('\n')}\n${vert}`;
@@ -790,17 +785,59 @@ const declaredName = (decl: string) => /\b(u_[A-Za-z0-9_]+)\s*(?:\[\d+\])?\s*;\s
  * different positions in one effect) compile to ONE program. Textures are `sampler2D` unless listed in `lut`
  * (`highp sampler3D`).
  */
-export function buildPassSource(
+export function buildPassSource(pass: ShaderPass, decls: PassDecls): string {
+	return cachedSource(fragmentSources, pass.frag, pass, decls, writePassSource);
+}
+
+/** What a pass may refer to; `lut` = the texture uniforms bound as 3D LUTs. */
+type PassDecls = {
+	params: readonly string[];
+	textures: readonly string[];
+	outputs: readonly string[];
+	uniforms: readonly string[];
+	lut?: readonly string[];
+};
+
+// Planning runs once per layer and frame, but its sources only change with an effect's structure: writing and scanning
+// them again was most of its cost. Keyed by what goes into the source; a cached source is the SAME string, so hosts
+// find its program without hashing 10 KB of text again.
+type SourceCache = Map<string, { include: ShaderPass['include']; decls: string; source: string }[]>;
+const fragmentSources: SourceCache = new Map();
+const vertexSources: SourceCache = new Map();
+const SOURCE_CACHE_LIMIT = 4096;
+
+const sameChunks = (a: readonly GlslChunk[] | undefined, b: readonly GlslChunk[] | undefined): boolean =>
+	a === b ||
+	((a?.length ?? 0) === (b?.length ?? 0) &&
+		(a ?? []).every(
+			(c, i) =>
+				c === b![i] ||
+				(c.source === b![i]!.source && c.name === b![i]!.name && sameChunks(c.deps, b![i]!.deps)),
+		));
+
+function cachedSource(
+	cache: SourceCache,
+	body: string,
 	pass: ShaderPass,
-	decls: {
-		params: readonly string[];
-		textures: readonly string[];
-		outputs: readonly string[];
-		uniforms: readonly string[];
-		/** Texture uniforms bound as 3D LUTs. */
-		lut?: readonly string[];
-	},
+	d: PassDecls,
+	write: (pass: ShaderPass, decls: PassDecls) => string,
 ): string {
+	const decls = [d.params, d.textures, d.outputs, d.uniforms, d.lut ?? []]
+		.map((x) => x.join('\n'))
+		.join('\0');
+	const list = cache.get(body);
+	const hit = list?.find((e) => e.decls === decls && sameChunks(e.include, pass.include));
+	if (hit) return hit.source;
+	const source = write(pass, d);
+	if (cache.size >= SOURCE_CACHE_LIMIT) cache.clear();
+	const entry = { include: pass.include, decls, source };
+	const now = cache.get(body);
+	if (now && now.length < 64) now.push(entry);
+	else cache.set(body, [entry]);
+	return source;
+}
+
+function writePassSource(pass: ShaderPass, decls: PassDecls): string {
 	const includes = resolveIncludes(pass.include);
 	const text = `${includes.map((c) => c.source).join('\n')}\n${pass.frag}`;
 	const mentions = new Set(text.match(/\bu_[A-Za-z0-9_]+/g) ?? []);
@@ -825,9 +862,10 @@ export function buildPassSource(
 	return parts.join('\n');
 }
 
-const nonNeg = (x: number | undefined) => Math.min(FX_MAX_PADDING, Math.max(0, finite(x)));
+// Whole pixels: a canvas that starts at a fraction of a pixel resamples, and softens, the whole layer.
+const nonNeg = (x: number | undefined) => Math.min(FX_MAX_PADDING, Math.max(0, Math.ceil(finite(x))));
 
-/** The padding an effect instance asks for (layer px, clamped to 0..FX_MAX_PADDING). */
+/** The padding an effect instance asks for (whole layer px, clamped to 0..FX_MAX_PADDING). */
 export function gpuPadding(spec: Pick<EffectSpec, 'gpu'>, p: EffectParams, ctx: FxPlanContext): FxPadding {
 	const r = spec.gpu?.padding?.(p, ctx);
 	if (r === undefined) return { left: 0, top: 0, right: 0, bottom: 0 };
@@ -910,12 +948,23 @@ export function planGpuEffect(
 	};
 }
 
+const sourceHashes = new Map<string, number>();
+function sourceHash(source: string): number {
+	let h = sourceHashes.get(source);
+	if (h === undefined) {
+		h = hashString(source);
+		if (sourceHashes.size >= SOURCE_CACHE_LIMIT) sourceHashes.clear();
+		sourceHashes.set(source, h);
+	}
+	return h;
+}
+
 /** Identity of planned passes (sizes, formats, programs, targets) for plan keys. */
 export function planPassesKey(planned: readonly FxPassPlan[]): string {
 	return planned
 		.map(
 			(pp) =>
-				`${pp.width}x${pp.height}/${pp.format}/${hashString(pp.source)}${pp.target !== undefined ? `@${pp.target}` : ''}${pp.mipmaps ? '/mip' : ''}${pp.vertex ? `/vs${hashString(pp.vertex.source)}:${pp.vertex.blend}` : ''}`,
+				`${pp.width}x${pp.height}/${pp.format}/${sourceHash(pp.source)}${pp.target !== undefined ? `@${pp.target}` : ''}${pp.mipmaps ? '/mip' : ''}${pp.vertex ? `/vs${sourceHash(pp.vertex.source)}:${pp.vertex.blend}` : ''}`,
 		)
 		.join(',');
 }

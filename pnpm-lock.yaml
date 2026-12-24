@@ -407,6 +407,9 @@ importers:
       '@jasper/expressions':
         specifier: workspace:*
         version: link:../expressions
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../frame-program
       '@jasper/mg-templates':
         specifier: workspace:*
         version: link:../mg-templates

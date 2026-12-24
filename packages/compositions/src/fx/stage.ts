@@ -7,6 +7,7 @@
 // `clip` (names, source in-point/timecode); time samples and remaps of the whole stack compose (`fxStackTime`):
 // `samples` are absolute clip-local source frames; LUT media params are bound as 3D textures; the preview may draw
 // the canvases at a reduced resolution (`RenderOptions.fxPreviewScale`).
+import { type FxMaskGeometry, maskGeometryKey } from '@jasper/frame-program';
 import {
 	activeRemap,
 	colorRunKey,
@@ -64,7 +65,6 @@ import { useTemplateEditHold } from '../layers/template-edit-hold.ts';
 import type { LayerProps, LayerTap } from '../types.ts';
 import { fxImageFailed, useFxImageFailures } from './images.ts';
 import { type FxLoweredParams, loweredCanvasProgram } from './lowered.ts';
-import { type FxMaskGeometry, maskGeometryKey } from './mask.ts';
 import { type MatteTap, type MatteTapMeta, trackMatteMediaId } from './matte.ts';
 import { fxPixelsOf, useFxPixels } from './pixels.ts';
 import {

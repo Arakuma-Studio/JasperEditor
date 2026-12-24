@@ -14,9 +14,9 @@
 // mirrored by the flips after it, several crops intersecting, Edge Feather fading the region in from the edges; a crop
 // placed before an effect that mixes pixels (blur, glow…) also clears the picture outside its window at its stack
 // position (a hard cut), so that effect sees transparency beyond the crop edge as it does beyond the frame edge.
+import { adjustmentChainEffects, adjustmentCropRegion } from '@jasper/frame-program';
 import {
 	activeMasks,
-	type CropInsets,
 	clipContentTime,
 	clipHasMasks,
 	defaultEffectRegistry,
@@ -26,7 +26,6 @@ import {
 	type RenderVisualClip,
 	type ResolvedEffect,
 	resolveCachedLayerProps,
-	stackCrops,
 } from '@jasper/project';
 import { type CSSProperties, type ReactNode, useMemo, useRef } from 'react';
 import { type EffectDescriptor, useCurrentFrame } from 'remotion';
@@ -61,55 +60,6 @@ export function cssExactAdjustment(clip: RenderVisualClip): boolean {
 		if (!probe && !spec.preview.svgFilter) return false;
 	}
 	return true;
-}
-
-/** Effects that commute with a crop on an adjustment layer (pointwise colour, flips, other crops, the layer map). */
-function commutesWithCrop(fx: ResolvedEffect): boolean {
-	if (
-		fx.effectId === CROP ||
-		fx.effectId === 'jasper.flip-horizontal' ||
-		fx.effectId === 'jasper.flip-vertical'
-	)
-		return true;
-	if (fx.effectId === 'jasper.corner-pin') return true;
-	const spec = defaultEffectRegistry.get(fx.effectId, fx.effectVersion);
-	return spec?.appliesTo !== 'video' || (!!spec.color && !spec.gpu);
-}
-
-/**
- * crop-order: the effects an adjustment layer's canvas chain runs: its stack without crops (the `mix` region applies
- * them), except that a crop placed before an effect that mixes pixels stays at its place as a hard cut (feather 0,
- * id suffixed so it never takes the feathered path: the feather is the region's).
- */
-function adjustmentChainEffects(effects: readonly ResolvedEffect[]): ResolvedEffect[] {
-	const out: ResolvedEffect[] = [];
-	effects.forEach((fx, i) => {
-		if (fx.effectId !== CROP) {
-			out.push(fx);
-			return;
-		}
-		if (!fx.enabled) return;
-		if (effects.slice(i + 1).some((e) => e.enabled && !commutesWithCrop(e)))
-			out.push({ ...fx, id: `${fx.id}:cut`, params: { ...fx.params, feather: 0 } });
-	});
-	return out;
-}
-
-/**
- * crop-order: the region an adjustment layer replaces — the intersection of its hard crops' windows and the
- * feathered crops' windows with their Edge Feather (each window mirrored by the flips after its crop).
- */
-function adjustmentCropRegion(effects: readonly ResolvedEffect[]): {
-	insets: CropInsets | null;
-	feather: { insets: CropInsets; feather: number }[];
-} {
-	let insets: CropInsets | null = null;
-	const feather: { insets: CropInsets; feather: number }[] = [];
-	for (const c of stackCrops(effects)) {
-		if (c.feather > 0) feather.push({ insets: c.insets, feather: c.feather });
-		else insets = insets ? (insets.map((v, i) => Math.max(v, c.insets[i]!)) as CropInsets) : c.insets;
-	}
-	return { insets, feather };
 }
 
 /** The clips of `clips` covering sequence frame `frame` (adjustment clips have no transition handles). */
