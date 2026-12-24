@@ -202,9 +202,31 @@ export function drawnSpan(c: Pick<RenderVisualClip, 'start' | 'duration' | 'head
 
 export type Rect = { x: number; y: number; w: number; h: number };
 
+/** Frames `[start, start + frames)` of a layer's drawn span, counted from its first frame. */
+export type MasterPart = { start: number; frames: number };
+
+/**
+ * The part of `span` an export of `range` draws, when baking only it saves at least half of the span; null = bake all
+ * of it. A part has a render key of its own, so a range that covers most of the layer bakes the whole master, which every
+ * later export of the layer reuses.
+ */
+export function masterPart(
+	span: { start: number; end: number },
+	range: { start: number; end: number } | null | undefined,
+): MasterPart | null {
+	if (!range) return null;
+	const start = Math.max(span.start, range.start);
+	const frames = Math.min(span.end, range.end) - start;
+	if (frames <= 0 || frames * 2 > span.end - span.start) return null;
+	return { start: start - span.start, frames };
+}
+
 export type BakeVariant =
-	/** The whole drawn span, frame 0 = `start − headHandle`; transition fades baked in. */
-	| { recipe: 'master' }
+	/**
+	 * The whole drawn span, frame 0 = `start − headHandle`; transition fades baked in. `part`: only these frames of the
+	 * span (`masterPart`: an export of a short range), frame 0 = span start + `part.start`.
+	 */
+	| { recipe: 'master'; part?: MasterPart }
 	/** Static layer: one frame for the whole span; no fades (the builder applies them). */
 	| { recipe: 'still' }
 	/** One frame of a non-static layer (stills, LBK-025): `frame` counted from the span start; fades baked. */
@@ -359,9 +381,16 @@ export function layerStill(
 /** Largest side of a lowered layer's still (larger layers keep the master recipe). */
 const MAX_LAYER_STILL_SIDE = 4096;
 
-/** Frames of the render document of a variant: the drawn span, or one frame. */
+/** First frame of the drawn span a variant renders. */
+export function variantStart(v: BakeVariant): number {
+	if (v.recipe === 'frame') return v.frame;
+	return v.recipe === 'master' ? (v.part?.start ?? 0) : 0;
+}
+
+/** Frames of the render document of a variant: the drawn span (or its part), or one frame. */
 export function variantFrames(c: RenderVisualClip, v: BakeVariant): number {
 	if (v.recipe === 'master') {
+		if (v.part) return v.part.frames;
 		const s = drawnSpan(c);
 		return s.end - s.start;
 	}
@@ -388,7 +417,7 @@ export function bakeDoc(
 	},
 ): RenderSnapshot {
 	const frames = variantFrames(clip, o.variant);
-	const start = o.variant.recipe === 'frame' ? o.variant.frame : 0;
+	const start = variantStart(o.variant);
 	return {
 		version: 1,
 		sequenceId: snapshot.sequenceId,
