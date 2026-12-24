@@ -46,6 +46,8 @@ export const ENGINE_ERROR_CODES = [
 	'LOCAL_MODE_ONLY',
 	'PROJECT_NOT_FOUND',
 	'REVISION_CONFLICT',
+	/** A request names an uploaded document the engine no longer has: upload it again. */
+	'DOCUMENT_GONE',
 	'LEASE_HELD',
 	'LEASE_NOT_FOUND',
 	'UPLOAD_NOT_FOUND',

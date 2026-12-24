@@ -4,27 +4,33 @@
 // adds what the disk cannot tell (last access, project references).
 //
 //   kind         location (appdir-relative)                                   entry key
-//   media-cache  cache/<fp64>/{keyframes,poster,sprite,peaks}-<hash>[.ext|/]  <fp64>/<name>-<hash>
+//   media-cache  cache/<fp64>/{poster,sprite,peaks}-<hash>[.ext|/]            <fp64>/<name>-<hash>
 //                cache/<fp64>/voice-analysis-<hash>.bin (spec 14, per stream)    <fp64>/voice-analysis-<hash>
 //                cache/<fp64>/span-words-<hash>.json (chunked words of a media range) <fp64>/span-words-<hash>
+//                cache/speech/ (transcriptions and their chunks, reused for the same audio)  speech
 //   proxies      cache/<fp64>/proxy-{720,540}-<hash>.{mp4,webm}              <fp64>/proxy-<tier>-<hash>
+//   scrub        cache/<fp64>/scrub-<hash>.mp4                               <fp64>/scrub-<hash>
 //                cache/<fp64>/playback-audio-<hash>[.json|/]  (WAV per stream) <fp64>/playback-audio-<hash>
 //   luts         cache/luts/<sha256>.cube                                    <sha256>
 //   warp         cache/warp/<key40>.mov                                      <key40>
 //   retime       cache/retime/<key40>.mkv | frametimes-<hash32>.json         <key40> | frametimes-<hash32>
 //   layers       cache/layers/<key40>/                                       <key40>
+//   raster       cache/raster/<first 2>/<key32>.jrp                          <key32>
 //   mg-renders   mg/<key40>/            (composition pre-renders, fframes)    <key40>
 //   mg-posters   mg/posters/<bundleHash>/                                    <bundleHash>
 //   exports      renders/<jobId>/       (output.mp4|webm|mov…)               <jobId>
+//   export-segments cache/export-segments/<key40>/ (encoded chunks, reused) <key40>
 //   stills       renders/<jobId>/       (output.png)                         <jobId>
 //   bundles      remotion/bundle/<hash>/, cache/jasper-proc-bundle/           remotion/<hash> | jasper-proc
 //   roto         cache/roto/sets/<key32>/ (computed object mattes),           <key32> | pool
 //                cache/roto/pool/ (reusable segmentations and frames)
+//   audio-pcm    cache/audio-pcm/<key40>/<k>.f32  (decoded audio of a source)  <key40>
 //   previews     cache/previews/<format16>/<hash32>.{mp4,webm,wav}           <format16>/<hash32>.<ext>
 import type { Dirent } from 'node:fs';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type { CacheKind } from '@jasper/api';
+import { PCM_CACHE_BYTES } from '../audio/pcm-files.ts';
 
 type KindDef = {
 	kind: CacheKind;
@@ -32,19 +38,27 @@ type KindDef = {
 	description: string;
 	/** Default age limit in days; undefined = the global `maxAgeDays`. */
 	defaultMaxAgeDays?: number | null;
+	/** Default size limit in bytes; undefined = only the total budget limits the kind. */
+	defaultMaxBytes?: number;
 };
 
 export const KIND_DEFS: readonly KindDef[] = [
 	{
 		kind: 'media-cache',
 		label: 'Media cache files',
-		description: 'Waveform peaks, poster frames, filmstrips and keyframe indexes of imported media',
+		description: 'Waveform peaks, poster frames and filmstrips of imported media',
 	},
 	{
 		kind: 'proxies',
 		label: 'Proxies',
 		description:
 			'Playback proxies (720p / 540p) of imported media, and playback audio of audio the browser cannot decode',
+	},
+	{
+		kind: 'scrub',
+		label: 'Scrubbing copies',
+		description: 'Small copies of videos that show a picture at once while the playhead is moved',
+		defaultMaxBytes: 8e9,
 	},
 	{
 		kind: 'luts',
@@ -69,6 +83,12 @@ export const KIND_DEFS: readonly KindDef[] = [
 		defaultMaxAgeDays: 14,
 	},
 	{
+		kind: 'raster',
+		label: 'Text and shape pictures',
+		description: 'Texts, captions and shapes drawn for the preview and exports',
+		defaultMaxAgeDays: 14,
+	},
+	{
 		kind: 'mg-renders',
 		label: 'Motion graphics renders',
 		description: 'Masters and previews of composition clips and motion-graphic templates',
@@ -80,6 +100,13 @@ export const KIND_DEFS: readonly KindDef[] = [
 		label: 'Export outputs',
 		description: 'Finished exports kept for download from the Jobs panel',
 		defaultMaxAgeDays: 7,
+	},
+	{
+		kind: 'export-segments',
+		label: 'Export segments',
+		description: 'Encoded pieces of exports, copied into the next export where nothing changed',
+		defaultMaxAgeDays: 14,
+		defaultMaxBytes: 10 * 1024 ** 3,
 	},
 	{
 		kind: 'stills',
@@ -99,6 +126,12 @@ export const KIND_DEFS: readonly KindDef[] = [
 		description:
 			'Rendered preview files of sequence segments (Sequence ▸ Render…); projects keep the files of their current edits',
 		defaultMaxAgeDays: 30,
+	},
+	{
+		kind: 'audio-pcm',
+		label: 'Decoded audio',
+		description: 'Uncompressed audio of imported media, so exports and Sound Check start at once',
+		defaultMaxBytes: PCM_CACHE_BYTES,
 	},
 	{
 		kind: 'bundles',
@@ -131,10 +164,18 @@ export type Orphan = { path: string; bytes: number; mtimeMs: number };
 
 const HEX64 = /^[0-9a-f]{64}$/;
 const KEY40 = /^[0-9a-f]{40}$/;
+/** `keyframes`: written by older engines, still counted and collected. */
 const DERIVATIVE =
-	/^(keyframes|poster|sprite|peaks|proxy-720|proxy-540|playback-audio|voice-analysis|span-words)-([0-9a-f]{6,64})(\.[a-z0-9]+)?$/;
-/** Derivatives counted as playback copies (`proxies`) rather than media cache files. */
-const isPlaybackCopy = (name: string) => name.startsWith('proxy-') || name === 'playback-audio';
+	/^(keyframes|poster|sprite|peaks|proxy-720|proxy-540|playback-audio|scrub|voice-analysis|span-words)-([0-9a-f]{6,64})(\.[a-z0-9]+)?$/;
+const kindOfDerivative = (name: string): CacheKind =>
+	name === 'scrub'
+		? 'scrub'
+		: name.startsWith('proxy-') || name === 'playback-audio'
+			? 'proxies'
+			: 'media-cache';
+/** Kinds whose entries lie in the folder of a media's fingerprint, which starts their key. */
+export const isMediaKind = (k: CacheKind) => k === 'media-cache' || k === 'proxies' || k === 'scrub';
+const RASTER_FILE = /^([0-9a-f]{32})\.jrp$/;
 const JOB_ID = /^job_[0-9a-f]{16}$/;
 const ROTO_KEY = /^[0-9a-f]{32}$/;
 const PREVIEW_FORMAT = /^[0-9a-f]{16}$/;
@@ -212,8 +253,14 @@ export function entryOfPath(appdir: string, abs: string, stillHint?: boolean): E
 			const m = /^([0-9a-f]{40})\.mkv$/.exec(c) ?? /^(frametimes-[0-9a-f]{32})\.json$/.exec(c);
 			return m ? entryRef('retime', m[1]!) : null;
 		}
-		if (b === 'layers' && c) return KEY40.test(c) ? entryRef('layers', c) : null;
+		if ((b === 'layers' || b === 'export-segments' || b === 'audio-pcm') && c)
+			return KEY40.test(c) ? entryRef(b, c) : null;
+		if (b === 'raster') {
+			const m = RASTER_FILE.exec(s[3] ?? '');
+			return m ? entryRef('raster', m[1]!) : null;
+		}
 		if (b === 'jasper-proc-bundle') return entryRef('bundles', 'jasper-proc');
+		if (b === 'speech') return entryRef('media-cache', 'speech');
 		if (b === 'previews' && c && PREVIEW_FORMAT.test(c)) {
 			const f = s[3];
 			return f && PREVIEW_FILE.test(f) ? entryRef('previews', `${c}/${f}`) : null;
@@ -226,7 +273,7 @@ export function entryOfPath(appdir: string, abs: string, stillHint?: boolean): E
 		if (b && HEX64.test(b) && c) {
 			const m = DERIVATIVE.exec(c);
 			if (!m) return null;
-			const kind: CacheKind = isPlaybackCopy(m[1]!) ? 'proxies' : 'media-cache';
+			const kind = kindOfDerivative(m[1]!);
 			return entryRef(kind, `${b}/${m[1]}-${m[2]}`);
 		}
 		return null;
@@ -308,12 +355,28 @@ export async function scanAppdir(appdir: string): Promise<ScanResult> {
 				if (m) entries.push(await entryFrom(entryRef('retime', m[1]!), [fp]));
 				else if (isTempName(f.name)) orphans.push(await orphanFrom(fp));
 			}
-		} else if (d.name === 'layers') {
+		} else if (d.name === 'layers' || d.name === 'export-segments') {
 			for (const f of await list(p)) {
 				const fp = join(p, f.name);
 				if (KEY40.test(f.name) && f.isDirectory())
-					entries.push(await withMeta(await entryFrom(entryRef('layers', f.name), [fp])));
+					entries.push(await withMeta(await entryFrom(entryRef(d.name, f.name), [fp])));
 				else if (isTempName(f.name)) orphans.push(await orphanFrom(fp));
+			}
+		} else if (d.name === 'raster' && d.isDirectory()) {
+			for (const part of await list(p))
+				for (const f of await list(join(p, part.name))) {
+					const fp = join(p, part.name, f.name);
+					const m = RASTER_FILE.exec(f.name);
+					if (m) entries.push(await entryFrom(entryRef('raster', m[1]!), [fp]));
+					else if (isTempName(f.name)) orphans.push(await orphanFrom(fp));
+				}
+		} else if (d.name === 'audio-pcm') {
+			for (const f of await list(p)) {
+				const fp = join(p, f.name);
+				if (!KEY40.test(f.name) || !f.isDirectory()) continue;
+				for (const g of await list(fp))
+					if (isTempName(g.name)) orphans.push(await orphanFrom(join(fp, g.name)));
+				entries.push(await entryFrom(entryRef('audio-pcm', f.name), [fp]));
 			}
 		} else if (d.name === 'roto' && d.isDirectory()) {
 			// parity (roto): one entry per computed set, and the frame pool as one entry.
@@ -345,6 +408,8 @@ export async function scanAppdir(appdir: string): Promise<ScanResult> {
 			}
 		} else if (d.name === 'jasper-proc-bundle') {
 			entries.push(await entryFrom(entryRef('bundles', 'jasper-proc'), [p]));
+		} else if (d.name === 'speech') {
+			entries.push(await entryFrom(entryRef('media-cache', 'speech'), [p]));
 		} else if (HEX64.test(d.name) && d.isDirectory()) {
 			const groups = new Map<string, { kind: CacheKind; paths: string[] }>();
 			for (const f of await list(p)) {
@@ -356,7 +421,7 @@ export async function scanAppdir(appdir: string): Promise<ScanResult> {
 				const m = DERIVATIVE.exec(f.name);
 				if (!m) continue;
 				const key = `${d.name}/${m[1]}-${m[2]}`;
-				const kind: CacheKind = isPlaybackCopy(m[1]!) ? 'proxies' : 'media-cache';
+				const kind = kindOfDerivative(m[1]!);
 				const g = groups.get(key) ?? { kind, paths: [] };
 				g.paths.push(fp);
 				groups.set(key, g);

@@ -17,7 +17,7 @@ import { mediaKeyOf } from './assets.ts';
 
 type Subscribe = (listener: (e: TypedEvent | null) => void) => () => void;
 
-type Slot = 'proxy' | 'thumbs' | 'peaks' | 'poster' | 'playback-audio';
+type Slot = 'proxy' | 'thumbs' | 'peaks' | 'poster' | 'playback-audio' | 'scrub';
 
 const SLOT_OF_KIND: Partial<Record<DerivativeKind, Slot>> = {
 	poster: 'poster',
@@ -26,6 +26,7 @@ const SLOT_OF_KIND: Partial<Record<DerivativeKind, Slot>> = {
 	'proxy-720': 'proxy',
 	'proxy-540': 'proxy',
 	'playback-audio': 'playback-audio',
+	scrub: 'scrub',
 };
 const SLOT_OF_JOB: Partial<Record<EngineJob['kind'], Slot>> = {
 	poster: 'poster',
@@ -137,6 +138,9 @@ export function createMediaRuntimeSync(
 					playbackAudio: status,
 					playbackAudioUrl: ready ? (url ?? engine.mediaUrl(key, 'playback-audio.json')) : null,
 				});
+				break;
+			case 'scrub':
+				if (ready) patchKey(key, { scrubUrl: url ?? null });
 				break;
 			case 'proxy': {
 				// Both tiers share the runtime's one proxy slot: a tier that was never made ("none") must not

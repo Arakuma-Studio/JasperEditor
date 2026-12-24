@@ -25,6 +25,13 @@ export const ENV = {
 	FFMPEG: 'JASPER_FFMPEG',
 	FFPROBE: 'JASPER_FFPROBE',
 	MG: 'JASPER_MG',
+	/** The text, shape and vector rasteriser (default: found like jasper-mg). */
+	RASTER: 'JASPER_RASTER',
+	/** The GPU renderer of exports and stills (default: found like jasper-mg). */
+	RENDER: 'JASPER_RENDER',
+	AUDIO: 'JASPER_AUDIO',
+	/** The native trackers (default: found like jasper-mg); `off` runs the OpenCV.js ones. */
+	TRACK: 'JASPER_TRACK',
 	REMOTION_LICENSE_KEY: 'JASPER_REMOTION_LICENSE_KEY',
 	BROWSER_EXECUTABLE: 'JASPER_BROWSER_EXECUTABLE',
 	/** chrome-headless-shell of the web capture (default: `<appdir>/browsers`, then Remotion's download). */

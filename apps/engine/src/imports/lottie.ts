@@ -3,7 +3,7 @@
 // load one normalised JSON (`/media/:key/lottie.json`): the chosen animation of a dotLottie with its images embedded
 // as data URIs, or a plain document whose external images (next to the file) are embedded the same way.
 import { createHash } from 'node:crypto';
-import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { dirname, join, normalize, resolve, sep } from 'node:path';
 import {
 	EMPTY_PROBE,
@@ -17,6 +17,7 @@ import {
 } from '@jasper/project';
 import { JobError } from '../jobs/types.ts';
 import type { ProbeResult } from '../media/probe.ts';
+import { atomicWriteFile } from '../tools/fs.ts';
 import { listZip, looksLikeZip, MAX_ENTRY_BYTES, readZipEntry, ZipError } from './zip.ts';
 
 const MAX_FILE_BYTES = 256 * 1024 * 1024;
@@ -261,9 +262,6 @@ export async function normalizedLottieFile(
 	const out = join(cacheDir, fingerprintHex, `lottie-${key}.json`);
 	if ((await stat(out).catch(() => null))?.isFile()) return out;
 	const { doc } = await loadLottieFile(src);
-	await mkdir(dirname(out), { recursive: true });
-	const tmp = `${out}.${process.pid}.${Date.now().toString(36)}.tmp`;
-	await writeFile(tmp, JSON.stringify(doc));
-	await rename(tmp, out);
+	await atomicWriteFile(out, JSON.stringify(doc));
 	return out;
 }

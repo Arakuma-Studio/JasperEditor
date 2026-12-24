@@ -29,12 +29,12 @@ function groupOf(job: Pick<EngineJob, 'kind'>): JobGroupId {
 		case 'mg-render':
 			return 'graphics';
 		case 'probe':
-		case 'keyframes':
 		case 'poster':
 		case 'sprite':
 		case 'peaks':
 		case 'proxy':
 		case 'playback-audio':
+		case 'scrub':
 		case 'analysis':
 		case 'transcription':
 			return 'media';
@@ -88,18 +88,23 @@ export function engineBadge(job: AnyJob): string {
 
 /**
  * spec 16 SG-003: where a transcription ran ("NVIDIA GeForce RTX 3060 (CUDA) encoder · CPU decoder") and why it
- * fell back to the CPU, from the job result.
+ * fell back to the CPU, and what would let it use the GPU (`hint`), from the job result.
  */
 export function transcriptionDevice(
 	job: Pick<EngineJob, 'kind' | 'result'>,
-): { label: string; fallback: string | null } | null {
+): { label: string; fallback: string | null; hint: string | null } | null {
 	if (job.kind !== 'transcription') return null;
-	const d = (job.result as { device?: { label?: unknown; fallbacks?: unknown } } | undefined)?.device;
+	const d = (job.result as { device?: { label?: unknown; fallbacks?: unknown; hint?: unknown } } | undefined)
+		?.device;
 	if (!d || typeof d.label !== 'string') return null;
 	const fb = Array.isArray(d.fallbacks)
 		? (d.fallbacks as Array<{ reason?: unknown; stage?: unknown }>).find((f) => typeof f?.reason === 'string')
 		: undefined;
-	return { label: d.label, fallback: fb ? String(fb.reason) : null };
+	return {
+		label: d.label,
+		fallback: fb ? String(fb.reason) : null,
+		hint: typeof d.hint === 'string' ? d.hint : null,
+	};
 }
 
 export function formatEta(sec: number | undefined): string {

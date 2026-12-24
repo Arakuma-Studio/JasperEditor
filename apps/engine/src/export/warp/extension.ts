@@ -36,8 +36,9 @@ import {
 } from '@jasper/project';
 import { JobError } from '../../jobs/types.ts';
 import type { Ffmpeg } from '../../tools/ffmpeg.ts';
+import { SWS_FLAGS } from '../frame-filters.ts';
 import { layerAnimated } from '../keyframed.ts';
-import { layerSourceChain, SWS_FLAGS } from '../native.ts';
+import { layerSourceChain } from '../native.ts';
 import {
 	BUILTIN_NATIVE_EFFECTS,
 	type LayerOverride,

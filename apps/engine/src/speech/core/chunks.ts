@@ -149,14 +149,26 @@ export function shiftedChunks(
 	return out;
 }
 
+/** The first-pass boundaries a take may have been cut at (not the long silences). */
+function cutsOf(first: readonly Chunk[]): number[] {
+	const cuts: number[] = [];
+	for (let k = 1; k < first.length; k++)
+		if (first[k]!.start === first[k - 1]!.end) cuts.push(first[k]!.start);
+	return cuts;
+}
+
+/** The shifted chunks the merge reads: the ones around a first-pass boundary. The others need no decoding. */
+export function mergedChunks(first: readonly Chunk[], shifted: readonly Chunk[]): Chunk[] {
+	const cuts = cutsOf(first);
+	return shifted.filter((s) => cuts.some((c) => s.start < c && c < s.end));
+}
+
 /**
  * The merge zones (frames): around each first-pass boundary that lies strictly inside a shifted chunk, within
  * `CHUNK_ZONE_FRAMES`, that shifted chunk and halfway to the neighbouring first-pass boundaries.
  */
 export function mergeZones(first: readonly Chunk[], shifted: readonly Chunk[]): Chunk[] {
-	const cuts: number[] = [];
-	for (let k = 1; k < first.length; k++)
-		if (first[k]!.start === first[k - 1]!.end) cuts.push(first[k]!.start);
+	const cuts = cutsOf(first);
 	const zones: Chunk[] = [];
 	for (let k = 0; k < cuts.length; k++) {
 		const c = cuts[k]!;

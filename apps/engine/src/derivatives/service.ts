@@ -1,4 +1,4 @@
-// Derivatives (ARCHITECTURE §9.4, S04 §7): keyframe index, poster, filmstrip sprite + index, waveform peaks,
+// Derivatives (ARCHITECTURE §9.4, S04 §7): poster, filmstrip sprite + index, waveform peaks,
 // proxies, playback audio. Content-addressed under `<appdir>/cache/<fingerprintHex>/<kind>-<paramsHash>.<ext>` (S04:CA-001),
 // so the same file in several projects shares artifacts, and a job whose artifact exists completes at once.
 import { createHash } from 'node:crypto';
@@ -14,7 +14,8 @@ import {
 	type PlaybackAudioHeader,
 	type SpriteIndex,
 } from '@jasper/api';
-import { needsPlaybackAudio } from '@jasper/project';
+import { type AudioStream, needsPlaybackAudio } from '@jasper/project';
+import { fillPcm } from '../audio/source-pcm.ts';
 import type { Broadcaster } from '../events/broadcaster.ts';
 import type { JobQueue } from '../jobs/queue.ts';
 import { type JobContext, JobError, type JobPriority } from '../jobs/types.ts';
@@ -26,11 +27,11 @@ import { type Ffmpeg, sec, selfCheck } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, exists } from '../tools/fs.ts';
 import type { SpawnOptions } from '../tools/process.ts';
 import { PEAKS_PER_SECOND, PEAKS_SAMPLE_RATE, planarBytes, reducePeaksFromChild } from './peaks.ts';
-import { keyframeTimes, sparseDecode, takesInputBsf, videoIndex } from './video-index.ts';
+import { needsScrubCopy, SCRUB_PARAMS, scrubArgs, scrubBytes, scrubEncoder } from './scrub.ts';
+import { sparseDecode, takesInputBsf, videoIndex } from './video-index.ts';
 
 /** Generator versions: bumping one invalidates only that artifact kind (S04:CA-002). */
 const GENERATOR_VERSIONS: Record<DerivativeKind, number> = {
-	keyframes: 1,
 	poster: 1,
 	sprite: 1,
 	// v2: streams are keyed by the container stream index (S01 `channels.streamIndex`), not the audio ordinal.
@@ -38,6 +39,7 @@ const GENERATOR_VERSIONS: Record<DerivativeKind, number> = {
 	'proxy-720': 1,
 	'proxy-540': 1,
 	'playback-audio': 1,
+	scrub: 1,
 };
 
 const SPRITE_TILE_WIDTH = 160;
@@ -46,31 +48,31 @@ const SPRITE_TILES_PER_SHEET = 100;
 const POSTER_WIDTH = 320;
 
 const JOB_KIND: Record<DerivativeKind, JobKind> = {
-	keyframes: 'keyframes',
 	poster: 'poster',
 	sprite: 'sprite',
 	peaks: 'peaks',
 	'proxy-720': 'proxy',
 	'proxy-540': 'proxy',
 	'playback-audio': 'playback-audio',
+	scrub: 'scrub',
 };
 const SLOTS: Record<DerivativeKind, number> = {
-	keyframes: 1,
 	poster: 1,
 	sprite: 1,
 	peaks: 1,
 	'proxy-720': 4,
 	'proxy-540': 4,
 	'playback-audio': 1,
+	scrub: 1,
 };
 const TITLES: Record<DerivativeKind, string> = {
-	keyframes: 'Keyframe index',
 	poster: 'Poster frame',
 	sprite: 'Thumbnails',
 	peaks: 'Waveform',
 	'proxy-720': 'Proxy 720p',
 	'proxy-540': 'Proxy 540p',
 	'playback-audio': 'Playback audio',
+	scrub: 'Scrubbing copy',
 };
 
 /** What `alphaProxy` needs from a media record. */
@@ -113,6 +115,8 @@ function paramsFor(kind: DerivativeKind, proxyEncoder?: string | null, alpha = f
 			return { height: 540, gop: 15, crf: 26, ...enc };
 		case 'playback-audio':
 			return { codec: PLAYBACK_AUDIO_CODEC, format: 'wav' };
+		case 'scrub':
+			return SCRUB_PARAMS;
 		default:
 			return {};
 	}
@@ -129,7 +133,7 @@ function paramsHash(kind: DerivativeKind, proxyEncoder?: string | null, alpha = 
 const PLAYBACK_AUDIO_CODEC = 'pcm_f32le';
 
 type KindSource = Pick<MediaRecord, 'kind' | 'hasAudio' | 'container' | 'probe'> &
-	Partial<Pick<MediaRecord, 'vector' | 'lottie'>>;
+	Partial<Pick<MediaRecord, 'vector' | 'lottie' | 'browserPlayable'>>;
 
 /** Which derivative kinds make sense for a media record. */
 function applicableKinds(r: KindSource): DerivativeKind[] {
@@ -140,12 +144,12 @@ function applicableKinds(r: KindSource): DerivativeKind[] {
 	switch (r.kind) {
 		case 'video':
 			return [
-				'keyframes',
 				'poster',
 				'sprite',
 				...(r.hasAudio ? (['peaks'] as const) : []),
 				'proxy-720',
 				'proxy-540',
+				...(r.browserPlayable !== 'no' && !r.probe.hasAlpha ? (['scrub'] as const) : []),
 				...playback,
 			];
 		case 'animated-image':
@@ -163,7 +167,6 @@ function applicableKinds(r: KindSource): DerivativeKind[] {
 function autoKinds(r: KindSource & Pick<MediaRecord, 'browserPlayable'>): DerivativeKind[] {
 	if (r.kind !== 'video') return applicableKinds(r);
 	return [
-		'keyframes',
 		'poster',
 		...(r.hasAudio ? (['peaks'] as const) : []),
 		...(needsPlaybackAudio(r) ? (['playback-audio'] as const) : []),
@@ -186,10 +189,10 @@ export class DerivativeService {
 		},
 	) {}
 
-	/** Registers the job runners for keyframes/poster/sprite/peaks/proxy/playback audio. */
+	/** Registers the job runners for poster/sprite/peaks/proxy/playback audio. */
 	registerRunners(): void {
 		const runner = (ctx: JobContext) => this.run(ctx);
-		for (const k of ['keyframes', 'poster', 'sprite', 'peaks', 'proxy', 'playback-audio'] as const)
+		for (const k of ['poster', 'sprite', 'peaks', 'proxy', 'playback-audio', 'scrub'] as const)
 			this.deps.queue.registerRunner(k, runner);
 	}
 
@@ -217,8 +220,6 @@ export class DerivativeService {
 		const hash = this.hashOf(kind, alpha);
 		const base = join(this.deps.cacheDir, fingerprintHex(fingerprint));
 		switch (kind) {
-			case 'keyframes':
-				return { main: join(base, `keyframes-${hash}.json`), dir: null, hash };
 			case 'poster':
 				return { main: join(base, `poster-${hash}.jpg`), dir: null, hash };
 			case 'sprite':
@@ -241,8 +242,6 @@ export class DerivativeService {
 		const h = this.hashOf(kind, this.alphaProxy(this.deps.registry.get(mediaKey)));
 		const k = encodeURIComponent(mediaKey);
 		switch (kind) {
-			case 'keyframes':
-				return `/media/${k}/keyframes.json?v=${h}`;
 			case 'poster':
 				return `/media/${k}/poster.jpg?v=${h}`;
 			case 'sprite':
@@ -255,6 +254,8 @@ export class DerivativeService {
 				return `/media/${k}/proxy/540?v=${h}`;
 			case 'playback-audio':
 				return `/media/${k}/playback-audio.json?v=${h}`;
+			case 'scrub':
+				return `/media/${k}/scrub?v=${h}`;
 		}
 	}
 
@@ -305,7 +306,9 @@ export class DerivativeService {
 			// The playback audio is interactive: until it exists a preview of the media is silent.
 			const priority =
 				opts.priority ??
-				(kind === 'sprite' || kind.startsWith('proxy-') ? ('background' as const) : ('interactive' as const));
+				(kind === 'sprite' || kind === 'scrub' || kind.startsWith('proxy-')
+					? ('background' as const)
+					: ('interactive' as const));
 			jobs.push(
 				this.deps.queue.submit({
 					kind: JOB_KIND[kind],
@@ -336,6 +339,59 @@ export class DerivativeService {
 		return missing.length ? this.request(r, missing, projectId ? { projectId } : {}) : [];
 	}
 
+	private readonly scrubless = new Set<string>();
+
+	/**
+	 * Starts the next scrubbing copy some of these media lack: one at a time, never beyond `budget` bytes of them. The
+	 * client asks again when it is idle.
+	 */
+	async nextScrub(
+		keys: readonly string[],
+		budget: number | null,
+	): Promise<{ state: 'working' | 'done' | 'full' | 'unavailable'; jobs: EngineJob[] }> {
+		const { queue, registry, ff, cacheDir } = this.deps;
+		if (!scrubEncoder(this.deps.encoders)) return { state: 'unavailable', jobs: [] };
+		const active = queue.list({ active: true }).filter((j) => j.dedupeKey?.startsWith('scrub:'));
+		if (active.length) return { state: 'working', jobs: active };
+		for (const key of keys) {
+			const r = registry.get(key);
+			if (!r || this.scrubless.has(r.fingerprint) || this.failures.has(this.dedupeKey(r, 'scrub'))) continue;
+			if (await this.isReady(r, 'scrub')) continue;
+			const src = await registry.resolvePath(key);
+			if (!src) continue;
+			if (!(await needsScrubCopy(ff, r, src).catch(() => false))) {
+				this.scrubless.add(r.fingerprint);
+				continue;
+			}
+			if (budget !== null && (await scrubBytes(cacheDir)) >= budget) return { state: 'full', jobs: [] };
+			return { state: 'working', jobs: this.request(r, ['scrub']) };
+		}
+		return { state: 'done', jobs: [] };
+	}
+
+	private async scrub(ctx: JobContext, r: MediaRecord, src: string, p: ArtifactPaths): Promise<void> {
+		const tmp = this.tmpName(p.main);
+		ctx.addPartial(tmp);
+		const { ff, encoders } = this.deps;
+		const tries = await scrubArgs(ff, encoders, r, src, tmp);
+		if (!tries.length) throw new JobError('ENCODER_UNAVAILABLE', 'No hardware video encoder', false);
+		const dur = r.durationSec ?? 0;
+		for (const [i, args] of tries.entries()) {
+			try {
+				await ff.run(args, {
+					signal: ctx.signal,
+					onSpawn: ctx.trackChild,
+					nice: 19,
+					onProgress: (pr) => dur > 0 && ctx.progress(pr.outTimeUs / 1e6 / dur),
+				});
+				break;
+			} catch (e) {
+				if (ctx.signal.aborted || i === tries.length - 1) throw e;
+			}
+		}
+		await rename(tmp, p.main);
+	}
+
 	/** IN-011 follow-up jobs after registration. */
 	autoQueue(r: MediaRecord, projectId?: string): EngineJob[] {
 		return this.request(r, autoKinds(r), { ...(projectId ? { projectId } : {}) });
@@ -347,15 +403,13 @@ export class DerivativeService {
 		if (!r) throw new JobError('ASSET_NOT_FOUND', `Unknown media ${input.mediaKey}`, false);
 		const p = this.paths(r.fingerprint, input.kind, r);
 		const dk = this.dedupeKey(r, input.kind);
+		let made: string | null = null;
 		if (!(await exists(p.main))) {
 			const src = await this.deps.registry.resolvePath(r.mediaKey);
 			if (!src) throw new JobError('ASSET_NOT_FOUND', `Media ${r.originalName} is offline`, true);
 			await mkdir(dirname(p.main), { recursive: true });
 			try {
 				switch (input.kind) {
-					case 'keyframes':
-						await this.keyframes(ctx, src, p);
-						break;
 					case 'poster':
 						await this.poster(ctx, r, src, p);
 						break;
@@ -372,7 +426,11 @@ export class DerivativeService {
 					case 'playback-audio':
 						await this.playbackAudio(ctx, r, src, p);
 						break;
+					case 'scrub':
+						await this.scrub(ctx, r, src, p);
+						break;
 				}
+				made = src;
 			} catch (e) {
 				if (!ctx.signal.aborted) this.failures.set(dk, (e as Error).message.slice(0, 500));
 				throw e;
@@ -381,29 +439,22 @@ export class DerivativeService {
 		this.failures.delete(dk);
 		const url = this.url(r.mediaKey, input.kind);
 		this.deps.broadcaster.publish('derivative.ready', { mediaKey: r.mediaKey, kind: input.kind, url });
+		if (input.kind === 'peaks' && made) {
+			// (the waveform is shown already; the first export then finds the audio decoded)
+			const streams = r.probe.streams.filter((s): s is AudioStream => s.type === 'audio');
+			await fillPcm(
+				this.deps.ff,
+				{ path: made, container: r.container },
+				streams,
+				r.durationSec ?? 0,
+				ctx.signal,
+			);
+		}
 		return { mediaKey: r.mediaKey, kind: input.kind, url };
 	}
 
 	private tmpName(file: string): string {
 		return `${file}.${Date.now().toString(36)}.partial${file.slice(file.lastIndexOf('.'))}`;
-	}
-
-	private async keyframes(ctx: JobContext, src: string, p: ArtifactPaths): Promise<void> {
-		const opts = { signal: ctx.signal, onSpawn: ctx.trackChild };
-		const index = await videoIndex(this.deps.ff, src, opts);
-		const times = index ? keyframeTimes(index) : await this.decodedKeyframes(src, opts);
-		await atomicWriteJson(p.main, { version: 1, times });
-	}
-
-	/** Keyframe times of a file whose packets carry none: from the decoded keyframes. */
-	private async decodedKeyframes(src: string, opts: SpawnOptions): Promise<number[]> {
-		const args = ['-select_streams', 'v:0', '-skip_frame', 'nokey', '-show_entries', 'frame=pts_time'];
-		const text = await this.deps.ff.probeText([...args, '-of', 'csv=p=0', src], opts);
-		return text
-			.split('\n')
-			.map((l) => Number.parseFloat(l.trim().split(',')[0] ?? ''))
-			.filter((t) => Number.isFinite(t))
-			.sort((a, b) => a - b);
 	}
 
 	private async poster(ctx: JobContext, r: MediaRecord, src: string, p: ArtifactPaths): Promise<void> {

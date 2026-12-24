@@ -565,6 +565,11 @@ export function toTrackingPx(values: number[], sx: number, sy: number): number[]
 	return values.map((v, i) => (v + 0.5) / (i % 2 === 0 ? sx : sy) - 0.5);
 }
 
+/** How far hold-out regions grow: ~4 px at 1080p, the occluder's motion-blurred edge. */
+export function holdoutGrow(width: number): number {
+	return Math.max(2, Math.round(width / 480));
+}
+
 /** Tracking px → media px. */
 export function toMediaPx(values: number[], sx: number, sy: number): number[] {
 	return values.map((v, i) => (v + 0.5) * (i % 2 === 0 ? sx : sy) - 0.5);

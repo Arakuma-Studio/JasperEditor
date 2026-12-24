@@ -132,6 +132,9 @@ describe('the last report on a real engine', { timeout: 600_000 }, () => {
 		// a check (stored as the editor does)
 		const r = await post('/api/sound-design/check', { projectId, store: true }, EDITOR_H);
 		expect(r.statusCode, r.body).toBe(202);
+		// asked for again while it is queued or running: the same job, not a second render of the whole mix
+		const again = await post('/api/sound-design/check', { projectId, store: true }, EDITOR_H);
+		expect((again.json() as EngineJob).id).toBe((r.json() as EngineJob).id);
 		const job = await coreServices(app).queue.wait((r.json() as EngineJob).id);
 		expect(job.state, JSON.stringify(job.error)).toBe('succeeded');
 		const result = SoundCheckResultSchema.parse(job.result);

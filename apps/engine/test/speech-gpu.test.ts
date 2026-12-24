@@ -8,6 +8,7 @@ import {
 	DML_REASON,
 	deviceLabel,
 	estimateRtf,
+	gpuBatch,
 	gpuCandidates,
 	type ProviderStatus,
 	planDevices,
@@ -50,7 +51,8 @@ describe('provider policy (SG-001, SG-002, SG-005, SG-021)', () => {
 		expect(planDevices({ ...base, order: [...base.order], request: 'auto', beamSize: 1 })).toEqual({
 			encoder: 'cuda',
 			decoder: 'cpu',
-			calibrate: 'cuda',
+			// the cache of a CUDA decoder leaves the GPU at every step; WebGPU's does not
+			calibrate: 'webgpu',
 			unavailableReason: null,
 		});
 		// beam search: no GPU decoder candidate
@@ -59,7 +61,7 @@ describe('provider policy (SG-001, SG-002, SG-005, SG-021)', () => {
 			decoder: 'cpu',
 			calibrate: null,
 		});
-		const calibrated = [{ modelId: 'm', provider: 'cuda' as const, decoder: 'cuda' as const }];
+		const calibrated = [{ modelId: 'm', provider: 'webgpu' as const, decoder: 'webgpu' as const }];
 		expect(
 			planDevices({
 				...base,
@@ -68,7 +70,23 @@ describe('provider policy (SG-001, SG-002, SG-005, SG-021)', () => {
 				beamSize: 1,
 				calibrations: calibrated,
 			}),
-		).toMatchObject({ encoder: 'cuda', decoder: 'cuda', calibrate: null });
+		).toMatchObject({ encoder: 'cuda', decoder: 'webgpu', calibrate: null });
+		// Parakeet: on the GPU only with its half-precision weights
+		const parakeet = {
+			...base,
+			order: [...base.order],
+			request: 'auto',
+			beamSize: 1,
+			engine: 'parakeet',
+		} as const;
+		expect(planDevices(parakeet)).toMatchObject({ encoder: 'cpu', decoder: 'cpu', calibrate: null });
+		expect(planDevices({ ...parakeet, gpuWeights: true })).toMatchObject({
+			encoder: 'cuda',
+			decoder: 'cuda',
+		});
+		// fewer spans side by side on a card in use, none on a full one
+		const turbo = { encoderMb: 1215, decoderMb: 330 };
+		expect([null, 9000, 5400, 4000].map((free) => gpuBatch(turbo, free))).toEqual([8, 8, 4, 0]);
 		expect(planDevices({ ...base, order: [...base.order], request: 'cpu', beamSize: 1 })).toMatchObject({
 			encoder: 'cpu',
 			decoder: 'cpu',
@@ -167,7 +185,9 @@ describe('provider policy (SG-001, SG-002, SG-005, SG-021)', () => {
 		expect(deviceLabel({ encoder: 'cuda', decoder: 'cpu' }, 'RTX 3060')).toBe(
 			'RTX 3060 (CUDA) encoder · CPU decoder',
 		);
-		expect(deviceLabel({ encoder: 'cuda', decoder: 'cuda' }, 'RTX 3060')).toBe('RTX 3060 (CUDA)');
+		expect(deviceLabel({ encoder: 'cuda', decoder: 'webgpu', halfPrecision: true }, 'RTX 3060')).toBe(
+			'RTX 3060 (CUDA + WebGPU, half precision)',
+		);
 		expect(deviceLabel({ encoder: 'cpu', decoder: 'cpu' }, null)).toBe('CPU');
 	});
 
@@ -203,38 +223,36 @@ describe('sessions on a fake binding (SG-003, SG-004, fp16)', () => {
 		expect(f.sessions.map((x) => x.provider)).toEqual(['cpu']);
 	});
 
-	it('WebGPU device-resident decoding: cache outputs stay on the GPU, cached steps on a second session, other passes on the CPU', async () => {
+	it('WebGPU device-resident decoding: cache outputs stay on the GPU, each set of them on a session of its own', async () => {
 		const f = fakeOrt();
-		const plain = await createPartSession(f.ort, '/m/decoder_model_merged.onnx', {
-			provider: 'cpu',
-			threads: 2,
-		});
 		const s = await createPartSession(f.ort, '/m/decoder_model_merged.onnx', {
 			provider: 'webgpu',
 			threads: 2,
 			deviceResident: true,
-			plain,
 		});
 		expect(s.deviceResident).toBe(true);
-		// plain (cpu) + released probe + full + steps
-		const gpu = f.sessions.filter((x) => x.provider === 'webgpu');
-		expect(gpu).toHaveLength(3);
-		expect(gpu[0]!.released).toBe(true);
-		const [full, steps] = [gpu[1]!, gpu[2]!];
-		expect(full.location?.['present.0.decoder.key']).toBe('gpu-buffer');
-		expect(full.location?.logits).toBe('cpu');
-		expect(full.location?.['cross_attentions.0']).toBe('cpu');
 		const T = (f.ort as unknown as { Tensor: new (...a: unknown[]) => unknown }).Tensor;
 		const feeds = (cache: boolean) => ({
 			input_ids: new T('int64', BigInt64Array.from([1n]), [1, 1]) as never,
 			use_cache_branch: new T('bool', Uint8Array.from([cache ? 1 : 0]), [1]) as never,
 		});
-		await s.run(feeds(false), ['logits', 'present.0.decoder.key']);
+		await s.run(feeds(false), ['present.0.decoder.key']);
+		await s.run(feeds(true), ['logits', 'present.0.decoder.key']);
 		await s.run(feeds(true), ['logits', 'present.0.decoder.key']);
 		await s.run(feeds(false), ['logits', 'cross_attentions.0']);
-		expect(full.runs).toHaveLength(1);
-		expect(steps.runs).toEqual([{ cached: true, fetches: ['logits', 'present.0.decoder.key'] }]);
-		expect(f.sessions[0]!.runs).toHaveLength(1); // the alignment pass went to the CPU decoder
+		const [plain, prompt, steps, ...others] = f.sessions;
+		expect(others).toEqual([]);
+		expect(plain!.location).toBeUndefined();
+		expect(plain!.runs).toEqual([{ cached: false, fetches: ['logits', 'cross_attentions.0'] }]);
+		expect(prompt!.runs).toHaveLength(1);
+		expect(steps!.runs).toHaveLength(2);
+		expect(steps!.location).toMatchObject({
+			'present.0.decoder.key': 'gpu-buffer',
+			logits: 'cpu',
+			'cross_attentions.0': 'cpu',
+		});
+		await s.release();
+		expect(f.sessions.every((x) => x.released)).toBe(true);
 	});
 
 	it('greedy recognition with a device-resident decoder disposes the replaced cache tensors', async () => {
@@ -444,6 +462,32 @@ describe('jobs on a fake binding (SG-002, SG-003, SG-011)', () => {
 				{ ort: f.ort, audio: noiseAudio(3, (t) => t % 1 < 0.6) },
 			),
 		).rejects.toThrow('device lost');
+	});
+
+	it('a GPU without room is left to the engine to plan again when it asks for it', async () => {
+		for (const part of ['load', 'run'] as const) {
+			const full = (_: string, p: string) => (p === 'cuda' ? 'Failed to allocate memory' : null);
+			const devices: string[] = [];
+			const f = fakeOrt(part === 'load' ? { createError: full } : { runError: full });
+			await expect(
+				runSpeechJob(
+					{
+						modelDir: fakeModelDir(),
+						modelId: 'fake',
+						input: { f32: '' },
+						language: 'en',
+						device: { encoder: 'cuda', decoder: 'cpu' },
+						planAgain: true,
+					},
+					{
+						ort: f.ort,
+						audio: noiseAudio(3, (t) => t % 1 < 0.6),
+						onDevice: (d) => devices.push(d.encoder),
+					},
+				),
+			).rejects.toMatchObject({ code: 'SPEECH_GPU_FULL' });
+			expect(devices).not.toContain('cpu');
+		}
 	});
 
 	it('a CPU failure is not retried', async () => {

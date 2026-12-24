@@ -157,6 +157,7 @@ export function SpeechPreferencesPage() {
 		} else await save({ nvidiaGpu: true });
 		await reprobe();
 		reload();
+		for (const { half } of halves(models)) await download(half);
 	};
 
 	const removeCuda = async () => {
@@ -175,6 +176,13 @@ export function SpeechPreferencesPage() {
 		await reprobe();
 		reload();
 	};
+
+	/** Downloaded models whose half-precision weights, which the GPU needs or runs faster, are not. */
+	const halves = (list: readonly SpeechModel[] | null) =>
+		(list ?? []).flatMap((m) => {
+			const half = m.installed && list?.find((x) => x.id === m.gpuModel);
+			return half && !half.installed ? [{ of: m, half }] : [];
+		});
 
 	const gpuProviders = (probe?.providers ?? []).filter((p) => p.id !== 'cpu');
 	const usable = gpuProviders.filter((p) => p.available);
@@ -262,10 +270,10 @@ export function SpeechPreferencesPage() {
 							))}
 						</ul>
 						<p className="text-pr-dim">
-							These settings are for Whisper models; Parakeet runs on the CPU and has one accuracy. Standard
-							decodes greedily (with temperature fallback); Best searches 5 beams and is about 1.3–3× slower.
-							With the GPU, the encoder runs there and the decoder on the CPU unless a short measurement shows
-							the GPU faster.
+							Parakeet has one accuracy and uses the GPU once its half-precision weights are downloaded.
+							Standard decodes greedily (with temperature fallback); Best searches 5 beams and is about 1.3–3×
+							slower, more with the GPU, where only Standard decodes several pieces at once. Whisper's decoder
+							stays on the CPU with Best, or when a short measurement shows the CPU faster.
 						</p>
 					</div>
 				) : !probeError ? (
@@ -306,6 +314,21 @@ export function SpeechPreferencesPage() {
 								: `missing ${cuda.runtime.missing.join(', ')}`}
 						</p>
 						{cuda.guidance ? <p className="text-pr-warning">{cuda.guidance}</p> : null}
+						{settings?.nvidiaGpu
+							? halves(models).map(({ of, half }) => (
+									<p key={half.id} data-testid={`speech-half-${half.id}`}>
+										{of.engine === 'parakeet'
+											? `${of.name} runs on the CPU until its half-precision weights are downloaded`
+											: `${of.name} is faster with its half-precision weights`}{' '}
+										({formatBytes(half.missingBytes)}){' '}
+										{busy[half.id] ?? (
+											<Button variant="quiet" onClick={() => void download(half)}>
+												Download
+											</Button>
+										)}
+									</p>
+								))
+							: null}
 					</div>
 				</PrefGroup>
 			) : null}

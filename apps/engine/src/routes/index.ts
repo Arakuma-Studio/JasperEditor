@@ -12,6 +12,7 @@ import captionRoutes from './captions.ts';
 import cleanupRoutes from './cleanup.ts';
 import colorRoutes from './color.ts';
 import deliveryRoutes from './delivery.ts';
+import documentsRoutes from './documents.ts';
 import effectPresetRoutes from './effect-presets.ts';
 import eventsRoutes from './events.ts';
 import exportsRoutes from './exports.ts';
@@ -33,6 +34,7 @@ import processingRoutes from './processing.ts';
 import projectsRoutes from './projects.ts';
 import proposalRoutes from './proposals.ts';
 import rangeViewRoutes from './range-view.ts';
+import rasterRoutes from './raster.ts';
 import remoteAssetRoutes from './remote-assets.ts';
 import rotoRoutes from './roto.ts';
 import soundDesignRoutes from './sound-design.ts';
@@ -56,6 +58,7 @@ const ROUTE_PLUGINS = [
 	mediaRoutes,
 	uploadsRoutes,
 	jobsRoutes,
+	documentsRoutes,
 	exportsRoutes,
 	stillsRoutes,
 	titleLookRoutes,
@@ -77,6 +80,7 @@ const ROUTE_PLUGINS = [
 	// Retime sources feed layer baking and tracking in extension order.
 	timeRoutes,
 	layerBakeRoutes,
+	rasterRoutes,
 	trackingRoutes,
 	animeRoutes,
 	syncRoutes,

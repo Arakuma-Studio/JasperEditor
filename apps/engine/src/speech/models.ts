@@ -246,6 +246,21 @@ export class SpeechModelStore {
 		return null;
 	}
 
+	/** The same model in half precision, which a GPU runs instead of `e`'s weights once it is downloaded. */
+	halfOf(e: SpeechCatalogEntry): SpeechCatalogEntry | null {
+		if (e.precision === 'fp16') return null;
+		return (
+			this.entries.find(
+				(x) =>
+					x.precision === 'fp16' &&
+					x.engine === e.engine &&
+					x.revision === e.revision &&
+					x.parameters === e.parameters &&
+					x.multilingual === e.multilingual,
+			) ?? null
+		);
+	}
+
 	dirOf(e: Pick<SpeechCatalogEntry, 'id'>): string {
 		return join(this.modelsDir, e.id);
 	}
@@ -282,6 +297,7 @@ export class SpeechModelStore {
 		return Promise.all(
 			this.entries.map(async (e) => {
 				const installed = await this.installed(e);
+				const half = this.halfOf(e);
 				return {
 					id: e.id,
 					name: e.name,
@@ -302,6 +318,7 @@ export class SpeechModelStore {
 					...(e.languages ? { languageCodes: e.languages } : {}),
 					engine: e.engine ?? 'whisper',
 					recommended: rec !== null && e.id === rec,
+					...(half ? { gpuModel: half.id } : {}),
 				};
 			}),
 		);

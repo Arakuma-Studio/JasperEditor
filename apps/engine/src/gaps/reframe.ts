@@ -14,6 +14,7 @@ import type { RotoService } from '../roto/service.ts';
 import { HttpError } from '../tools/reply.ts';
 import type { CoreServices } from '../tools/services.ts';
 import { readFrames } from '../tracking/decode.ts';
+import { nativeTracker, runNativeTracker } from '../tracking/native.ts';
 
 export type ReframeRequest = {
 	projectId?: string;
@@ -41,6 +42,9 @@ type Input = {
 	display: { width: number; height: number };
 	fps: { num: number; den: number };
 };
+
+/** x, y (0…1 of the picture) and confidence. */
+type Subject = [number, number, number];
 
 const W_MAX = 256;
 const FACE_EVERY = 3;
@@ -168,7 +172,7 @@ function saliency(
 }
 
 /** Weighted centroid of the top `share` of a map, and how concentrated it is (confidence). */
-export function topCentroid(map: Float32Array, w: number, h: number, share = 0.15): [number, number, number] {
+function topCentroid(map: Float32Array, w: number, h: number, share = 0.15): Subject {
 	const sorted = Float32Array.from(map).sort();
 	const thr = sorted[Math.floor(sorted.length * (1 - share))] ?? 0;
 	let sx = 0;
@@ -253,44 +257,70 @@ export class ReframeService {
 		} as unknown as JobContext);
 	}
 
+	/**
+	 * The subject of every frame FFmpeg writes with `args`, and the pixels of each `keep`-th frame (0: of none).
+	 * jasper-track finds them outside the engine process; without it they are found here.
+	 */
+	private async subjects(
+		args: string[],
+		o: { width: number; height: number; count: number; keep: number },
+		ctx: JobContext,
+		onFrame: (subject: Subject, rgb: Uint8Array | null) => void,
+	): Promise<void> {
+		const { width, height, count, keep } = o;
+		const native = await nativeTracker();
+		if (native) {
+			const { bin: ffmpeg, args: full } = this.core.ffmpeg.rawCommand(args);
+			await runNativeTracker<{ subject: Subject; rgb?: string }>(
+				native,
+				{ job: 'subject', ffmpeg, span: { first: 0, count, args: full }, width, height, keep },
+				ctx,
+				(f) => onFrame(f.subject, f.rgb ? new Uint8Array(Buffer.from(f.rgb, 'base64')) : null),
+			);
+			return;
+		}
+		const child = this.core.ffmpeg.spawnRaw(args, {
+			signal: ctx.signal,
+			onSpawn: (c) => ctx.trackChild(c),
+		});
+		let prev: Float32Array | null = null;
+		let n = 0;
+		for await (const rgb of readFrames(child, width * height * 3, ctx.signal)) {
+			const s = saliency(rgb, width, height, prev);
+			prev = s.luma;
+			onFrame(topCentroid(s.map, width, height), keep && n % keep === 0 ? rgb : null);
+			n++;
+		}
+	}
+
 	private async run(ctx: JobContext): Promise<ReframeResult> {
 		const { request: r, file, display, fps } = ctx.input as Input;
 		const size = sizeFor(display);
 		const seek = r.startFrame > 0 ? ['-ss', (((r.startFrame - 0.5) * fps.den) / fps.num).toFixed(6)] : [];
-		const child = this.core.ffmpeg.spawnRaw(
-			[
-				...seek,
-				'-i',
-				file,
-				...['-map', '0:v:0', '-an', '-sn', '-dn'],
-				...['-vf', `scale=${size.width}:${size.height}:flags=area,format=rgb24`, '-fps_mode', 'passthrough'],
-				...['-frames:v', String(r.frameCount), '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
-			],
-			{ signal: ctx.signal, onSpawn: (c) => ctx.trackChild(c) },
-		);
 		const roto = r.faces === false ? undefined : this.roto();
 		// Faces are looked for on every FACE_EVERY-th frame (and at most ~600 of them): only those frames are kept.
 		const every = Math.max(FACE_EVERY, Math.ceil(r.frameCount / 600));
 		const faceFrames = new Map<number, Uint8Array>();
-		let count = 0;
-		const sal: [number, number, number][] = [];
-		let prev: Float32Array | null = null;
-		try {
-			for await (const buf of readFrames(child, size.width * size.height * 3, ctx.signal)) {
-				const f = new Uint8Array(buf);
-				if (roto && count % every === 0) faceFrames.set(count, f);
-				count++;
-				const s = saliency(f, size.width, size.height, prev);
-				prev = s.luma;
-				sal.push(topCentroid(s.map, size.width, size.height));
-				ctx.progress(Math.min(0.8, (0.8 * count) / r.frameCount), {
-					stage: `Analyzing ${count}/${r.frameCount}`,
-				});
-			}
-		} catch (e) {
+		const sal: Subject[] = [];
+		const args = [
+			...seek,
+			'-i',
+			file,
+			...['-map', '0:v:0', '-an', '-sn', '-dn'],
+			...['-vf', `scale=${size.width}:${size.height}:flags=area,format=rgb24`, '-fps_mode', 'passthrough'],
+			...['-frames:v', String(r.frameCount), '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
+		];
+		await this.subjects(args, { ...size, count: r.frameCount, keep: roto ? every : 0 }, ctx, (s, rgb) => {
+			if (rgb) faceFrames.set(sal.length, rgb);
+			sal.push(s);
+			ctx.progress(Math.min(0.8, (0.8 * sal.length) / r.frameCount), {
+				stage: `Analyzing ${sal.length}/${r.frameCount}`,
+			});
+		}).catch((e) => {
 			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Auto Reframe cancelled');
 			throw e;
-		}
+		});
+		const count = sal.length;
 		if (!count) throw new JobError('REFRAME_FAILED', 'No frame could be decoded', false);
 		// The first frame has no motion cue: take the second frame's subject when it is clearer.
 		if (sal.length > 1 && sal[1]![2] > sal[0]![2]) sal[0] = sal[1]!;

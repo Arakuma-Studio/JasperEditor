@@ -50,7 +50,7 @@
         "sv",
         "uk"
       ],
-      "description": "Fastest, and as accurate as Whisper large-v3 turbo. 25 European languages, also mixed in one recording; does not translate or use the glossary. Runs on the CPU.",
+      "description": "Fastest, and as accurate as Whisper large-v3 turbo. 25 European languages, also mixed in one recording; does not translate or use the glossary. Runs on the CPU, and on an NVIDIA GPU with its half-precision weights.",
       "license": "CC-BY-4.0",
       "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
       "attribution": "NVIDIA Parakeet TDT 0.6B v3 (NVIDIA, CC BY 4.0); converted to ONNX and quantized to int8 by Ilya Stupakov",
@@ -83,6 +83,77 @@
           "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/2b137ccbd5ba5421c1e1391a227af0ab94a9beb5/decoder_joint-model.int8.onnx",
           "sha256": "d72f8bc415771d70a03ce0bc5cb4d585ea1affb38d6c8177b44552915e5863b6",
           "sizeBytes": 23543873
+        }
+      ]
+    },
+    {
+      "id": "parakeet-tdt-0.6b-v3-fp16",
+      "name": "Parakeet TDT 0.6B v3 (GPU, half precision)",
+      "engine": "parakeet",
+      "parameters": 600,
+      "multilingual": true,
+      "languages": [
+        "bg",
+        "cs",
+        "da",
+        "de",
+        "el",
+        "en",
+        "es",
+        "et",
+        "fi",
+        "fr",
+        "hr",
+        "hu",
+        "it",
+        "lt",
+        "lv",
+        "mt",
+        "nl",
+        "pl",
+        "pt",
+        "ro",
+        "ru",
+        "sk",
+        "sl",
+        "sv",
+        "uk"
+      ],
+      "description": "The half-precision weights Parakeet runs on an NVIDIA GPU with: once downloaded, Parakeet uses them by itself when the GPU is on, and its other weights on the CPU.",
+      "license": "CC-BY-4.0",
+      "licenseUrl": "https://creativecommons.org/licenses/by/4.0/",
+      "attribution": "NVIDIA Parakeet TDT 0.6B v3 (NVIDIA, CC BY 4.0); converted to ONNX in half precision by Ilya Stupakov",
+      "sourceUrl": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/tree/2b137ccbd5ba5421c1e1391a227af0ab94a9beb5",
+      "upstreamUrl": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+      "revision": "2b137ccbd5ba5421c1e1391a227af0ab94a9beb5",
+      "precision": "fp16",
+      "encoderFile": "encoder-model.fp16.onnx",
+      "decoderFile": "decoder_joint-model.fp16.onnx",
+      "gpuOnly": true,
+      "files": [
+        {
+          "path": "vocab.txt",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/2b137ccbd5ba5421c1e1391a227af0ab94a9beb5/vocab.txt",
+          "sha256": "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+          "sizeBytes": 93939
+        },
+        {
+          "path": "nemo128.onnx",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/2b137ccbd5ba5421c1e1391a227af0ab94a9beb5/nemo128.onnx",
+          "sha256": "52a876971ab68a567d3654ae5790234601146ca2808381204e00fdc5b99a3c07",
+          "sizeBytes": 138778
+        },
+        {
+          "path": "encoder-model.fp16.onnx",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/2b137ccbd5ba5421c1e1391a227af0ab94a9beb5/encoder-model.fp16.onnx",
+          "sha256": "ad144c3745d9f87b6832e8e6cff0dc39f38d6f46e75989cc4c1229e8df235bd9",
+          "sizeBytes": 1393389769
+        },
+        {
+          "path": "decoder_joint-model.fp16.onnx",
+          "url": "https://huggingface.co/istupakov/parakeet-tdt-0.6b-v3-onnx/resolve/2b137ccbd5ba5421c1e1391a227af0ab94a9beb5/decoder_joint-model.fp16.onnx",
+          "sha256": "71908bef686a06e9be1c75479cc9137bd577709ad1384bd197e432c1dc1da583",
+          "sizeBytes": 72520894
         }
       ]
     },

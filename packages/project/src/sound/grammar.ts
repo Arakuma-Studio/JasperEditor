@@ -290,21 +290,22 @@ export const MUSIC_CUT_CONFIDENCE_FACTOR = 0.5;
 export const MUSIC_CARRIES_CUT_REASON = 'music carries the cut';
 
 /**
- * Whether music plays at `frame`: an enabled audio clip of Essential Sound (or Auto Tag) type music covering it, on an
- * audio track that is not muted. Pure; false on damaged data.
+ * Where music plays, `[start, end)` frames: the enabled audio clips of Essential Sound (or Auto Tag) type music on audio
+ * tracks that are not muted. Pure; none on damaged data.
  */
-export function musicPlaysAt(seq: Sequence, frame: number): boolean {
+export function musicSpans(seq: Sequence): [number, number][] {
+	const out: [number, number][] = [];
 	try {
 		const muted = new Set((seq.audioTracks ?? []).filter((t) => t?.mute === true).map((t) => t.id));
 		for (const c of Object.values(seq.clips ?? {})) {
 			if (c?.kind !== 'audio' || c.enabled === false || muted.has(c.trackId)) continue;
-			if (!(c.start <= frame && frame < c.start + c.duration)) continue;
-			if (readEssentialSound((c as { essential?: unknown }).essential)?.type === 'music') return true;
+			if (readEssentialSound((c as { essential?: unknown }).essential)?.type === 'music')
+				out.push([c.start, c.start + c.duration]);
 		}
 	} catch {
-		return false;
+		return [];
 	}
-	return false;
+	return out;
 }
 
 // ---------------------------------------------------------------------------------------------------------------

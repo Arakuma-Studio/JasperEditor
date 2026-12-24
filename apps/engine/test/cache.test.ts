@@ -1,5 +1,14 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import {
+	existsSync,
+	mkdirSync,
+	readdirSync,
+	readFileSync,
+	rmSync,
+	truncateSync,
+	utimesSync,
+	writeFileSync,
+} from 'node:fs';
 import { rename, watch as watchDirectory } from 'node:fs/promises';
 import { basename, join } from 'node:path';
 import type { CacheGcReport, CacheUsage, MediaStatus } from '@jasper/api';
@@ -57,7 +66,7 @@ function put(path: string, bytes = 1000, ageMs = 30 * DAY): string {
 async function derivativesReady(app: TestApp, key: string): Promise<void> {
 	const status = async () =>
 		(await app.inject({ method: 'GET', url: `/api/media/${key}`, headers: H })).json() as MediaStatus;
-	const kinds = ['poster', 'keyframes', 'sprite', 'peaks'] as const;
+	const kinds = ['poster', 'sprite', 'peaks'] as const;
 	const first = await status();
 	await Promise.all(
 		kinds.map(async (kind) => {
@@ -169,9 +178,11 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 
 	it('reports usage per kind: in use, referenced by saved projects, unused (CA-013)', async () => {
 		fresh();
+		const picture = put(join(app.appdir, 'cache', 'raster', 'ab', `ab${'7'.repeat(30)}.jrp`), 1500);
 		const d = docWithMedia();
 		const pid = saveProject(app.appdir, d);
 		const u = await usage();
+		rmSync(picture);
 		const kind = (k: string) => u.kinds.find((x) => x.kind === k)!;
 		expect(kind('media-cache')).toMatchObject({
 			entries: 3,
@@ -183,6 +194,7 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 		expect(kind('exports')).toMatchObject({ entries: 1, bytes: 6000, maxAgeDays: 7, defaultMaxAgeDays: 7 });
 		expect(kind('stills').maxAgeDays).toBe(1);
 		expect(kind('layers').maxAgeDays).toBe(14);
+		expect(kind('raster')).toMatchObject({ entries: 1, bytes: 1500 });
 		expect(kind('luts').maxAgeDays).toBe(30);
 		expect(u.automaticBudget).toBe(true);
 		expect(u.maxTotalBytes).toBeGreaterThan(0);
@@ -310,6 +322,45 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 		});
 		r = await clean('auto');
 		expect([existsSync(w1), existsSync(w2), existsSync(w3)]).toEqual([false, true, true]);
+		// Encoded export segments have a limit of their own; the entry is the segment's directory.
+		const segment = (n: string, ageDays: number) => {
+			const dir = p('cache', 'export-segments', n.repeat(40));
+			put(join(dir, 'meta.json'), 10, ageDays * DAY);
+			return put(join(dir, 'picture.mp4'), 1000, ageDays * DAY);
+		};
+		const s1 = segment('6', 3);
+		const s2 = segment('7', 1);
+		cache.touch(s1); // copied into an export just now
+		await app.inject({
+			method: 'PUT',
+			url: '/api/cache/settings',
+			headers: JSON_H,
+			payload: {
+				autoClean: false,
+				maxTotalBytes: null,
+				maxAgeDays: null,
+				kinds: { 'export-segments': { maxBytes: 1500 } },
+			},
+		});
+		await clean('auto');
+		expect([existsSync(s1), existsSync(s2)]).toEqual([true, false]);
+		// Decoded audio has a limit of its own (8 GB) without any setting.
+		const pcm = (n: string, ageDays: number) => {
+			const file = put(p('cache', 'audio-pcm', n.repeat(40), '0.f32'), 0);
+			truncateSync(file, 5 * 1024 ** 3);
+			age(file, ageDays * DAY);
+			age(join(file, '..'), ageDays * DAY);
+			return file;
+		};
+		await app.inject({
+			method: 'PUT',
+			url: '/api/cache/settings',
+			headers: JSON_H,
+			payload: { autoClean: false, maxTotalBytes: 1024 ** 4, maxAgeDays: null, kinds: {} },
+		});
+		const [pcm1, pcm2] = [pcm('6', 2), pcm('7', 1)];
+		await clean('auto');
+		expect([existsSync(pcm1), existsSync(pcm2)]).toEqual([false, true]);
 		// A total budget below what saved projects reference: unused entries go first (oldest first), the
 		// referenced ones stay even though the cache is still over budget.
 		const d = docWithMedia(41);
@@ -674,7 +725,7 @@ describe('removed artifacts come back on demand (S04:CA-004)', () => {
 		vi.useFakeTimers({ toFake: ['Date'] });
 		vi.setSystemTime(Date.now() + 10 * 60 * 1000);
 		const r = await cache.clean('all', ['media-cache']);
-		expect(r.removedEntries).toBeGreaterThanOrEqual(4);
+		expect(r.removedEntries).toBeGreaterThanOrEqual(3);
 		const s = await status();
 		expect(['queued', 'running', 'ready']).toContain(s.derivatives.poster!.state);
 		await derivativesReady(app, m.mediaKey);

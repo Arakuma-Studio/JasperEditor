@@ -3,12 +3,12 @@ import { z } from 'zod';
 export const JOB_KINDS = [
 	'upload',
 	'probe',
-	'keyframes',
 	'poster',
 	'sprite',
 	'peaks',
 	'proxy',
 	'playback-audio',
+	'scrub',
 	'analysis',
 	'transcription',
 	'model-download',
@@ -72,6 +72,11 @@ export const JOB_KINDS = [
 	'derive',
 	/** spec 18 AF-VER-001: measures a finished export against the sequence range it rendered (and a delivery target). */
 	'export-verify',
+	/** A piece of the next export, drawn while the editor is idle. */
+	'export-chunk',
+	/** The sound of the next export, and what the next Sound Check measures, made while the editor is idle. */
+	'export-sound',
+	'sound-check-ahead',
 	/** spec 19 TL-112: a frame as a layered, rasterised PSD. */
 	'psd-export',
 	/** spec 19 TL-114: PNG frames with alpha, optionally trimmed to their content. */

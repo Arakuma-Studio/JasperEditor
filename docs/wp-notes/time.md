@@ -193,6 +193,7 @@ The detector ports effectcraft `cuts.rs`.
 - Frame times are the media's real timestamps, so VFR is handled.
 
 The job is `scene-detect`, at `POST /api/scenes/detect` (`?wait=1`). The engine client calls it as `detectScenes`.
+jasper-track measures the frames when it is there ([tracking.md](tracking.md)), with the same scores to the last bit.
 
 **Measured accuracy.**
 

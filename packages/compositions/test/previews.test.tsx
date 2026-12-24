@@ -50,6 +50,13 @@ describe('applyPreviews', () => {
 		expect(c.doc.videoTracks[0]!.clips).toEqual([]);
 	});
 
+	it('unmounts the pictures another renderer draws and keeps their sound', () => {
+		const doc = makeDoc();
+		const a = applyPreviews(doc, undefined, [{ start: 0, end: 60 }]);
+		expect(a.doc.videoTracks[0]!.clips.map((c) => c.start)).toEqual([50]);
+		expect([a.video, a.audio, a.doc.audioClips]).toEqual([[], [], doc.audioClips]);
+	});
+
 	it('audio previews never play over a live clip (no double audio)', () => {
 		const clips = [
 			{ start: 0, duration: 40 },

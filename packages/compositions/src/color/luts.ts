@@ -5,27 +5,17 @@
 import {
 	bakeColorRun,
 	bakeLut,
+	type ColorAsset,
 	type ColorRunEffect,
 	type EffectRegistry,
-	isOcioBundle,
 	type Lut,
 	OcioConfig,
-	parseLutFile,
+	parseColorAsset,
 	type SequenceColorInfo,
 } from '@jasper/project';
 
-/** color-mgmt: colour assets are LUTs or custom OCIO configs (bundles), told apart by their content. */
-type ColorAsset = Lut | OcioConfig;
 type AssetEntry = { lut: ColorAsset | null | undefined; promise: Promise<ColorAsset | null> };
 
-function parseColorAsset(text: string): ColorAsset {
-	if (text.trimStart().startsWith('{')) {
-		const json = JSON.parse(text) as unknown;
-		if (isOcioBundle(json)) return OcioConfig.fromBundle(json);
-		throw new Error('Not a colour asset');
-	}
-	return parseLutFile(text, null);
-}
 const assets = new Map<string, AssetEntry>();
 
 /** Cache identity of a media URL: without query/hash (render URLs carry a signature). */

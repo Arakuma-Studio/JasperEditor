@@ -30,9 +30,9 @@ const CONTAINERS = new Set(['moov', 'trak', 'mdia', 'minf', 'stbl', 'edts', 'din
 /** Sample entry header after the box header: VisualSampleEntry fields (78 bytes). */
 const VISUAL_ENTRY_HEADER = 78;
 
-type Box = { type: string; start: number; size: number; header: number };
+export type Box = { type: string; start: number; size: number; header: number };
 
-function readBoxes(buf: Buffer, start: number, end: number): Box[] {
+export function readBoxes(buf: Buffer, start: number, end: number): Box[] {
 	const out: Box[] = [];
 	let p = start;
 	while (p + 8 <= end) {

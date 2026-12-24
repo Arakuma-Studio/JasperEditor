@@ -14,6 +14,7 @@ import {
 } from '@jasper/project';
 import { z } from 'zod';
 import { RationalSchema } from './common.ts';
+import { EngineJobSchema } from './jobs.ts';
 
 /** Engine-issued media key (`mk_…`), referenced from documents through `engine-store` locators. */
 export const MediaKeySchema = z.string().regex(/^mk_[A-Za-z0-9]{8,}$/, 'engine media key');
@@ -92,15 +93,17 @@ export type MediaRegisterResponse = z.infer<typeof MediaRegisterResponseSchema>;
 /**
  * `playback-audio` (pp-wma-preview): a lossless 32-bit float WAV of every audio stream of a file whose audio the browser
  * cannot decode (`needsPlaybackAudio`, @jasper/project), played by previews instead of the original's audio.
+ * `scrub` (docs/wp-notes/preview-engine.md): a small copy with a keyframe every few pictures, shown while the playhead
+ * is moved until the original's picture is decoded. Made by the GPU when the editor is idle, never by itself.
  */
 export const DERIVATIVE_KINDS = [
-	'keyframes',
 	'poster',
 	'sprite',
 	'peaks',
 	'proxy-720',
 	'proxy-540',
 	'playback-audio',
+	'scrub',
 ] as const;
 export const DerivativeKindSchema = z.enum(DERIVATIVE_KINDS);
 export type DerivativeKind = z.infer<typeof DerivativeKindSchema>;
@@ -150,6 +153,17 @@ export type MediaStatusBatchResponse = z.infer<typeof MediaStatusBatchResponseSc
 
 export const DerivativesRequestSchema = z.object({ kinds: z.array(DerivativeKindSchema).min(1) });
 export type DerivativesRequest = z.infer<typeof DerivativesRequestSchema>;
+
+/** `POST /api/media/scrub-next`: the media of the open project, the most wanted first. */
+export const ScrubNextRequestSchema = z.object({
+	mediaKeys: z.array(z.string().min(1).max(256)).min(1).max(5000),
+});
+/** `done`: none is missing; `full`: the cache's budget for copies is used up; `unavailable`: no video encoder on a GPU. */
+export const ScrubNextResponseSchema = z.object({
+	state: z.enum(['working', 'done', 'full', 'unavailable']),
+	jobs: z.array(EngineJobSchema),
+});
+export type ScrubNextResponse = z.infer<typeof ScrubNextResponseSchema>;
 
 /** Filmstrip sprite index (S04:TH-002). */
 export const SpriteIndexSchema = z.object({

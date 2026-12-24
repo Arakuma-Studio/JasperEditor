@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { type BakePlanner, encodeRange, type FrameRange, planRange } from '@jasper/frame-program';
-import type { Command } from '@jasper/project';
+import type { Command, MediaHandle } from '@jasper/project';
 import { diffImages, formatDiff, Tolerance } from '@jasper/testkit/golden';
 import { type Rgba8, rgba8 } from '@jasper/testkit/image';
 import { ffmpeg, oraclesAvailable } from '@jasper/testkit/oracle';
@@ -46,6 +46,8 @@ const SKIA = Tolerance.BROWSER;
 const JUMPS: Tolerance = { minPsnr: 36, maxAbs: 255, p99: 6 };
 /** Scenes that differ more than a shader would: Chrome resamples a reduced DOM layer with Skia's filter. */
 const LOOSER: Readonly<Record<string, Tolerance>> = {
+	// Chrome blurs an adjustment layer with Skia's approximation of the Gaussian.
+	'alpha-blends-adjusted': SKIA,
 	'blend-css-1': SKIA,
 	'blend-css-2': JUMPS,
 	'blend-saturation': SKIA,
@@ -77,15 +79,16 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 		rmSync(dir, { recursive: true, force: true });
 	});
 
-	async function draw(range: FrameRange, pictures: Pictures): Promise<Rgba8[]> {
+	async function draw(range: FrameRange, pictures: Pictures, alpha: boolean): Promise<Rgba8[]> {
 		const bytes = Buffer.from(encodeRange(range)).toString('base64');
 		const { width, height } = range.header;
-		const out = await page.evaluate(([b, p]) => runFrames(b, p), [bytes, pictures] as const);
+		const out = await page.evaluate(([b, p, a]) => runFrames(b, p, a), [bytes, pictures, alpha] as const);
 		return out.map((px) => ({ width, height, data: new Uint8Array(Buffer.from(px, 'base64')) }));
 	}
 
 	/** A frame of a scene's commands; `without` = what it needs and has no producer for in this test. */
-	async function frameOf(commands: Scene['commands'], frame: number, scale = 1) {
+	type More = { depth?: 8 | 16; handle?: Partial<MediaHandle>; movie?: Buffer; transparent?: boolean };
+	function planned(commands: Scene['commands'], start: number, count = 1, scale = 1, more: More = {}) {
 		const files = new Map<string, string>();
 		const asset = (kind: 'image' | 'video', file: string, w: number, h: number) =>
 			fxAsset({ base: 'http://x', dir } as never, kind, file, w, h);
@@ -103,26 +106,38 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 						durationFlicks: a.probe.durationFlicks,
 						hasAudio: false,
 						rotation: 0,
+						...more.handle,
 					};
 				},
 				resolveFont: () => 'x',
 			},
 		);
-		const range = planRange(doc, { start: frame, end: frame + 1, scale, bakes: noBakes });
-		const record = range.frames[0]!;
-		const without = record.unsupported.map((u) => u.feature);
-		if (without.length) return { without };
+		const range = planRange(doc, {
+			start,
+			end: start + count,
+			scale,
+			bakes: noBakes,
+			depth: more.depth,
+			transparent: more.transparent,
+		});
 		const pictures: Pictures = {};
-		for (const { source, index } of record.sources) {
+		for (const { source, index } of range.frames.flatMap((f) => f.sources)) {
 			const s = range.tables.sources[source]!;
 			if (s.kind === 'image')
 				pictures[source] = picture(files.get(s.mediaId) === 'card.png' ? goldenCard() : goldenTile());
 			else if (s.kind === 'video')
 				pictures[`${source}:${index}`] = picture(
-					rgba8(GW, GH, movie.subarray(index * GW * GH * 4, (index + 1) * GW * GH * 4)),
+					rgba8(GW, GH, (more.movie ?? movie).subarray(index * GW * GH * 4, (index + 1) * GW * GH * 4)),
 				);
 		}
-		const [image] = await draw(range, pictures);
+		return { range, pictures };
+	}
+	async function frameOf(commands: Scene['commands'], frame: number, scale = 1, more: More = {}) {
+		const { range, pictures } = planned(commands, frame, 1, scale, more);
+		const record = range.frames[0]!;
+		const without = record.unsupported.map((u) => u.feature);
+		if (without.length) return { without };
+		const [image] = await draw(range, pictures, !!more.transparent);
 		return { without, image: image!, passes: record.passes.length };
 	}
 
@@ -131,15 +146,33 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 		it.runIf(!scene.options?.isPreview && (HAS_FFMPEG || !MOVIE.has(scene.name)))(
 			`${scene.name}: ${scene.covers}`,
 			async () => {
-				const { without, image } = await frameOf(scene.commands, scene.frame);
+				const transparent = !!scene.options?.transparentBackground;
+				const { without, image } = await frameOf(scene.commands, scene.frame, 1, { transparent });
 				expect([...new Set(without)]).toEqual(BAKED[scene.name] ?? []);
 				if (!image) return;
-				const golden = decodePng(readFileSync(join(here, 'goldens/scenes', `${scene.name}.png`)));
+				const golden = premultiplied(
+					decodePng(readFileSync(join(here, 'goldens/scenes', `${scene.name}.png`))),
+				);
 				const d = diffImages(image, golden);
 				const t = LOOSER[scene.name] ?? Tolerance.GL;
 				expect(Tolerance.accepts(t, d), `${formatDiff(d)} (needs ${Tolerance.format(t)})`).toBe(true);
 			},
 		);
+
+	// Program monitor: @jasper/preview keeps results between frames, draws onto bases and reuses targets.
+	it.each(
+		SCENES.filter((s) => !s.options?.isPreview && !BAKED[s.name] && (HAS_FFMPEG || !MOVIE.has(s.name))).map(
+			(s) => [s.name, s] as const,
+		),
+	)("%s: the preview's executor gives exactly these pictures, frame after frame", async (_, scene) => {
+		const { range, pictures } = planned(scene.commands, scene.frame, 4);
+		const bytes = Buffer.from(encodeRange(range)).toString('base64');
+		const [plain, kept] = await page.evaluate(([b, p]) => [runFrames(b, p), runPreview(b, p)], [
+			bytes,
+			pictures,
+		] as const);
+		expect(kept!.map((px, i) => px === plain![i])).toEqual([true, true, true, true]);
+	});
 
 	const cmd = (c: Record<string, unknown>) => c as unknown as Command;
 	type Fx = [effectId: string, params: Record<string, unknown>];
@@ -198,7 +231,56 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 			expect(d.psnr, formatDiff(d)).toBeGreaterThan(45);
 		},
 	);
+
+	it.each(['lumetri', 'blend-css-1', 'fx-blur-sharpen', 'transition-cross-dissolve', 'three-d'])(
+		'%s with 16 bits between passes is the same picture',
+		async (name) => {
+			const scene = SCENES.find((s) => s.name === name)!;
+			const shallow = (await frameOf(scene.commands, scene.frame)).image!;
+			const deep = (await frameOf(scene.commands, scene.frame, 1, { depth: 16 })).image!;
+			const d = diffImages(deep, shallow);
+			expect(d.maxAbs, formatDiff(d)).toBeLessThanOrEqual(4);
+			expect(d.psnr, formatDiff(d)).toBeGreaterThan(50);
+		},
+	);
+
+	it('takes the colour a file was premultiplied over out of it', async () => {
+		// A ramp of alpha over white: red where it is opaque.
+		const px = Buffer.alloc(GW * GH * 4);
+		for (let i = 0; i < GW * GH; i++) {
+			const a = i % GW;
+			px.set([255, 255 - a, 255 - a, a], i * 4);
+		}
+		const video: Scene['commands'] = (m) => [
+			cmd({ type: 'media.register', ref: '$m', asset: m.asset('video', m.video, GW, GH) }),
+			cmd({ type: 'clip.place', source: { mediaId: '$m' }, at: 0, tracks: { video: 'V1' } }),
+		];
+		const at = async (invert: boolean) => {
+			const alpha = { mode: 'premultiplied' as const, matte: [1, 1, 1] as [number, number, number], invert };
+			const { image } = await frameOf(video, 0, 1, { movie: px, handle: { alpha: true, pixel: { alpha } } });
+			return [0, 1, 128, 255].map((x) => [...image!.data.subarray(x * 4, x * 4 + 3)]);
+		};
+		expect(await at(false)).toEqual([
+			[0, 0, 0],
+			[1, 0, 0],
+			[128, 0, 0],
+			[255, 0, 0],
+		]);
+		expect(await at(true)).toEqual([
+			[0, 0, 0],
+			[254, 0, 0],
+			[127, 0, 0],
+			[0, 0, 0],
+		]);
+	});
 });
+
+function premultiplied(p: Rgba8): Rgba8 {
+	const out = rgba8(p.width, p.height, p.data.slice());
+	for (let i = 0; i < out.data.length; i++)
+		if (i % 4 !== 3) out.data[i] = Math.round((out.data[i]! * out.data[i | 3]!) / 255);
+	return out;
+}
 
 /** Each pixel the mean of four. */
 function halved(p: Rgba8): Rgba8 {

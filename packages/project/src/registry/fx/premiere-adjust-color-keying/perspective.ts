@@ -258,12 +258,13 @@ export const DROP_SHADOW = defineShaderEffect({
 		passes: (p, ctx) => {
 			const sigma = softnessSigma(num(p.softness)) * ctx.pxScale;
 			return [
-				{
-					output: 'shadow',
-					frag: /* glsl */ `
-void main() { float a = texture(u_source, v_uv - u_offsetPx / u_canvasSize).a; fragColor = vec4(a); }`,
-				},
-				...gaussianBlurPasses({ input: 'shadow', output: 'soft', sigma, scale: blurScale(sigma) }),
+				...gaussianBlurPasses({
+					input: 'source',
+					output: 'soft',
+					sigma,
+					scale: blurScale(sigma),
+					shift: 'u_offsetPx / u_canvasSize',
+				}),
 				{
 					include: [GLSL_BLEND],
 					frag: /* glsl */ `

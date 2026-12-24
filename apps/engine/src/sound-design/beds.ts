@@ -700,6 +700,13 @@ async function measureFloor(
 	let g = 0;
 	const ids: string[] = [];
 	let stretch: Floor['stretch'] = null;
+	const decode = (c: FloorClip, path: string, startSec: number, endSec: number) =>
+		decodeBed(
+			deps.ffmpeg,
+			path,
+			{ start: startSec, duration: Math.max(0.2, endSec - startSec), stream: c.streamIndex },
+			ctx,
+		).catch(() => null);
 	/** Measures `[startSec, endSec)` of a clip's media with its voice activity (media seconds) left out. */
 	const consider = async (
 		c: FloorClip,
@@ -707,13 +714,9 @@ async function measureFloor(
 		startSec: number,
 		endSec: number,
 		voiced: readonly (readonly [number, number])[],
+		decoded = decode(c, path, startSec, endSec),
 	) => {
-		const pcm = await decodeBed(
-			deps.ffmpeg,
-			path,
-			{ start: startSec, duration: Math.max(0.2, endSec - startSec), stream: c.streamIndex },
-			ctx,
-		).catch(() => null);
+		const pcm = await decoded;
 		if (!pcm || pcm.mono.length < pcm.rate * 0.2) return;
 		const exclude = voiced.map(([a, b]) => [a - startSec, b - startSec] as [number, number]);
 		const f = noiseFloorProfile(pcm.mono, pcm.rate, { exclude });
@@ -758,8 +761,11 @@ async function measureFloor(
 		const path = key && deps.registry.get(key) ? await deps.registry.resolvePath(key) : null;
 		if (!path || !key) continue;
 		located.push({ c, path, key });
-		await consider(c, path, c.startSec, c.endSec, voice[c.clipId] ?? []);
 	}
+	// (the clips decode side by side and are measured in order)
+	const decoded = located.map(({ c, path }) => decode(c, path, c.startSec, c.endSec));
+	for (const [i, { c, path }] of located.entries())
+		await consider(c, path, c.startSec, c.endSec, voice[c.clipId] ?? [], decoded[i]);
 	// Dialogue trimmed tight to the words has no pause in what the clips use: the room tone is in the media's handles
 	// (the recording before and after the used part, ≤ ROOM_TONE_HANDLE_SEC each side), with their own voice activity
 	// left out — where an editor takes room tone from (final verification B: a Fill Room Tone that found nothing).

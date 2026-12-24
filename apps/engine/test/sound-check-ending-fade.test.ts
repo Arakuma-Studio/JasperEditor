@@ -4,7 +4,8 @@
 // fades out over its last half second ends; a mix cut at a loud frame, or one that only dips, still does not.
 import { createEmptyProject, createSeededIdSource } from '@jasper/project';
 import { describe, expect, it } from 'vitest';
-import { EdgeTap, endingFindings, type FindingIssue } from '../src/sound-design/check-findings.ts';
+import { endingFindings, type FindingIssue } from '../src/sound-design/check-findings.ts';
+import { EdgeTap } from '../src/sound-design/stem-meters.ts';
 
 const SR = 48_000;
 
@@ -21,16 +22,16 @@ function tone(seconds: number, db: number, fadeSec: number, curve: (x: number) =
 	return [x, x.slice()];
 }
 function tapOf(ch: Float32Array[]) {
-	const t = new EdgeTap(SR, 2);
+	const whole = new EdgeTap(SR, 2);
+	const ends = new EdgeTap(SR, 2, ch[0]!.length); // (told the length, it reads the two ends only)
 	// in blocks, as the check renders
 	for (let i = 0; i < ch[0]!.length; i += 1024) {
 		const n = Math.min(1024, ch[0]!.length - i);
-		t.push(
-			ch.map((c) => c.subarray(i, i + n)),
-			n,
-		);
+		const block = ch.map((c) => c.subarray(i, i + n));
+		for (const t of [whole, ends]) t.push(block, n);
 	}
-	return t.result()!;
+	expect(ends.result()).toEqual(whole.result());
+	return whole.result()!;
 }
 
 /** Observe the finding emitted to the report; command validation is unrelated to whether the ending is audible. */

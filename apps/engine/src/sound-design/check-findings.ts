@@ -20,7 +20,6 @@ import type { ChildProcess } from 'node:child_process';
 import type { SoundCheckFix, SoundCheckIssue } from '@jasper/api';
 import {
 	type ClickBurst,
-	ClickDetector,
 	decayAfterMs,
 	evaluateSfxGains,
 	harshExcess,
@@ -33,7 +32,6 @@ import {
 	measureExit,
 	measureSplice,
 	PRESENCE_FLOOR_DB,
-	PresenceMeter,
 	presencePeakDb,
 	type SolverEvent,
 	thirdOctaveEnergies,
@@ -66,6 +64,8 @@ import {
 	type Transition,
 	transitionSpan,
 } from '@jasper/project';
+import { hasSoxr } from '../audio/decode.ts';
+import { pcmSource, readMono } from '../audio/source-pcm.ts';
 import { JobError } from '../jobs/types.ts';
 import { readPlanar } from '../sounds/decode.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
@@ -160,135 +160,6 @@ export type FindRow = {
 /** Stems the click detector scans. */
 export const CLICK_STEMS: readonly StemName[] = ['mix', 'sfx', 'bed'];
 
-/** The streaming detectors of one check: clicks per stem, presence of the sound-effect, music and dialogue stems. */
-export class CheckProbes {
-	readonly clicks = new Map<StemName, ClickDetector>();
-	readonly presence = new Map<'sfx' | 'music' | 'dialogue', PresenceMeter>();
-	constructor(sampleRate: number, channels: number, stemIds: Record<StemName, Set<string>>) {
-		// the mix, the sound effects and the bed: dialogue, music and ambience are parts of the bed (a click in one of them
-		// is in the bed too, attributed to the same clip edges), so they are not scanned again (decision: −3 of 6 scans)
-		for (const s of CLICK_STEMS)
-			if (stemIds[s].size > 0) this.clicks.set(s, new ClickDetector(sampleRate, channels));
-		for (const s of ['sfx', 'music', 'dialogue'] as const)
-			if (stemIds[s].size > 0) this.presence.set(s, new PresenceMeter(sampleRate, channels));
-	}
-	/** A rendered block of a stem (blocks arrive in order from the first rendered sample). */
-	push(stem: StemName, planar: readonly Float32Array[], n: number): void {
-		this.clicks.get(stem)?.push(planar, n);
-		if (stem === 'sfx' || stem === 'music' || stem === 'dialogue') this.presence.get(stem)?.push(planar, n);
-	}
-	finish(): {
-		bursts: { stem: StemName; burst: ClickBurst }[];
-		presence: Partial<Record<'sfx' | 'music' | 'dialogue', Float32Array>>;
-	} {
-		const bursts: { stem: StemName; burst: ClickBurst }[] = [];
-		for (const [stem, d] of this.clicks) for (const burst of d.finish()) bursts.push({ stem, burst });
-		const presence: Partial<Record<'sfx' | 'music' | 'dialogue', Float32Array>> = {};
-		for (const [s, m] of this.presence) presence[s] = m.finish();
-		return { bursts, presence };
-	}
-}
-
-/** The first 5 ms and last 50 ms of the delivered mix (HEAD, ENDING). */
-/** 10 ms blocks the ending tap keeps (0.6 s: the window `endFadeLookSec` before the end and after). */
-const ENDING_FADE_BLOCKS = 60;
-
-export class EdgeTap {
-	private readonly headN: number;
-	private readonly tailN: number;
-	private readonly head: Float32Array[];
-	private readonly tail: Float32Array[];
-	private headLen = 0;
-	private tailPos = 0;
-	private tailLen = 0;
-	/** Mean square of each 10 ms block of the last ENDING_FADE_BLOCKS blocks (a ring; `blockN` samples each). */
-	private readonly blocks = new Float64Array(ENDING_FADE_BLOCKS);
-	private readonly blockN: number;
-	private blockPos = 0;
-	private blockCount = 0;
-	private blockSum = 0;
-	private blockFill = 0;
-	readonly sampleRate: number;
-	constructor(sampleRate: number, channels: number) {
-		this.sampleRate = sampleRate;
-		this.headN = Math.max(1, Math.round(0.005 * sampleRate));
-		this.tailN = Math.max(1, Math.round(0.05 * sampleRate));
-		this.blockN = Math.max(1, Math.round(0.01 * sampleRate));
-		this.head = Array.from({ length: channels }, () => new Float32Array(this.headN));
-		this.tail = Array.from({ length: channels }, () => new Float32Array(this.tailN));
-	}
-	push(planar: readonly Float32Array[], n: number): void {
-		const chans = Math.max(1, this.tail.length);
-		for (let i = 0; i < n; i++) {
-			const h = this.headLen < this.headN;
-			let e = 0;
-			for (let c = 0; c < this.tail.length; c++) {
-				const raw = planar[c]?.[i] ?? 0;
-				const v = Number.isFinite(raw) ? raw : 0;
-				if (h) this.head[c]![this.headLen] = v;
-				this.tail[c]![this.tailPos] = v;
-				e += v * v;
-			}
-			if (h) this.headLen++;
-			this.tailPos = (this.tailPos + 1) % this.tailN;
-			if (this.tailLen < this.tailN) this.tailLen++;
-			this.blockSum += e / chans;
-			if (++this.blockFill === this.blockN) {
-				this.blocks[this.blockPos] = this.blockSum / this.blockN;
-				this.blockPos = (this.blockPos + 1) % ENDING_FADE_BLOCKS;
-				if (this.blockCount < ENDING_FADE_BLOCKS) this.blockCount++;
-				this.blockSum = 0;
-				this.blockFill = 0;
-			}
-		}
-	}
-	/**
-	 * Levels (dBFS): first 5 ms peak, last 50 ms RMS (all channels), last 10 ms peak; `fadeFromDb` the RMS of the 50 ms
-	 * that began `T.endFadeLookSec` before the end (null when the mix is shorter); null without audio.
-	 */
-	result(): { headPeakDb: number; tailRmsDb: number; tailPeakDb: number; fadeFromDb: number | null } | null {
-		if (this.headLen === 0 || this.tailLen === 0) return null;
-		const dbOf = (v: number, power = false) =>
-			v > 0 ? Math.max(-120, (power ? 10 : 20) * Math.log10(v)) : -120;
-		let hp = 0;
-		for (const ch of this.head) for (let i = 0; i < this.headLen; i++) hp = Math.max(hp, Math.abs(ch[i]!));
-		// the tail in time order (oldest first)
-		const ordered = (ch: Float32Array) => {
-			const out = new Float32Array(this.tailLen);
-			const start = (this.tailPos - this.tailLen + this.tailN) % this.tailN;
-			for (let i = 0; i < this.tailLen; i++) out[i] = ch[(start + i) % this.tailN]!;
-			return out;
-		};
-		let e = 0;
-		let tp = 0;
-		const last10 = Math.max(1, Math.round(0.01 * this.sampleRate));
-		for (const ch of this.tail) {
-			const o = ordered(ch);
-			for (let i = 0; i < o.length; i++) {
-				e += o[i]! * o[i]!;
-				if (i >= o.length - last10) tp = Math.max(tp, Math.abs(o[i]!));
-			}
-		}
-		// the 5 complete 10 ms blocks that began `endFadeLookSec` before the end (blocks are oldest first in the ring)
-		const back = Math.round(T.endFadeLookSec / 0.01);
-		let fadeFromDb: number | null = null;
-		if (this.blockCount >= back) {
-			let m = 0;
-			for (let k = 0; k < 5; k++) {
-				const age = back - k; // 1 = the newest complete block
-				m += this.blocks[(this.blockPos - age + ENDING_FADE_BLOCKS * 2) % ENDING_FADE_BLOCKS]!;
-			}
-			fadeFromDb = r1(dbOf(m / 5, true));
-		}
-		return {
-			headPeakDb: r1(dbOf(hp)),
-			tailRmsDb: r1(dbOf(e / (this.tailLen * this.tail.length), true)),
-			tailPeakDb: r1(dbOf(tp)),
-			fadeFromDb,
-		};
-	}
-}
-
 // ── document helpers ────────────────────────────────────────────────────────────────────────────────────────────────
 
 const clipEnd = (c: { start: number; duration: number }) => c.start + c.duration;
@@ -313,8 +184,8 @@ function transitionAt(seq: Sequence, clipId: string, edge: 'start' | 'end'): Tra
 }
 
 /** The clip on the same track touching an edge (the other side of a cut), if any. */
-function neighbourAt(seq: Sequence, clip: AudioClip, edge: 'start' | 'end'): AudioClip | null {
-	for (const c of audioClipsOf(seq)) {
+function neighbourAt(clips: readonly AudioClip[], clip: AudioClip, edge: 'start' | 'end'): AudioClip | null {
+	for (const c of clips) {
 		if (c.id === clip.id || c.trackId !== clip.trackId || c.enabled === false) continue;
 		if (edge === 'start' ? clipEnd(c) === clip.start : c.start === clipEnd(clip)) return c;
 	}
@@ -437,7 +308,7 @@ function clickFix(
 			return { label: soundCheckMessage('fixLengthenTransition', d), commands };
 		return null;
 	}
-	const other = neighbourAt(ctx.seq, clip, edge);
+	const other = neighbourAt(audioClipsOf(ctx.seq), clip, edge);
 	if (other) {
 		const at = edge === 'start' ? clip.start : clipEnd(clip);
 		const xf = [
@@ -489,12 +360,13 @@ type EdgeRef = {
 /** The audio clip edges of the range the checks judge: not at the sequence's own start or end (those are HEAD / ENDING). */
 function edgesOf(ctx: FindCtx): EdgeRef[] {
 	const out: EdgeRef[] = [];
-	for (const c of audioClipsOf(ctx.seq)) {
+	const clips = audioClipsOf(ctx.seq);
+	for (const c of clips) {
 		if (!ctx.playing.has(c.id)) continue;
 		for (const edge of ['start', 'end'] as const) {
 			const frame = edge === 'start' ? c.start : clipEnd(c);
 			if (frame <= 0 || frame >= ctx.duration || frame < ctx.range.start || frame >= ctx.range.end) continue;
-			const neighbour = neighbourAt(ctx.seq, c, edge);
+			const neighbour = neighbourAt(clips, c, edge);
 			const joint =
 				!!c.remix &&
 				!!neighbour?.remix &&
@@ -546,6 +418,18 @@ async function decodeSpan(
 	const rate = clip.speed?.rate || 1;
 	const decodeRate = Math.max(1000, Math.round(ctx.sr / rate));
 	const signal = ctx.signal ?? new AbortController().signal;
+	if (rate === 1) {
+		// the samples the mix itself played, when it shares them (hundreds of edges: no decoder each)
+		const shared = pcmSource(src, stream, ctx.sr, await hasSoxr(ctx.ff));
+		if (shared && shared.channels <= 2)
+			try {
+				const n = Math.round(fileDur * ctx.sr);
+				return await readMono(ctx.ff, shared, Math.round(Math.max(0, fileStart) * ctx.sr), n, signal);
+			} catch {
+				if (signal.aborted) throw new JobError('CANCELLED', 'Cancelled', false);
+				return null;
+			}
+	}
 	let child: ChildProcess;
 	try {
 		child = ctx.ff.spawnRaw(

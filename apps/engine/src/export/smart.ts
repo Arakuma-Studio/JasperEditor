@@ -81,7 +81,7 @@ export function constantRate(times: readonly number[], fps: { num: number; den: 
 /** The concat demuxer's list of the pieces: each starts exactly where the lengths before it end. */
 export function pieceList(
 	files: readonly string[],
-	pieces: readonly SmartPiece[],
+	pieces: readonly { start: number; end: number }[],
 	fps: { num: number; den: number },
 ): string {
 	return files

@@ -11,7 +11,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SEQUENCE_COMPOSITION_ID } from '../src/types.ts';
 import { type FxMedia, fxAsset, startFxMedia } from './fx-media.ts';
 import { goldenMovie } from './golden/movie.ts';
-import { GH, GW, goldenCard, goldenTile, SCENES } from './golden/scenes.ts';
+import { GH, GW, goldenCard, goldenTile, SCENES, type Scene } from './golden/scenes.ts';
 import { goldenSnapshot } from './golden/snapshot.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -67,7 +67,7 @@ describe.runIf(enabled)('golden scenes rendered by Remotion (REMOTION_E2E=1)', {
 		doc: ReturnType<typeof snapshot>,
 		frame: number,
 		name: string,
-		options: { isPreview?: boolean } = {},
+		options: Scene['options'] = {},
 	): Promise<Rgba8> {
 		const inputProps = {
 			doc,

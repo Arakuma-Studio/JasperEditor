@@ -5,11 +5,13 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, readdirSync, readFileSync, statSync } from 'node:fs';
+import { createReadStream, createWriteStream, readdirSync, readFileSync, statSync } from 'node:fs';
 import {
 	copyFile,
 	type FileHandle,
+	link,
 	mkdir,
+	mkdtemp,
 	open,
 	readdir,
 	readFile,
@@ -41,12 +43,15 @@ import {
 } from '@jasper/api';
 import {
 	buildRenderSnapshot,
+	canonicalJson,
 	clipContentTime,
 	copyableRuns,
 	type MediaHandle,
 	makeEnvelope,
 	mediaDecodeHints,
 	type ProjectDocument,
+	previewSegments,
+	previewSnapshot,
 	type RenderSnapshot,
 	type RenderVisualClip,
 	resolveLayerProps,
@@ -56,9 +61,10 @@ import {
 import { hasSoxr, resamplerArgs } from '../audio/decode.ts';
 import { type DeliveryCodec, measureEncodedAudio, needsDecodedCheck } from '../audio/deliver.ts';
 import { layoutOf, type MixdownResult, type MixSource, renderMixdown } from '../audio/mixdown.ts';
+import { describeEngine } from '../audio/native/mix.ts';
 import type { UrlSigner } from '../auth/signed-url.ts';
 import type { CacheService } from '../cache/service.ts';
-import { writeHdrBoxes } from '../color/hdr-boxes.ts';
+import { BoxError, writeHdrBoxes } from '../color/hdr-boxes.ts';
 import {
 	colorTagArgs,
 	displayLutFilter,
@@ -73,7 +79,8 @@ import type { FontCatalogService } from '../fonts/catalog.ts';
 import { variantHasAlpha } from '../imports/variants.ts';
 import type { JobQueue } from '../jobs/queue.ts';
 import { type JobContext, JobError } from '../jobs/types.ts';
-import type { MediaRegistry } from '../media/registry.ts';
+import { FileHashCache } from '../layer-bake/key.ts';
+import { fileMatches, type MediaRegistry } from '../media/registry.ts';
 import { assertLgplFilters } from '../processing/proc/filters.ts';
 import { engineTemplateAssets } from '../remote-assets/plan.ts';
 import { appendEncoderArgs, planRemotionExport } from '../remotion/export-plan.ts';
@@ -89,6 +96,7 @@ import {
 	LOCAL_PROTOCOLS,
 	REMOTE_REFERENCE_BLOCKED,
 } from '../tools/protocols.ts';
+import { ExportAhead, type KeyedChunk } from './ahead.ts';
 import { runBlendPipeline } from './blend/run.ts';
 import {
 	embedArgs,
@@ -103,6 +111,8 @@ import { type DeliveryDeps, type DeliveryFrames, runAlphaDelivery } from './deli
 import { runGamutCheck } from './delivery/gamut.ts';
 import { runPsdExport } from './delivery/psd-job.ts';
 import { planPsd } from './delivery/psd-plan.ts';
+import { adoptDocument, DocumentStore, loadedDocument } from './documents.ts';
+import { BT709_FRAME_TAGS, SWS_FLAGS } from './frame-filters.ts';
 import {
 	cudaErrorOf,
 	decodeErrorOf,
@@ -112,6 +122,8 @@ import {
 	probeCudaDecode,
 	stallLimitMs,
 } from './gpu.ts';
+import { gpuEncoder } from './gpu-render/eligible.ts';
+import { type GpuRenderService, refusalText } from './gpu-render/service.ts';
 import { motionStage } from './keyframed.ts';
 import { createLayerRouteExtension, passDocument } from './layer-routes.ts';
 import { guardMediaDuring, offlineUsesOf } from './media-guard.ts';
@@ -124,13 +136,14 @@ import {
 	overlaysFrom,
 } from './memory.ts';
 import {
-	BT709_FRAME_TAGS,
-	buildNativeGraph,
-	coverCandidate,
-	mixAudioFilters,
-	motionCovers,
-	SWS_FLAGS,
-} from './native.ts';
+	DamagedPieceError,
+	fileChecksum,
+	isQuickTime,
+	joinPieces,
+	type PieceFile,
+	readPiece,
+} from './mp4-join.ts';
+import { buildNativeGraph, coverCandidate, mixAudioFilters, motionCovers } from './native.ts';
 import {
 	type DeferredLayer,
 	failureText,
@@ -150,15 +163,34 @@ import {
 	isAnimeTemplate,
 	mediaKeyOf,
 	type PlanCapabilities,
+	type PlanDeps,
 	PlanError,
 	type PlannedExport,
 	planExport,
 } from './planner.ts';
+import {
+	engineCodeId,
+	type RangeOutput,
+	type RangeRenderer,
+	snapshotOfRanges,
+	toolId,
+} from './range-renderer.ts';
 import { joinedRanges, joinPlans, joinRefusal, overlapRefusal } from './ranges.ts';
 import { spanRuns } from './routing.ts';
 import { ExportRunReport } from './run-report.ts';
 import {
+	type CachedSegment,
+	type ChunkKeyInput,
+	chunkKey,
+	exportChunks,
+	type SegmentCachePolicy,
+	type SegmentMeta,
+	SegmentStore,
+	segmentCachePolicyFromEnv,
+} from './segment-cache.ts';
+import {
 	joinsByCopy,
+	placeSegments,
 	planPictureSegments,
 	type SegmentMemory,
 	type SegmentPlan,
@@ -177,6 +209,7 @@ import {
 	smartCodecOf,
 	smartPieces,
 } from './smart.ts';
+import { SoundAhead } from './sound-ahead.ts';
 import {
 	CREDITS_DIR,
 	CREDITS_FILE_RE,
@@ -260,8 +293,14 @@ type StoredRequest =
 
 const JOB_ID_RE = /^job_[0-9a-f]{16}$/;
 
+/** Plans kept for the next request of the same export, and for how long (`planOnce`). */
+const PLANS_KEPT = 2;
+const PLAN_KEPT_MS = 10 * 60 * 1000;
+
 /** Same retention as the job journal (S04:JB-030: 7 days): older jobs cannot be retried anyway. */
 const REQUEST_RETENTION_MS = 7 * 24 * 3600 * 1000;
+/** Every edit an agent looks at stores a document of megabytes: they are swept while the engine runs too. */
+const SWEEP_EVERY_MS = 10 * 60 * 1000;
 
 type ExportServiceDeps = {
 	rendersDir: string;
@@ -279,6 +318,8 @@ type ExportServiceDeps = {
 	/** Local/dev mode: exports may be copied to a client-chosen path (S04:SC-002). */
 	localMode: boolean;
 	capabilities(): Promise<PlanCapabilities>;
+	/** The GPU renderer; absent = none (unit tests). */
+	gpu?: GpuRenderService;
 };
 
 /**
@@ -306,6 +347,12 @@ export class ExportService {
 		this.rotoSet = fn;
 	}
 
+	/** Fonts of this computer that draw letters the document's fonts lack, by clip (registered by the raster's routes). */
+	private installedFonts: PlanDeps['installedFonts'];
+	registerInstalledFonts(fn: NonNullable<PlanDeps['installedFonts']>): void {
+		this.installedFonts = fn;
+	}
+
 	/** Phases and pipeline of each running export job (result `timings` / `pipeline`). */
 	private readonly runReports = new WeakMap<JobContext, ExportRunReport>();
 	private report(ctx: JobContext): ExportRunReport {
@@ -317,7 +364,11 @@ export class ExportService {
 		return r;
 	}
 
+	/** The project documents requests are made with (documents.ts). */
+	readonly documents: DocumentStore;
+
 	constructor(private readonly deps: ExportServiceDeps) {
+		this.documents = new DocumentStore(join(deps.rendersDir, '.requests', 'documents'));
 		// edit-structure: Bars and Tone / counting leader pictures and tones (always available: ffmpeg only).
 		this.nativeExtensions.register(createSyntheticExtension({ ffmpeg: deps.ff }));
 		// layer-routes.ts: the placeholders of layer-route passes (the base under the next pass).
@@ -350,6 +401,8 @@ export class ExportService {
 		this.deps.queue.registerRunner('export', (ctx) =>
 			this.withRequestCleanup(ctx, () => this.runExport(ctx)),
 		);
+		this.deps.queue.registerRunner('export-chunk', this.ahead.run);
+		this.deps.queue.registerRunner('export-sound', this.soundAhead.run);
 		this.deps.queue.registerRunner('still', (ctx) => this.withRequestCleanup(ctx, () => this.runStill(ctx)));
 		this.deps.queue.registerRunner('still-sheet', (ctx) =>
 			this.withRequestCleanup(ctx, () => this.runStillSheet(ctx)),
@@ -450,8 +503,11 @@ export class ExportService {
 		}
 	}
 
+	private sweptAt = 0;
+
 	/** Removes stored render requests older than `maxAgeMs` (default: the 7-day job journal retention). */
 	async sweepRequests(maxAgeMs = REQUEST_RETENTION_MS, now = Date.now()): Promise<number> {
+		this.sweptAt = now;
 		const dir = join(this.deps.rendersDir, '.requests');
 		let names: string[];
 		try {
@@ -472,14 +528,99 @@ export class ExportService {
 				// raced with a runner removing it
 			}
 		}
+		await this.documents.sweep(
+			names.filter((n) => n.endsWith('.json')).map((n) => join(dir, n)),
+			now,
+		);
 		return removed;
 	}
 
-	async plan(req: {
-		envelope: { revision: number; document: unknown };
-		sequenceId: string;
-		settings: ExportSettings;
-	}): Promise<PlannedExport> {
+	/** Plans made lately, oldest first (`planOnce`). */
+	private recentPlans: {
+		document: ProjectDocument;
+		request: string;
+		capabilities: string;
+		at: number;
+		planned: PlannedExport;
+	}[] = [];
+	private plansTimer: NodeJS.Timeout | undefined;
+
+	/**
+	 * The plan of an export request, made once: the export dialog's plan, `start`'s check and the job itself ask for the
+	 * same one. Made again when a media file, a font or the engine's capabilities changed, or after ten minutes.
+	 */
+	async planOnce(
+		req: Pick<ExportStartRequest, 'sequenceId' | 'settings'> & {
+			envelope: { revision: number; document: unknown };
+		},
+	): Promise<PlannedExport> {
+		const { settings } = req;
+		// (render previews and proxies come and go while an export waits)
+		if (settings.usePreviews || settings.draftUseProxies || joinedRanges(settings)) return this.plan(req);
+		let document: ProjectDocument;
+		try {
+			document = loadedDocument(req.envelope);
+		} catch {
+			return this.plan(req); // (refused there, by name)
+		}
+		const caps = await this.deps.capabilities();
+		const capabilities = JSON.stringify([caps, caps.webglKnown?.(), this.nativeExtensions.all().length]);
+		const request = canonicalJson([req.sequenceId, req.envelope.revision, settings]);
+		const oldest = Date.now() - PLAN_KEPT_MS;
+		this.recentPlans = this.recentPlans.filter((p) => p.at > oldest);
+		const had = this.recentPlans.find(
+			(p) => p.document === document && p.request === request && p.capabilities === capabilities,
+		);
+		let planned = had?.planned;
+		if (!planned || !(await this.planCurrent(planned))) {
+			planned = await this.plan(req);
+			this.recentPlans = [
+				...this.recentPlans.filter((p) => p !== had).slice(1 - PLANS_KEPT),
+				{ document, request, capabilities, at: Date.now(), planned },
+			];
+			clearTimeout(this.plansTimer);
+			this.plansTimer = setTimeout(() => {
+				this.recentPlans = [];
+			}, PLAN_KEPT_MS).unref();
+		}
+		// (a render adjusts its own output and may add media and warnings)
+		return {
+			...planned,
+			plan: structuredClone(planned.plan),
+			output: { ...planned.output },
+			media: { ...planned.media },
+		};
+	}
+
+	/** Whether the files a plan names are still the registered ones, on disk as registered. */
+	private async planCurrent(planned: PlannedExport): Promise<boolean> {
+		const { registry, fonts } = this.deps;
+		const media = await Promise.all(
+			Object.values(planned.document.media).map(async (asset) => {
+				const key = mediaKeyOf(asset);
+				const record = key ? registry.get(key) : null;
+				const online = !!record && (await fileMatches(record));
+				return planned.media[asset.id]?.record === (online ? record : undefined);
+			}),
+		);
+		return (
+			media.every(Boolean) &&
+			planned.snapshot.fonts.every(
+				(f) =>
+					f.fontId.startsWith('template:') ||
+					(fonts.resolve(f.family, f.weight, f.style === 'italic')?.url ?? null) === f.url,
+			)
+		);
+	}
+
+	async plan(
+		req: {
+			envelope: { revision: number; document: unknown };
+			sequenceId: string;
+			settings: ExportSettings;
+		},
+		o: { withoutGpu?: boolean } = {},
+	): Promise<PlannedExport> {
 		const ranges = joinedRanges(req.settings);
 		if (ranges?.length === 1) return this.plan(asOneRange(req));
 		if (ranges) {
@@ -493,6 +634,7 @@ export class ExportService {
 				envelope: req.envelope,
 				sequenceId: req.sequenceId,
 				settings: { ...req.settings, sequenceId: req.sequenceId },
+				...o,
 			},
 			this.planDeps(caps),
 		);
@@ -761,7 +903,7 @@ export class ExportService {
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
-		path: 'copy' | 'native' | 'hybrid' | 'remotion';
+		path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		remotionOutput: 'direct' | 'intermediate' | undefined;
 		warnings: { code: string; message: string }[];
 		audio: MixdownResult | null;
@@ -1019,7 +1161,7 @@ export class ExportService {
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
-		path: 'copy' | 'native' | 'hybrid' | 'remotion';
+		path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		remotionOutput: 'direct' | 'intermediate' | undefined;
 		warnings: { code: string; message: string }[];
 		audio: MixdownResult | null;
@@ -1029,7 +1171,7 @@ export class ExportService {
 		const files: string[] = [];
 		const counts: number[] = [];
 		const warnings: { code: string; message: string }[] = [];
-		let path: 'native' | 'hybrid' | 'remotion' = 'native';
+		let path: 'gpu' | 'native' | 'hybrid' | 'remotion' = 'gpu';
 		const total = Math.max(
 			1,
 			runs.reduce((n, r) => n + r.end - r.start, 0),
@@ -1079,8 +1221,7 @@ export class ExportService {
 					},
 					file,
 				);
-				if (res.renderPath === 'remotion') path = 'remotion';
-				else if (res.renderPath === 'hybrid' && path === 'native') path = 'hybrid';
+				path = slowerPath(path, res.renderPath);
 				warnings.push(...res.warnings);
 				files.push(file);
 			}
@@ -1169,7 +1310,9 @@ export class ExportService {
 		const dir = join(this.deps.rendersDir, '.requests');
 		await mkdir(dir, { recursive: true });
 		const file = join(dir, `${randomId('req', 8)}.json`);
-		await writeFile(file, JSON.stringify(r));
+		const stored = { kind: r.kind, request: await this.documents.compact(r.request) };
+		await writeFile(file, JSON.stringify(stored));
+		if (Date.now() - this.sweptAt > SWEEP_EVERY_MS) void this.sweepRequests().catch(() => {});
 		return file;
 	}
 
@@ -1187,7 +1330,10 @@ export class ExportService {
 		}
 		// touching ranges that merge into one are stored as the plain range export they are (fallbacks re-plan it)
 		req = asOneRange(req);
-		const planned = await this.plan(req);
+		const planned = await this.planOnce(req);
+		if (planned.plan.path === 'gpu')
+			await this.ahead.remember(planned.document.projectId, req.sequenceId, req.settings).catch(() => {});
+		await this.soundAhead.remember(req, planned).catch(() => {});
 		const file = await this.storeRequest({ kind: 'export', request: req });
 		const cores = this.deps.queue.totalSlots;
 		const seqName = sequenceName(planned);
@@ -1204,7 +1350,9 @@ export class ExportService {
 					? 'Queued (Remotion)'
 					: planned.plan.path === 'hybrid'
 						? 'Queued (native + baked graphics)'
-						: 'Queued (native)',
+						: planned.plan.path === 'gpu'
+							? 'Queued (GPU)'
+							: 'Queued (native)',
 			input: { request: file },
 		});
 	}
@@ -1491,7 +1639,8 @@ export class ExportService {
 		const file = (ctx.input as { request?: string })?.request;
 		if (!file) throw new JobError('BAD_REQUEST', 'Missing render request', false);
 		try {
-			return JSON.parse(await readFile(file, 'utf8')) as StoredRequest;
+			const stored = JSON.parse(await readFile(file, 'utf8')) as StoredRequest;
+			return { ...stored, request: await this.documents.expand(stored.request) } as StoredRequest;
 		} catch {
 			throw new JobError('BAD_REQUEST', 'The render request is no longer available', false);
 		}
@@ -1694,15 +1843,23 @@ export class ExportService {
 		ctx.progress(bakeBar, { stage: 'Planning layers' });
 		// Parallel picture segments (segments.ts): each an export of its own sub-range, picture only, joined below.
 		const snap = planned.snapshot;
-		const segPlan: SegmentPlan = still
-			? { segments: [{ start: snap.range.start, end: snap.range.end }], concurrency: 1, peakBytes: 0 }
-			: planPictureSegments({
-					snapshot: snap,
+		const pieces = planned.pieces ? { done: planned.pieces.done, list: [...planned.pieces.list] } : null;
+		const segPlan: SegmentPlan = pieces
+			? placeSegments(pieces.list, {
 					output: planned.output,
 					slots: ctx.slots,
-					policy: segmentsOff ? { ...segmentPolicyFromEnv(), count: 1 } : segmentPolicyFromEnv(),
+					policy: segmentPolicyFromEnv(),
 					memory: segmentMemory(snap),
-				});
+				})
+			: still
+				? { segments: [{ start: snap.range.start, end: snap.range.end }], concurrency: 1, peakBytes: 0 }
+				: planPictureSegments({
+						snapshot: snap,
+						output: planned.output,
+						slots: ctx.slots,
+						policy: segmentsOff ? { ...segmentPolicyFromEnv(), count: 1 } : segmentPolicyFromEnv(),
+						memory: segmentMemory(snap),
+					});
 		// spec 13 AS-074 / AGENTS §0: refused by name when even one short segment at a time would not fit (memory taken
 		// since the plan), never an out-of-memory kill
 		if (segPlan.blocker) {
@@ -1712,7 +1869,7 @@ export class ExportService {
 				estimateBytes: segPlan.peakBytes,
 			});
 		}
-		const split = segPlan.segments.length > 1;
+		const split = pieces !== null || segPlan.segments.length > 1;
 		let audio: MixdownResult | null = null;
 		if (!split) {
 			const endWait = report.begin('audioWait');
@@ -1802,7 +1959,11 @@ export class ExportService {
 			const s = segPlan.segments[i]!;
 			const n = s.end - s.start;
 			const openCl = openClNow();
-			const file = split ? join(await ctx.scratchDir(), `segment-${i}.${ext}`) : output;
+			const file = pieces
+				? pieces.list[i]!.file
+				: split
+					? join(await ctx.scratchDir(), `segment-${i}.${ext}`)
+					: output;
 			const graph = buildNativeGraph({
 				colorLut,
 				snapshot: split ? { ...drawSnap, range: { start: s.start, end: s.end } } : drawSnap,
@@ -1826,10 +1987,10 @@ export class ExportService {
 				trackStreams: process.env.JASPER_EXPORT_TRACK_STREAMS !== '0',
 				coverBase: process.env.JASPER_EXPORT_COVER_BASE !== '0',
 				extensions: { list: exts, prepared },
-				...(audio?.path && !split
+				...(audio && !split
 					? {
 							audio: {
-								file: audio.path,
+								file: audioStream(planned, audio, soxr)!.file,
 								sampleRate: audio.sampleRate,
 								soxr,
 								// the delivery's checked encode: muxed by stream copy
@@ -1929,7 +2090,8 @@ export class ExportService {
 		};
 		const inexactOf = (p: Part) => (comp.size === 'output' ? p.graph.inexact : []);
 		try {
-			for (const i of segPlan.segments.keys()) if (isReady(i)) await buildPart(i);
+			// (cached chunks are many: each is built when its turn comes, which also keeps the event loop free)
+			if (!pieces) for (const i of segPlan.segments.keys()) if (isReady(i)) await buildPart(i);
 		} catch (e) {
 			await abandon();
 			throw e;
@@ -2208,6 +2370,7 @@ export class ExportService {
 						ctx.log(
 							`native: ${part.label} encoded in ${((Date.now() - slot.since) / 1000).toFixed(1)} s, from ${((slot.since - started) / 1000).toFixed(1)} s`,
 						);
+					if (pieces && !runAbort.signal.aborted) await pieces.done(pieces.list[i]!, !broken);
 				})
 				.catch(async (error: unknown) => {
 					await endFeed();
@@ -2400,6 +2563,7 @@ export class ExportService {
 		});
 		ctx.signal.removeEventListener('abort', onAbortBg);
 		if (still) return 1;
+		if (pieces) return pieces.list.reduce((n, p) => n + p.end - p.start, 0);
 		if (split) {
 			// (every segment was built: the lanes ran them all)
 			const built = parts as Part[];
@@ -2460,6 +2624,7 @@ export class ExportService {
 		const audio = await audioP;
 		const encoded = deliveredEncode(planned, audio);
 		if (encoded) return encoded;
+		if (audio) audioStream(planned, audio, soxr); // (refuses a mix that was encoded for another format)
 		const ext = o.encoder?.container ?? 'mp4';
 		const file = join(await ctx.scratchDir(), `sound.${ext}`);
 		const layout = o.audioChannels === 1 ? 'mono' : o.audioChannels === 6 ? '5.1' : 'stereo';
@@ -2528,6 +2693,12 @@ export class ExportService {
 				);
 		}
 		if (new Set(checks.map((c) => c.hash)).size > 1) return false;
+		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
+		const pieces = parts.map((p) => Promise.resolve({ file: p.file, crc: null }));
+		if (await report.time('join', () => this.joinFiles(planned, pieces, output, sound, ctx))) {
+			for (const p of parts) await rm(p.file, { force: true });
+			return true;
+		}
 		const scratch = await ctx.scratchDir();
 		const list = join(scratch, 'segments.txt');
 		await writeFile(list, `${parts.map((p) => `file '${p.file.replace(/'/g, "'\\''")}'`).join('\n')}\n`);
@@ -2539,7 +2710,6 @@ export class ExportService {
 			...(ext !== 'webm' ? ['-movflags', '+faststart'] : []),
 			...['-f', ext, output],
 		];
-		ctx.progress(0.97, { stage: `Joining ${parts.length} segments${sound ? ' and the sound' : ''}` });
 		ctx.log(`ffmpeg ${commandLine(args)}`);
 		await report.time('join', () => this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild }));
 		for (const p of parts) await rm(p.file, { force: true });
@@ -2553,7 +2723,12 @@ export class ExportService {
 	private async renderAudio(
 		planned: PlannedExport,
 		ctx: JobContext,
-		opts: { deliver?: boolean; onProgress?: (fraction: number, stage: string) => void } = { deliver: true },
+		opts: {
+			deliver?: boolean;
+			/** `MixdownOptions.background`. */
+			background?: number;
+			onProgress?: (fraction: number, stage: string) => void;
+		} = { deliver: true },
 	): Promise<MixdownResult> {
 		ctx.progress(0, { stage: 'Mixing audio' });
 		const o = planned.output;
@@ -2591,20 +2766,21 @@ export class ExportService {
 			// every export mixes on a worker, an audio-only one too (its mix's progress comes back from the worker): a
 			// minutes-long mix on the main thread held the engine's event loop (p50 43–52 ms, max 4.2–4.9 s on the PC's
 			// audio-only exports), so requests and MCP health probes went unanswered (wp-note export-performance §15)
-			const pass1 = await workers.mixPass1(
-				{
-					// the mixer reads the audio, the Mix and the settings: the picture's tracks stay here
-					snapshot: { ...planned.snapshot, videoTracks: [] },
-					media,
-					range: planned.range,
-					...(pieces ? { pieces } : {}),
-					length,
-					outputLayout,
-					normalize: o.normalize ?? null,
-					scratchDir,
-				},
-				opts.onProgress ? onProgress : undefined,
-			);
+			const pass1 = () =>
+				workers.mixPass1(
+					{
+						// the mixer reads the audio, the Mix and the settings: the picture's tracks stay here
+						snapshot: { ...planned.snapshot, videoTracks: [] },
+						media,
+						range: planned.range,
+						...(pieces ? { pieces } : {}),
+						length,
+						outputLayout,
+						normalize: o.normalize ?? null,
+						scratchDir,
+					},
+					opts.onProgress ? onProgress : undefined,
+				);
 			return renderMixdown({
 				ff: this.deps.ff,
 				snapshot: planned.snapshot,
@@ -2616,18 +2792,25 @@ export class ExportService {
 				normalize: o.normalize,
 				// the deliverable's encoding: a lossy codec's limiter headroom and the decoded check (deliver.ts)
 				...(opts.deliver
-					? { deliver: deliveryCodecOf(planned), parallel: Math.min(3, Math.max(1, ctx.slots)) }
+					? {
+							deliver: deliveryCodecOf(planned),
+							encodedOnly: true,
+							parallel: Math.min(3, Math.max(1, ctx.slots)),
+						}
 					: {}),
 				scratchDir,
+				...(opts.background ? { background: opts.background } : {}),
 				signal: ctx.signal,
 				onSpawn: ctx.trackChild,
 				onProgress,
 				pass1,
+				mixClip: (req) => workers.mixPass1(req),
 				runner: workers.runner,
 			});
 		});
 		const d = mix.normalized?.delivery;
 		const t = (ms: number) => `${Math.round(ms)} ms`;
+		ctx.log(describeEngine(mix.engine));
 		ctx.log(
 			d
 				? `audio: mixed (${t(mix.mixMs ?? 0)}) and delivered in ${t(performance.now() - t0)} — ${d.passes} passes (${t(d.timings.passesMs)}: ${d.passKinds.converge} converging, ${d.passKinds.alternative} lower-ceiling candidates, ${d.passKinds.probe} probes, ${d.passKinds.rewrite} rewritten), ${d.encodePasses} encodes (${t(d.timings.encodeMs)} summed), decoded checks ${t(d.timings.decodeMs)}${d.cached ? ', reused an earlier delivery of this mix' : ''}${d.encoded ? ', the checked encode is muxed as it is' : ''}`
@@ -2765,6 +2948,8 @@ export class ExportService {
 		const c = planned.output.color;
 		const container = planned.output.encoder?.container;
 		if (!c?.hdr || (container !== 'mp4' && container !== 'mov')) return;
+		// (jasper-render writes them with its own encoder)
+		if (planned.plan.path === 'gpu' && !('ffmpeg' in gpuEncoder(planned.output))) return;
 		const md = c.hdr.masteringDisplay;
 		const p = MASTERING_PRIMARIES[md.primaries];
 		await writeHdrBoxes(
@@ -3094,7 +3279,7 @@ export class ExportService {
 		settings: ExportSettings,
 		file: string,
 	): Promise<{
-		renderPath: 'copy' | 'native' | 'hybrid' | 'remotion';
+		renderPath: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		warnings: { code: string; message: string }[];
 	}> {
 		if (run.kind === 'render' && run.layers?.length) {
@@ -3123,7 +3308,7 @@ export class ExportService {
 		file: string,
 		why: string,
 	): Promise<{
-		renderPath: 'copy' | 'native' | 'hybrid' | 'remotion';
+		renderPath: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		warnings: { code: string; message: string }[];
 	}> {
 		const message = `Frames ${run.start}–${run.end} rendered with their whole stack on the Remotion path instead of split at their adjustment layers: ${why}`;
@@ -3151,7 +3336,7 @@ export class ExportService {
 		settings: ExportSettings,
 		file: string,
 	): Promise<{
-		renderPath: 'copy' | 'native' | 'hybrid' | 'remotion';
+		renderPath: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		warnings: { code: string; message: string }[];
 	}> {
 		const doc = planned.document;
@@ -3305,6 +3490,7 @@ export class ExportService {
 			capabilities: caps,
 			extensions: this.nativeExtensions.all(),
 			...(this.rotoSet ? { rotoSet: this.rotoSet } : {}),
+			...(this.installedFonts ? { installedFonts: this.installedFonts } : {}),
 			...(this.deps.encoders
 				? {
 						selectEncoder: (r) => this.deps.encoders!.select(r),
@@ -3393,16 +3579,16 @@ export class ExportService {
 		ctx: JobContext,
 		req: ExportStartRequest,
 		output: string,
-		opts: { noBFrames?: boolean } = {},
+		opts: { noBFrames?: boolean; withoutGpu?: boolean } = {},
 	): Promise<{
 		frames: number;
-		renderPath: 'copy' | 'native' | 'hybrid' | 'remotion';
+		renderPath: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		warnings: { code: string; message: string }[];
 	}> {
 		ctx.progress(0, { stage: 'Planning' });
 		let planned: PlannedExport;
 		try {
-			planned = await this.plan(req);
+			planned = await this.plan(req, opts.withoutGpu ? { withoutGpu: true } : {});
 		} catch (e) {
 			if (e instanceof PlanError) throw new JobError(e.code, e.message, false, e.detail);
 			throw e;
@@ -3445,7 +3631,7 @@ export class ExportService {
 		ctx.progress(0, { stage: 'Planning' });
 		let planned: PlannedExport;
 		try {
-			planned = await this.plan(req);
+			planned = await this.planOnce(req);
 		} catch (e) {
 			if (e instanceof PlanError) throw new JobError(e.code, e.message, false, e.detail);
 			throw e;
@@ -3488,7 +3674,651 @@ export class ExportService {
 		const runs = this.renderRuns(planned);
 		if (runs) return this.renderWithPreviews(ctx, req, planned, output, runs);
 		if (planned.smart) return this.renderSmart(ctx, req, planned, output, planned.smart);
+		const policy = segmentCachePolicyFromEnv();
+		if (policy && this.cache && this.segmentsCacheable(planned, policy))
+			return this.renderCached(ctx, req, planned, output, policy);
 		return this.renderPlanned(ctx, req, planned, output);
+	}
+
+	/** Whether an export's picture can be joined from separately encoded chunks (segment-cache.ts). */
+	private segmentsCacheable(planned: PlannedExport, policy: SegmentCachePolicy): boolean {
+		const o = planned.output;
+		const seq = planned.snapshot.settings;
+		return (
+			(planned.plan.path === 'native' || planned.plan.path === 'hybrid') &&
+			!!o.encoder &&
+			joinsByCopy(o.encoder.encoder) &&
+			!planned.joined &&
+			!o.alpha &&
+			!o.pixelAspect &&
+			o.fps.num * seq.fps.den === seq.fps.num * o.fps.den &&
+			o.frames === planned.range.end - planned.range.start &&
+			o.durationSec >= policy.fromSec &&
+			// (a routed span is drawn at the sequence's aspect ratio, as `renderRoutes` requires)
+			(!planned.routes || Math.abs(o.width / o.height - seq.width / seq.height) <= 0.01)
+		);
+	}
+
+	/** The native composite as the segment cache's renderer. */
+	private readonly nativeRanges: RangeRenderer = {
+		id: async (planned) => {
+			const { remotion, ff } = this.deps;
+			// (the browser and its GL only when it draws something: the plan of a hybrid export probed it already)
+			const browser =
+				planned.plan.path === 'hybrid'
+					? [remotion.bundleId(), remotion.browserIdentity(), await remotion.renderGl()]
+					: [];
+			return canonicalJson([engineCodeId(), toolId(ff.bins.ffmpeg), ...browser]);
+		},
+		renderRanges: async (ctx, planned, ranges, done) => {
+			const list = [...ranges];
+			const piece: PlannedExport = {
+				...planned,
+				snapshot: snapshotOfRanges(planned.snapshot, ranges),
+				output: { ...planned.output, videoOnly: true },
+				pieces: {
+					list,
+					done: async (p, exact) => {
+						await done(p, exact);
+						list.splice(list.indexOf(p), 1);
+					},
+				},
+			};
+			const masters = await this.report(ctx).time('masters', () => this.collectMgMasters(piece, ctx));
+			if (masters === null) throw new NativePrepareError(new Error('motion-graphic masters are unavailable'));
+			await this.runNative(piece, masters, '', ctx);
+			return [];
+		},
+	};
+
+	/** The GPU renderer as the segment cache's renderer (gpu-render). */
+	private readonly gpuRanges: RangeRenderer = {
+		id: async () => canonicalJson([engineCodeId(), toolId(this.deps.ff.bins.ffmpeg), this.deps.gpu!.id()]),
+		renderRanges: async (ctx, planned, ranges, done) => {
+			const total = ranges.reduce((n, r) => n + r.end - r.start, 0);
+			const byStart = new Map(ranges.map((r) => [r.start, r]));
+			const dir = await mkdtemp(join(dirname(dirname(ranges[0]!.file)), 'run.partial-'));
+			ctx.addPartial(dir);
+			try {
+				const refused = await this.report(ctx).time('gpu', () =>
+					this.deps.gpu!.pieces(ctx, planned, ranges, dir, {
+						file: async (p, file) => {
+							const r = byStart.get(p.start)!;
+							await rename(file, r.file);
+							await done(r, true);
+						},
+						progress: (n) => ctx.progress(n / total, { stage: `Rendering ${n} of ${total} frames` }),
+					}),
+				);
+				return refused.map((p) => ({ start: p.start, end: p.end, reasons: refusalText([p]) }));
+			} finally {
+				await rm(dir, { recursive: true, force: true });
+			}
+		},
+	};
+
+	/** SHA-256 of the files behind the sequence's font faces (one entry per face), and of what its templates load. */
+	private async segmentFonts(planned: PlannedExport): Promise<ChunkKeyInput['fonts']> {
+		const { fonts } = this.deps;
+		const file = (url: string) =>
+			url.startsWith('/fonts/') ? fonts.filePath(url.slice('/fonts/'.length)) : null;
+		const out: { fontId: string | null; face: string; sha256: string | null }[] = [];
+		// (the whole sequence's faces: a range export has the same keys as the whole one)
+		for (const f of previewSnapshot(planned.document, planned.sequenceId).fonts) {
+			const url = fonts.resolve(f.family, f.weight, f.style === 'italic')?.url;
+			out.push({
+				fontId: f.fontId,
+				face: `${f.fontId}|${f.weight}|${f.style}`,
+				sha256: url ? await this.fontHashes.hash(file(url)) : null,
+			});
+		}
+		for (const f of planned.snapshot.fonts)
+			if (f.fontId.startsWith('template:'))
+				out.push({
+					fontId: null,
+					face: `${f.fontId}|${f.weight}|${f.style}|${f.unicodeRange ?? ''}`,
+					sha256: await this.fontHashes.hash(file(f.url)),
+				});
+		for (const [face, url] of Object.entries({ ...planned.snapshot.emoji, ...planned.snapshot.images }))
+			out.push({ fontId: null, face, sha256: url });
+		return out;
+	}
+	private readonly fontHashes = new FileHashCache();
+
+	/** What an encoded chunk holds; refused when its frames are not exact. */
+	private async inspectSegment(
+		planned: PlannedExport,
+		p: RangeOutput,
+		signal: AbortSignal,
+	): Promise<SegmentMeta> {
+		const [piece, crc] = await Promise.all([
+			readPiece(p.file).catch((e) => {
+				if (!(e instanceof BoxError)) throw e;
+				return this.probePiece(p.file, signal);
+			}),
+			fileChecksum(p.file),
+		]);
+		const expected = p.end - p.start;
+		if (
+			piece.times.length !== expected ||
+			!piece.startsWithKey ||
+			!constantRate(piece.times, planned.output.fps)
+		)
+			throw new JobError(
+				'FRAME_COUNT_MISMATCH',
+				`Expected ${expected} frames in frames ${p.start}–${p.end}, starting with a key frame at a constant rate; the segment has ${piece.times.length}`,
+				true,
+				{ expected, actual: piece.times.length },
+			);
+		return { frames: expected, parameters: piece.parameters, reorder: piece.reorder, crc };
+	}
+
+	/** A piece that is not a plain MP4 / MOV (WebM), read by ffprobe. */
+	private async probePiece(file: string, signal: AbortSignal) {
+		const [packets, streams] = await Promise.all([
+			readSourceFrames(this.deps.ff, file, signal),
+			this.deps.ff.probeJson(
+				[
+					...['-show_data_hash', 'SHA256', '-select_streams', 'v:0'],
+					...['-show_entries', 'stream=extradata_hash', file],
+				],
+				{ signal },
+			),
+		]);
+		const { times, reorder, gopStarts } = packets;
+		const parameters =
+			(streams.streams as { extradata_hash?: string }[] | undefined)?.[0]?.extradata_hash ?? '';
+		return { times, reorder, parameters, startsWithKey: gopStarts[0] === 0 };
+	}
+
+	/** Chunks of the next export, drawn while the editor is idle. */
+	readonly ahead: ExportAhead = new ExportAhead({
+		dir: () => join(this.deps.rendersDir, '.last'),
+		missing: async ({ document, revision, sequenceId, settings }) => {
+			const policy = segmentCachePolicyFromEnv();
+			const store = this.segmentStore();
+			if (!policy || !store || !this.deps.gpu || !(await this.deps.gpu.state()).ready) return null;
+			const envelope = { revision, document: adoptDocument(document) };
+			const planned = await this.planOnce({ envelope, sequenceId, settings });
+			if (!keepsGpuChunks(planned, policy)) return null;
+			const chunks = await this.keyedChunks(planned, this.gpuRanges, policy);
+			const there = await Promise.all(chunks.map((c) => store.get(c.key, c.end - c.start)));
+			return { planned, chunks: chunks.filter((_, i) => !there[i]) };
+		},
+		draw: async (ctx, planned, c) => {
+			const store = this.segmentStore();
+			if (!store) return;
+			const dir = store.partialDir(c.key);
+			await mkdir(dir, { recursive: true });
+			ctx.addPartial(dir);
+			const file = join(dir, `picture.${planned.output.encoder!.container}`);
+			try {
+				const refused = await this.gpuRanges.renderRanges(ctx, planned, [{ ...c, file }], async (p) => {
+					await this.keepChunk(planned, c, p, store, ctx.signal);
+				});
+				// (the export draws it on the other path; that takes every core, so not in advance)
+				for (const r of refused) ctx.log(`not drawn in advance: ${r.reasons.join('; ')}`);
+			} finally {
+				await rm(dir, { recursive: true, force: true });
+			}
+		},
+	});
+
+	/** The sound of the next export, rendered while the editor is idle. */
+	readonly soundAhead: SoundAhead = new SoundAhead({
+		dir: () => join(this.deps.rendersDir, '.last'),
+		available: () => !!this.deps.ff.bins.audio?.binary,
+		plan: ({ document, revision, sequenceId, settings }) =>
+			this.planOnce({ envelope: { revision, document: adoptDocument(document) }, sequenceId, settings }),
+		render: async (ctx, planned) => {
+			await this.renderAudio(planned, ctx, { deliver: true, background: ctx.slots });
+		},
+	});
+
+	private segmentStore(): SegmentStore | null {
+		return this.cache ? new SegmentStore(join(this.cache.cacheDir, 'export-segments')) : null;
+	}
+
+	/** The chunks of a planned export with their cache keys. `policy` null: they are not kept. */
+	private async keyedChunks(
+		planned: PlannedExport,
+		renderer: RangeRenderer,
+		policy: SegmentCachePolicy | null,
+	): Promise<KeyedChunk[]> {
+		const routes = (planned.routes ?? []).flatMap((r) =>
+			r.kind === 'render' && r.engine ? [{ ...r, engine: r.engine }] : [],
+		);
+		const chunks = exportChunks({
+			segments: previewSegments(planned.document, planned.sequenceId, {
+				...(planned.captions === undefined ? {} : { captions: planned.captions }),
+			}),
+			range: planned.range,
+			fps: planned.snapshot.settings.fps,
+			forced: routes.flatMap((r) => [r.start, r.end]),
+			policy: policy ?? DEFAULT_CUTS,
+		});
+		const input: ChunkKeyInput = {
+			renderer: await renderer.id(planned),
+			planned,
+			fonts: policy ? await this.segmentFonts(planned) : [],
+		};
+		return chunks.map((c) => {
+			const route = routes.find((r) => c.start >= r.start && c.start < r.end);
+			const key = chunkKey(c, {
+				...input,
+				...(route ? { route: canonicalJson([route.engine, route.layers ?? null]) } : {}),
+			});
+			return { ...c, ...(route ? { route } : {}), key };
+		});
+	}
+
+	/** A rendered chunk, checked and put into `store`; it stays where it is when a file of it changed meanwhile. */
+	private async keepChunk(
+		planned: PlannedExport,
+		c: KeyedChunk,
+		p: RangeOutput,
+		store: SegmentStore | null,
+		signal: AbortSignal,
+	): Promise<CachedSegment> {
+		const meta = await this.inspectSegment(planned, p, signal);
+		// (a file that changed since the plan drew this chunk under the old file's key)
+		const same = await Promise.all(
+			c.mediaIds.map((id) => (planned.media[id] ? fileMatches(planned.media[id].record) : true)),
+		);
+		return store && same.every(Boolean) ? store.commit(c.key, p.file, meta) : { file: p.file, meta };
+	}
+
+	/**
+	 * An export joined from encoded chunks (segment-cache.ts): those an earlier export left are copied, the others are
+	 * rendered (each kept as soon as it is complete, so a cancelled export continues where it stopped) and everything is
+	 * joined with the export's sound. When a chunk cannot be drawn this way (a preparation failed, the encoder wrote
+	 * other parameter sets) the export renders as one, with that path's own fallbacks.
+	 */
+	private async renderCached(
+		ctx: JobContext,
+		req: ExportStartRequest,
+		planned: PlannedExport,
+		output: string,
+		/** Null = the pieces are not kept (the GPU renderer still draws a long range in several). */
+		policy: SegmentCachePolicy | null,
+		mix?: Promise<MixdownResult | null>,
+		/** Pieces were found damaged and dropped already. */
+		again = false,
+	): Promise<Awaited<ReturnType<ExportService['renderPlanned']>>> {
+		const report = this.report(ctx);
+		const o = planned.output;
+		const gpu = planned.plan.path === 'gpu';
+		const renderer = gpu ? this.gpuRanges : this.nativeRanges;
+		const store = policy ? this.segmentStore() : null;
+		const audioP = mix ?? (o.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx));
+		audioP.catch(() => {});
+		const endKeys = report.begin('keys');
+		const keyed = await this.keyedChunks(planned, renderer, policy);
+		const have = new Map<string, CachedSegment>();
+		const missing = new Map<string, KeyedChunk>();
+		const scratch = store?.root ?? join(await ctx.scratchDir(), 'pieces');
+		await mkdir(scratch, { recursive: true });
+		const pin = this.pinFor(ctx) ?? exists;
+		for (const c of keyed) {
+			if (have.has(c.key) || missing.has(c.key)) continue;
+			const hit = store && (await pin(store.dirOf(c.key))) ? await store.get(c.key, c.end - c.start) : null;
+			if (hit) have.set(c.key, hit);
+			else missing.set(c.key, c);
+		}
+		endKeys();
+		const total = Math.max(1, planned.range.end - planned.range.start);
+		const reused = keyed.reduce((n, c) => n + (have.has(c.key) ? c.end - c.start : 0), 0);
+		report.reusedFrames = store ? reused : null;
+		ctx.log(
+			`segments: ${keyed.length} chunks, ${have.size} already encoded: ${reused} of ${total} frames are copied`,
+		);
+		const ext = o.encoder!.container;
+		/** Files of this export only: a chunk whose inputs did not give what they should. */
+		const own: string[] = [];
+		const outputOf = async (c: { start: number; end: number; key: string }): Promise<RangeOutput> => {
+			const dir = store?.partialDir(c.key) ?? join(scratch, c.key);
+			await mkdir(dir, { recursive: true });
+			ctx.addPartial(dir);
+			own.push(dir);
+			return { start: c.start, end: c.end, file: join(dir, `picture.${ext}`) };
+		};
+		const finish = async (c: KeyedChunk, p: RangeOutput, exact: boolean): Promise<void> => {
+			const done = await report.time('frameCheck', () =>
+				this.keepChunk(planned, c, p, exact ? store : null, ctx.signal),
+			);
+			have.set(c.key, done);
+			if (store && done.file !== p.file) await pin(store.dirOf(c.key));
+			waiting.get(c.key)!.resolve(done);
+		};
+		const warnings: { code: string; message: string }[] = [];
+		const whole = async (why: string) => {
+			ctx.log(`segments: ${why}; rendering the export as one`);
+			await stopJoining();
+			report.reusedFrames = null;
+			return this.renderPlanned(
+				ctx,
+				req,
+				gpu ? await this.plan(req, { withoutGpu: true }) : planned,
+				output,
+				audioP,
+			);
+		};
+		const soxr = await hasSoxr(this.deps.ff);
+		const sound = this.segmentSound(planned, audioP, soxr, ctx, ctx.signal);
+		sound.catch(() => {});
+		const same = `${keyed.map((c) => c.key).join()}|${canonicalJson(o.fps)}`;
+		const joinedBefore = missing.size ? false : await this.reuseJoined(same, await sound, output);
+		// The file is written while the pieces are drawn: each goes in as soon as those before it are there.
+		const stop = new AbortController();
+		const waiting = new Map(keyed.map((c) => [c.key, deferred<CachedSegment>()]));
+		for (const [key, part] of have) waiting.get(key)!.resolve(part);
+		const joining = joinedBefore
+			? Promise.resolve()
+			: this.joinChunks(
+					planned,
+					keyed,
+					keyed.map((c) => waiting.get(c.key)!.promise),
+					output,
+					sound,
+					{ ...ctx, signal: AbortSignal.any([ctx.signal, stop.signal]) },
+					await this.replacesFile(req),
+				);
+		joining.catch(() => {});
+		const stopJoining = async () => {
+			stop.abort();
+			for (const w of waiting.values()) w.reject(stop.signal.reason);
+			await joining.catch(() => {});
+		};
+		try {
+			const native = [...missing.values()].filter((c) => !c.route);
+			const nativeFrames = native.reduce((n, c) => n + c.end - c.start, 0);
+			let done = reused;
+			if (native.length) {
+				const outputs = await Promise.all(native.map(outputOf));
+				const chunkOf = new Map(outputs.map((p, i) => [p.file, native[i]!]));
+				const sub: JobContext = {
+					...ctx,
+					progress: (v, extra) => ctx.progress(((done + (v ?? 0) * nativeFrames) / total) * 0.95, extra),
+				};
+				this.runReports.set(sub, report);
+				try {
+					const refused = await renderer.renderRanges(sub, planned, outputs, (p, exact) =>
+						finish(chunkOf.get(p.file)!, p, exact),
+					);
+					if (refused.length) {
+						const why = [...new Set(refused.flatMap((r) => r.reasons))];
+						const text = `${why.slice(0, 10).join('; ')}${why.length > 10 ? `; and ${why.length - 10} more` : ''}`;
+						// (nothing for it to join: the other path makes the file at once)
+						// (nor can another path's pieces of a wide or HDR file be encoded here: they come as Rec. 709)
+						const alone = !('ffmpeg' in gpuEncoder(o)) && !isPlainRec709Output(o.color);
+						if (alone || (refused.length === native.length && !reused)) {
+							const r = await whole(`the GPU renderer cannot draw them (${text})`);
+							return { ...r, warnings: [gpuRefusedWarning(refused, text), ...r.warnings] };
+						}
+						warnings.push(gpuRefusedWarning(refused, text));
+						await this.renderRefused(sub, req, planned, outputs, refused, async (p, exact) =>
+							finish(chunkOf.get(p.file)!, p, exact),
+						);
+					}
+				} catch (e) {
+					warnings.push(...this.takePrepareWarnings(ctx));
+					const blocked = e instanceof JobError && e.code === 'INSUFFICIENT_MEMORY';
+					if (ctx.signal.aborted || blocked || !(e instanceof NativePrepareError)) throw e;
+					return await whole(failureText(e));
+				}
+				warnings.push(...this.takePrepareWarnings(ctx));
+				done += nativeFrames;
+			}
+			for (const c of missing.values()) {
+				if (!c.route) continue;
+				const p = await outputOf(c);
+				const n = c.end - c.start;
+				const sub: JobContext = {
+					...ctx,
+					progress: (v, extra) => ctx.progress(((done + (v ?? 0) * n) / total) * 0.95, extra),
+				};
+				this.runReports.set(sub, report);
+				const res = await this.renderPiece(
+					sub,
+					req,
+					planned,
+					{ ...c.route, start: c.start, end: c.end },
+					{
+						...req.settings,
+						usePreviews: false,
+						videoOnly: true,
+						range: { type: 'custom', startFrame: c.start, endFrame: c.end },
+						engine: c.route.engine,
+					},
+					p.file,
+				);
+				warnings.push(...res.warnings);
+				await finish(c, p, !res.warnings.some((w) => INEXACT_WARNINGS.has(w.code)));
+				done += n;
+			}
+			const parts = keyed.map((c) => have.get(c.key)!);
+			if (new Set(parts.map((p) => p.meta.parameters)).size > 1)
+				return await whole('the segments were encoded with different parameter sets');
+			try {
+				if (!joinedBefore) {
+					const what = `${parts.length} segments${o.videoOnly ? '' : ' and the sound'}`;
+					ctx.progress(0.97, { stage: `Joining ${what}` });
+					await report.time('join', () => joining);
+					await this.keepJoined(same, await sound, output);
+				}
+			} catch (e) {
+				if (!(e instanceof DamagedPieceError) || !store || again) throw e;
+				const bad = new Set<string>();
+				for (const p of new Set(parts))
+					if ((await fileChecksum(p.file).catch(() => null)) !== p.meta.crc) bad.add(p.file);
+				ctx.log(`segments: ${bad.size} kept pieces are damaged; they are drawn again`);
+				for (const file of bad) await store.drop(file);
+				return await this.renderCached(ctx, req, planned, output, policy, audioP, true);
+			}
+		} finally {
+			await stopJoining();
+			for (const dir of own) await rm(dir, { recursive: true, force: true });
+		}
+		return {
+			planned,
+			frames: total,
+			path: planned.plan.path as 'gpu' | 'native' | 'hybrid',
+			remotionOutput: undefined,
+			warnings: dedupeWarnings(warnings),
+			audio: await audioP,
+		};
+	}
+
+	/**
+	 * Pieces the GPU renderer refused, drawn on the path the export would take without it. They join their neighbours by
+	 * stream copy, so the same encoder writes them: FFmpeg's directly, the GPU renderer's from a ProRes intermediate.
+	 */
+	private async renderRefused(
+		ctx: JobContext,
+		req: ExportStartRequest,
+		planned: PlannedExport,
+		outputs: readonly RangeOutput[],
+		refused: readonly { start: number; end: number }[],
+		done: (p: RangeOutput, exact: boolean) => Promise<void>,
+	): Promise<void> {
+		const spans: { start: number; end: number; pieces: RangeOutput[] }[] = [];
+		for (const r of refused) {
+			const p = outputs.find((x) => x.start === r.start)!;
+			const last = spans.at(-1);
+			if (last?.end === r.start) {
+				last.end = r.end;
+				last.pieces.push(p);
+			} else spans.push({ start: r.start, end: r.end, pieces: [p] });
+		}
+		const direct = 'ffmpeg' in gpuEncoder(planned.output);
+		const seq = planned.snapshot.settings;
+		const settingsOf = (r: { start: number; end: number }): ExportSettings => ({
+			...req.settings,
+			engine: 'auto',
+			usePreviews: false,
+			smartRender: false,
+			videoOnly: true,
+			range: { type: 'custom', startFrame: r.start, endFrame: r.end },
+		});
+		const scratch = await ctx.scratchDir();
+		for (const s of spans) {
+			if (direct) {
+				for (const p of s.pieces) {
+					const res = await this.renderToFile(ctx, { ...req, settings: settingsOf(p) }, p.file, {
+						withoutGpu: true,
+					});
+					await done(p, !res.warnings.some((w) => INEXACT_WARNINGS.has(w.code)));
+				}
+				continue;
+			}
+			const file = join(scratch, `refused-${s.start}.mov`);
+			const settings: ExportSettings = {
+				...settingsOf(s),
+				container: 'mov',
+				video: {
+					codec: 'prores',
+					proresProfile: '4444',
+					width: seq.width,
+					height: seq.height,
+					frameRate: { num: seq.fps.num, den: seq.fps.den },
+					scaling: 'stretch',
+					quality: { mode: 'crf', value: 10 },
+					encoderSpeed: 'fast',
+				},
+			};
+			const res = await this.renderToFile(ctx, { ...req, settings }, file, { withoutGpu: true });
+			const exact = !res.warnings.some((w) => INEXACT_WARNINGS.has(w.code));
+			const dir = join(scratch, `refused-${s.start}`);
+			const left = await this.deps.gpu!.encodeFile(ctx, planned, file, s, s.pieces, dir, async (p, f) => {
+				const out = s.pieces.find((x) => x.start === p.start)!;
+				await rename(f, out.file).catch(async (e: NodeJS.ErrnoException) => {
+					if (e.code !== 'EXDEV') throw e;
+					await copyFile(f, out.file);
+				});
+				await done(out, exact);
+			});
+			if (left.length) throw new JobError('GPU_ENCODE_FAILED', refusalText(left).join('; '), false);
+			await rm(file, { force: true });
+		}
+	}
+
+	/** Files joined lately: the pieces and the sound they were made from → the file as it was written. */
+	private readonly joined = new Map<string, { file: string; size: number; mtimeMs: number }>();
+
+	/** An export of the same pieces and sound is the file of the earlier one, while nobody changed that. */
+	private async reuseJoined(pieces: string, sound: string | null, output: string): Promise<boolean> {
+		const last = this.joined.get(`${pieces}|${sound && (await fileChecksum(sound))}`);
+		if (!last) return false;
+		try {
+			const st = await stat(last.file);
+			if (st.size !== last.size || st.mtimeMs !== last.mtimeMs) return false;
+			await rm(output, { force: true });
+			await link(last.file, output);
+			return true;
+		} catch {
+			return false;
+		}
+	}
+	private async keepJoined(pieces: string, sound: string | null, file: string): Promise<void> {
+		const { size, mtimeMs } = await stat(file);
+		this.joined.set(`${pieces}|${sound && (await fileChecksum(sound))}`, { file, size, mtimeMs });
+		if (this.joined.size > 8) this.joined.delete(this.joined.keys().next().value!);
+	}
+
+	/** Whether the export replaces a file: `copyReplacing` then waits until the new one is on the disk. */
+	private async replacesFile(req: ExportStartRequest): Promise<boolean> {
+		const to = req.settings.destination;
+		return to?.type === 'path' && to.overwrite === true && (await exists(to.path));
+	}
+
+	/** Pieces whose checksum was right since the engine started, as they were then: read again only when they changed. */
+	private readonly checkedPieces = new Map<string, string>();
+
+	/** Joins chunks and the sound by stream copy as they come, every frame on the export's own frame grid. */
+	private async joinChunks(
+		planned: PlannedExport,
+		chunks: readonly { start: number; end: number }[],
+		coming: readonly Promise<CachedSegment>[],
+		output: string,
+		soundP: Promise<string | null>,
+		ctx: JobContext,
+		sync: boolean,
+	): Promise<void> {
+		const all = Promise.all(coming);
+		all.catch(() => {});
+		const seen = new Map<string, string>();
+		const pieces = coming.map((c) =>
+			c.then(async (p) => {
+				const { ino, size, mtimeMs } = await stat(p.file);
+				const now = `${ino}:${size}:${mtimeMs}`;
+				seen.set(p.file, now);
+				return { file: p.file, crc: this.checkedPieces.get(p.file) === now ? null : p.meta.crc };
+			}),
+		);
+		for (const p of pieces) p.catch(() => {});
+		const sound = await soundP;
+		if (await this.joinFiles(planned, pieces, output, sound, ctx, sync)) {
+			if (this.checkedPieces.size > 10_000) this.checkedPieces.clear();
+			for (const [file, as] of seen) this.checkedPieces.set(file, as);
+			return;
+		}
+		const o = planned.output;
+		const ext = o.encoder!.container;
+		const parts = await all;
+		const list = join(await ctx.scratchDir(), 'chunks.txt');
+		const files = parts.map((p) => p.file);
+		await writeFile(list, pieceList(files, chunks, o.fps));
+		const args = [
+			...['-f', 'concat', '-safe', '0', '-i', list],
+			...(sound ? ['-i', sound] : []),
+			...['-map', '0:v:0'],
+			...(sound ? ['-map', '1:a:0', '-c', 'copy'] : ['-c:v', 'copy', '-an']),
+			...['-bsf:v', joinTiming(Math.max(...parts.map((p) => p.meta.reorder)), o.fps)],
+			...(ext === 'webm' ? [] : ['-movflags', '+faststart']),
+			...['-f', ext, output],
+		];
+		ctx.log(`ffmpeg ${commandLine(args)}`);
+		await this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild });
+		const joined = await readSourceFrames(this.deps.ff, output, ctx.signal);
+		if (joined.times.length !== o.frames || !constantRate(joined.times, o.fps))
+			throw new JobError(
+				'FRAME_COUNT_MISMATCH',
+				`Expected ${o.frames} frames at a constant rate, the output has ${joined.times.length}`,
+				true,
+				{ expected: o.frames, actual: joined.times.length },
+			);
+	}
+
+	/**
+	 * Joins pieces and sound with this engine's own writer (mp4-join.ts). False = not files it can join: FFmpeg does
+	 * (WebM, sample descriptions that are not the same, a layout it does not read).
+	 */
+	private async joinFiles(
+		planned: PlannedExport,
+		pieces: readonly Promise<PieceFile>[],
+		output: string,
+		sound: string | null,
+		ctx: JobContext,
+		sync = false,
+	): Promise<boolean> {
+		const { encoder, frames, fps } = planned.output;
+		const ext = encoder?.container ?? 'mp4';
+		if (ext === 'webm') return false;
+		try {
+			// (sample descriptions of sound are not the same in the two: FFmpeg writes them for the container)
+			if (sound && (await isQuickTime(sound)) !== (ext === 'mov')) {
+				const file = join(await ctx.scratchDir(), `copied-sound.${ext}`);
+				const args = ['-i', sound, '-map', '0:a:0', '-c', 'copy', '-f', ext, file];
+				await this.deps.ff.run(args, { signal: ctx.signal, onSpawn: ctx.trackChild });
+				sound = file;
+			}
+			await joinPieces({ pieces, frames, sound, fps, output, sync, signal: ctx.signal });
+			return true;
+		} catch (e) {
+			if (!(e instanceof BoxError)) throw e;
+			ctx.log(`joining with ffmpeg: ${e.message}`);
+			return false;
+		}
 	}
 
 	/**
@@ -3506,16 +4336,25 @@ export class ExportService {
 		req: ExportStartRequest,
 		planned: PlannedExport,
 		output: string,
+		/** The export's mix when it was started already. */
+		mix?: Promise<MixdownResult | null>,
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
-		path: 'copy' | 'native' | 'hybrid' | 'remotion';
+		path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		remotionOutput: 'direct' | 'intermediate' | undefined;
 		warnings: { code: string; message: string }[];
 		audio: MixdownResult | null;
 	}> {
 		// routing.ts: an export routed per span renders its pieces on their paths and joins them
-		if (planned.routes) return this.renderRoutes(ctx, req, planned, output, planned.routes);
+		if (planned.routes) return this.renderRoutes(ctx, req, planned, output, planned.routes, mix);
+		if (planned.plan.path === 'gpu') {
+			const policy = segmentCachePolicyFromEnv();
+			const kept = policy && keepsGpuChunks(planned, policy) ? policy : null;
+			return this.renderCached(ctx, req, planned, output, kept, mix);
+		}
+		const gpu = this.deps.gpu?.known;
+		if (gpu && !gpu.ready) ctx.log(`gpu: not used: ${gpu.reason}`);
 		const encoder = planned.output.encoder;
 		let frames = 0;
 		let remotionOutput: 'direct' | 'intermediate' | undefined;
@@ -3526,7 +4365,7 @@ export class ExportService {
 		// A lossy normalised delivery (the decoded check's encodes) runs alongside the native picture render, which then
 		// writes the picture alone; the two are joined by stream copy (`runNativeAlongside`). Else the mix comes first.
 		const alongside = path === 'native' && this.deliveryEncodes(planned);
-		const audioP = planned.output.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx);
+		const audioP = mix ?? (planned.output.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx));
 		audioP.catch(() => {});
 		// The mixdown runs while the native path prepares (bakes) its layers; the composite waits for it.
 		let audio: MixdownResult | null = null;
@@ -3698,7 +4537,7 @@ export class ExportService {
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
-		path: 'copy' | 'native' | 'hybrid' | 'remotion';
+		path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		remotionOutput: 'direct' | 'intermediate' | undefined;
 		warnings: { code: string; message: string }[];
 		audio: MixdownResult | null;
@@ -3874,7 +4713,7 @@ export class ExportService {
 		dir: string,
 		r: {
 			frames: number;
-			path: 'copy' | 'native' | 'hybrid' | 'remotion' | 'audio';
+			path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion' | 'audio';
 			remotionOutput: 'direct' | 'intermediate' | undefined;
 			warnings: { code: string; message: string }[];
 			audio: MixdownResult | null;
@@ -3949,7 +4788,7 @@ export class ExportService {
 		// (when the file's audio stream is the delivery's checked encode, copied, its decoded numbers are the check's: the
 		// same bits, decoded by the same ffmpeg — no second decode)
 		const copied = audio ? deliveredEncode(planned, audio) : null;
-		const checked = copied ? audio?.normalized?.delivery.decoded : null;
+		const checked = copied ? audio?.encoded?.loudness : null;
 		const decodeFile = async () => {
 			try {
 				return await measureEncodedAudio({
@@ -4031,6 +4870,7 @@ export class ExportService {
 			...(creditsResult ? { credits: creditsResult } : {}),
 			planId: planned.plan.planId,
 			...(report.pipeline && (path === 'native' || path === 'hybrid') ? { pipeline: report.pipeline } : {}),
+			...(report.reusedFrames !== null ? { reusedFrames: report.reusedFrames } : {}),
 		};
 		endFinish();
 		const timings = report.timings();
@@ -4056,6 +4896,8 @@ export class ExportService {
 		ctx: JobContext,
 		req: Pick<StillRequest, 'envelope' | 'sequenceId' | 'frame' | 'width' | 'alpha'>,
 		output: string,
+		/** `inTurn`: runs what is drawn on another path than the GPU's. */
+		o: { withoutGpu?: boolean; inTurn?: <T>(work: () => Promise<T>) => Promise<T> } = {},
 	): Promise<{
 		planned: PlannedExport;
 		path: PlannedExport['plan']['path'];
@@ -4076,6 +4918,7 @@ export class ExportService {
 			settings,
 			rangeOverride: { start: req.frame, end: req.frame + 1 },
 			still: true,
+			withoutGpu: !!o.withoutGpu || !!req.alpha,
 		};
 		try {
 			planned = await planExport(input, {
@@ -4102,9 +4945,19 @@ export class ExportService {
 			planned.output.height = Math.max(2, Math.round((req.width * seqH) / seqW / 2) * 2);
 			planned.output.scaling = 'stretch';
 		}
+		const warnings: { code: string; message: string }[] = [];
+		if (planned.plan.path === 'gpu') {
+			const why = await this.gpuStill(ctx, planned, req.frame, output);
+			if (why === null) return { planned, path: 'gpu', warnings };
+			ctx.log(`still: the GPU renderer cannot draw frame ${req.frame}: ${why}`);
+			const again = () => this.renderStillPng(ctx, req, output, { withoutGpu: true });
+			const other = await (o.inTurn ? o.inTurn(again) : again());
+			const refusal = gpuRefusedWarning([planned.range], why);
+			return { ...other, warnings: [refusal, ...other.warnings] };
+		}
+		if (o.inTurn) return o.inTurn(() => this.renderStillPng(ctx, req, output, { withoutGpu: true }));
 		let path = planned.plan.path;
 		let masters = new Map<string, string>();
-		const warnings: { code: string; message: string }[] = [];
 		if (path === 'native' || path === 'hybrid') {
 			const m = await this.report(ctx).time('masters', () => this.collectMgMasters(planned, ctx));
 			if (m === null) path = 'remotion';
@@ -4146,6 +4999,24 @@ export class ExportService {
 			warnings.push(...this.takePrepareWarnings(ctx));
 		}
 		return { planned, path, warnings };
+	}
+
+	/** One frame by the GPU renderer into the PNG `output`; why it cannot draw it, or null. */
+	private async gpuStill(
+		ctx: JobContext,
+		planned: PlannedExport,
+		frame: number,
+		output: string,
+	): Promise<string | null> {
+		const scale = planned.output.width / planned.snapshot.settings.width;
+		if (scale > 1) return 'the picture is larger than the sequence';
+		const { pictures, refusals } = await this.report(ctx).time('gpu', () =>
+			this.deps.gpu!.stills(planned, [frame], { scale, format: 'png', signal: ctx.signal }),
+		);
+		const picture = pictures.get(frame);
+		if (!picture) return refusalText([{ refusals }]).join('; ') || 'it was not drawn';
+		await writeFile(output, picture.bytes);
+		return null;
 	}
 
 	private async runStill(ctx: JobContext): Promise<unknown> {
@@ -4407,30 +5278,36 @@ export class ExportService {
 		ctx.addPartial(dir);
 		const total = req.cells.length;
 		const cells: StillSheetResult['cells'] = [];
-		const warnings: { code: string; message: string }[] = [];
+		const warnings: { code: string; message: string }[][] = [];
 		let first: PlannedExport | null = null;
-		for (const [i, cell] of req.cells.entries()) {
-			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
-			ctx.progress(i / total, { stage: `Frame ${i + 1} of ${total}` });
+		let done = 0;
+		/** Of the cells drawn at once, the only one on another path than the GPU's: that one takes every core. */
+		let slow: Promise<unknown> = Promise.resolve();
+		const draw = async (i: number) => {
+			const cell = req.cells[i]!;
+			const still = {
+				envelope: withHiddenClips(req.documents[cell.document]!, cell.sequenceId, cell.hide),
+				sequenceId: cell.sequenceId,
+				frame: cell.frame,
+				...(req.width ? { width: req.width } : {}),
+			};
+			// (one after the other, a cell reports its own progress)
 			const part: JobContext = {
 				...ctx,
 				job: ctx.job,
-				progress: (p, extra) => ctx.progress(p === null ? null : (i + Math.min(1, p)) / total, extra),
+				progress: (p, extra) =>
+					lanes === 1 && ctx.progress(p === null ? null : (i + Math.min(1, p)) / total, extra),
+			};
+			const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+				const mine = slow.then(work);
+				slow = mine.catch(() => {});
+				return mine;
 			};
 			try {
-				const r = await this.renderStillPng(
-					part,
-					{
-						envelope: withHiddenClips(req.documents[cell.document]!, cell.sequenceId, cell.hide),
-						sequenceId: cell.sequenceId,
-						frame: cell.frame,
-						...(req.width ? { width: req.width } : {}),
-					},
-					join(dir, `cell-${i}.png`),
-				);
+				const r = await this.renderStillPng(part, still, join(dir, `cell-${i}.png`), { inTurn });
 				first ??= r.planned;
-				warnings.push(...r.warnings);
-				cells.push({
+				warnings[i] = r.warnings;
+				cells[i] = {
 					index: i,
 					url: `/renders/${ctx.job.id}/cells/${i}`,
 					document: cell.document,
@@ -4438,7 +5315,7 @@ export class ExportService {
 					frame: cell.frame,
 					...(cell.tag ? { tag: cell.tag } : {}),
 					renderPath: r.path,
-				});
+				};
 			} catch (e) {
 				if (ctx.signal.aborted || !(e instanceof JobError)) throw e;
 				throw new JobError(
@@ -4451,16 +5328,37 @@ export class ExportService {
 					},
 				);
 			}
-		}
+		};
+		const lanes = this.deps.gpu && (await this.deps.gpu.state()).ready ? SHEET_LANES : 1;
+		let next = 0;
+		let failed = false;
+		const lane = async () => {
+			while (next < total && !failed) {
+				if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
+				const i = next++;
+				ctx.progress(done / total, { stage: `Frame ${done + 1} of ${total}` });
+				await draw(i).catch((e) => {
+					failed = true;
+					throw e;
+				});
+				done++;
+			}
+		};
+		const ended = await Promise.allSettled(Array.from({ length: lanes }, lane));
+		const error = ended.find((r) => r.status === 'rejected');
+		if (error) throw error.reason;
 		if (first) this.commitRefs(ctx, first, 'still');
 		await rm((ctx.input as { request: string }).request, { force: true });
 		return {
 			cells,
 			...(req.meta ? { meta: req.meta } : {}),
-			...(warnings.length ? { warnings: dedupeWarnings(warnings) } : {}),
+			...(warnings.flat().length ? { warnings: dedupeWarnings(warnings.flat()) } : {}),
 		};
 	}
 }
+
+/** Cells of a sheet the GPU renderer draws at once. */
+const SHEET_LANES = 4;
 
 /** A still of `envelope` with `hide`'s clips off (the document given is not changed). */
 function withHiddenClips(
@@ -4469,13 +5367,45 @@ function withHiddenClips(
 	hide: readonly string[] | undefined,
 ): StillSheetRequest['documents'][number] {
 	if (!hide?.length) return envelope;
-	const document = structuredClone(envelope.document) as {
-		sequences?: Record<string, { clips?: Record<string, { enabled?: boolean }> }>;
-	};
-	const clips = document.sequences?.[sequenceId]?.clips;
-	if (clips) for (const id of hide) if (clips[id]) clips[id].enabled = false;
-	return { ...envelope, document };
+	let base: ProjectDocument;
+	try {
+		base = loadedDocument(envelope);
+	} catch {
+		return envelope; // (planning the cell reports it)
+	}
+	const seq = base.sequences[sequenceId];
+	if (!seq) return envelope;
+	const off = new Set(hide);
+	const clips: typeof seq.clips = Object.create(null);
+	for (const [id, c] of Object.entries(seq.clips)) clips[id] = off.has(id) ? { ...c, enabled: false } : c;
+	const sequences: typeof base.sequences = Object.assign(Object.create(null), base.sequences, {
+		[sequenceId]: { ...seq, clips },
+	});
+	return { ...envelope, document: adoptDocument({ ...base, sequences }) };
 }
+
+const PATH_ORDER = ['copy', 'gpu', 'native', 'hybrid', 'remotion'] as const;
+/** The path to name for a file made of parts: the slower one. */
+const slowerPath = <A extends (typeof PATH_ORDER)[number]>(a: A, b: (typeof PATH_ORDER)[number]): A =>
+	PATH_ORDER.indexOf(b) > PATH_ORDER.indexOf(a) ? (b as A) : a;
+
+/** Whether the chunks of an export on the GPU path go to the segment cache. */
+const keepsGpuChunks = (p: PlannedExport, policy: SegmentCachePolicy): boolean =>
+	p.plan.path === 'gpu' && !p.smart && !p.joined && !p.deliverable && p.output.durationSec >= policy.fromSec;
+
+/** Pieces of an export whose chunks are not kept. */
+const DEFAULT_CUTS = { minSec: 2, maxSec: 10 };
+
+const gpuRefusedWarning = (refused: readonly { start: number; end: number }[], why: string) => {
+	const frames = refused.reduce((n, r) => n + r.end - r.start, 0);
+	return {
+		code: 'GPU_REFUSED',
+		message: `${frames} frames were rendered on another path: ${why}`,
+	};
+};
+
+/** Warnings of a render that is delivered but not kept for other exports. */
+const INEXACT_WARNINGS = new Set(['SOURCE_DECODE_ERRORS']);
 
 function dedupeWarnings(w: readonly { code: string; message: string }[]) {
 	const seen = new Set<string>();
@@ -4566,11 +5496,9 @@ export function killedComposite(e: unknown, inputs: number, cancelled: boolean):
 }
 
 function deliveredEncode(p: PlannedExport, audio: MixdownResult | null): string | null {
-	const n = audio?.normalized;
-	const file = n?.delivery.encoded;
-	if (!file || !n.codec) return null;
+	if (!audio?.encoded) return null;
+	const { file, codec: c } = audio.encoded;
 	const want = deliveryCodecOf(p);
-	const c = n.codec;
 	return want.codec === c.codec &&
 		want.bits === c.bits &&
 		want.bitrateKbps === c.bitrateKbps &&
@@ -4589,9 +5517,10 @@ function audioStream(
 	audio: MixdownResult | null,
 	soxr: boolean,
 ): { file: string; args: string[] } | null {
-	if (!audio?.path) return null;
+	if (!audio) return null;
 	const enc = deliveredEncode(p, audio);
 	if (enc) return { file: enc, args: ['-c:a', 'copy'] };
+	if (!audio.path) throw new JobError('MIXDOWN_FAILED', 'The mix was encoded for another format', true);
 	const o = p.output;
 	return {
 		file: audio.path,
@@ -4717,7 +5646,7 @@ function deliveryWarnings(
 function preEncodePeakOf(
 	audio: MixdownResult | null,
 ): { truePeakDbtp: number; atSec: number | null; integratedLufs: number | null } | null {
-	if (!audio?.path || audio.normalized || !Number.isFinite(audio.loudness.truePeakDb)) return null;
+	if (!audio || audio.normalized || !Number.isFinite(audio.loudness.truePeakDb)) return null;
 	const at = audio.truePeakAt;
 	return {
 		truePeakDbtp: audio.loudness.truePeakDb,
@@ -4789,11 +5718,22 @@ function withExtension(dest: string, ext: string): string {
 		: dest + ext;
 }
 
+/** Gives the finished file `src` a second name, without copying its bytes: false = the disk cannot (another one…). */
+async function linked(src: string, dest: string): Promise<boolean> {
+	try {
+		await link(src, dest);
+		return true;
+	} catch (e) {
+		if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw e;
+		return false;
+	}
+}
+
 /**
- * Copies to `dest`, replacing a file there atomically (start_export `overwrite`): the bytes go to a hidden temporary
- * file in the same folder (claimed through `claimed` first, so a cancelled job deletes it), are synced, and the
- * temporary file is renamed over `dest`, then the folder is synced. The old file stays until the new one is complete;
- * a failure or cancel leaves it untouched. `replaced`: a file was there.
+ * Places a finished file at `dest` (a hard link, or a copy where the disk has none), replacing a file there atomically (start_export `overwrite`): the bytes go to a hidden temporary
+ * file in the same folder (claimed through `claimed` first, so a cancelled job deletes it), are synced when a file is
+ * there to replace, and the temporary file is renamed over `dest`. The old file stays until the new one is complete; a
+ * failure or cancel leaves it untouched. `replaced`: a file was there.
  */
 export async function copyReplacing(
 	src: string,
@@ -4804,34 +5744,35 @@ export async function copyReplacing(
 	await mkdir(dir, { recursive: true });
 	opts.signal?.throwIfAborted();
 	const tmp = join(dir, `.${basename(dest)}.${randomBytes(6).toString('hex')}.partial`);
-	const out = await open(tmp, 'wx');
 	opts.claimed?.(tmp);
 	try {
-		// the stream closes `out` when it ends (a FileHandle cannot close under an open stream); sync through a new handle
-		await pipeline(createReadStream(src), out.createWriteStream(), { signal: opts.signal });
-		const fh = await open(tmp, 'r+');
-		try {
-			await fh.sync();
-		} finally {
-			await fh.close();
-		}
-		opts.signal?.throwIfAborted();
+		if (!(await linked(src, tmp)))
+			await pipeline(createReadStream(src), createWriteStream(tmp, { flags: 'wx' }), { signal: opts.signal });
 		const replaced = await stat(dest).then(
 			(st) => st.isFile(),
 			() => false,
 		);
+		// (the old file goes only when the new one is on the disk; with none there is nothing to keep safe)
+		if (replaced) {
+			const fh = await open(tmp, 'r+');
+			try {
+				await fh.sync();
+			} finally {
+				await fh.close();
+			}
+		}
+		opts.signal?.throwIfAborted();
 		await rename(tmp, dest);
-		await fsyncDir(dir);
+		if (replaced) await fsyncDir(dir);
 		return { path: dest, replaced };
 	} catch (e) {
-		await out.close().catch(() => undefined);
 		await rm(tmp, { force: true }).catch(() => undefined);
 		throw e;
 	}
 }
 
 /**
- * Copies to `dest`, appending " (2)", " (3)"… instead of overwriting (S04:EX-007). The name is claimed with an
+ * Places a finished file at `dest` (a hard link, or a copy where the disk has none), appending " (2)", " (3)"… instead of overwriting (S04:EX-007). The name is claimed with an
  * exclusive create (no race with another export picking the same name) and reported through `claimed` before
  * any byte is written, so a cancelled job can delete it; the copy stops when `signal` aborts (mcp-cli §2).
  */
@@ -4846,21 +5787,22 @@ export async function copyNoOverwrite(
 	for (let i = 1; ; i++) {
 		const candidate = i === 1 ? dest : join(dirname(dest), `${stem} (${i})${ext}`);
 		opts.signal?.throwIfAborted();
-		let out: FileHandle;
+		let out: FileHandle | null;
 		try {
-			out = await open(candidate, 'wx');
+			out = (await linked(src, candidate)) ? null : await open(candidate, 'wx');
 		} catch (e) {
 			if ((e as NodeJS.ErrnoException).code === 'EEXIST') continue;
 			throw e;
 		}
 		opts.claimed?.(candidate);
 		try {
-			await pipeline(createReadStream(src), out.createWriteStream(), { signal: opts.signal });
+			opts.signal?.throwIfAborted();
+			if (out) await pipeline(createReadStream(src), out.createWriteStream(), { signal: opts.signal });
 		} catch (e) {
 			await rm(candidate, { force: true }).catch(() => undefined);
 			throw e;
 		} finally {
-			await out.close().catch(() => undefined);
+			await out?.close().catch(() => undefined);
 		}
 		return candidate;
 	}
@@ -4886,4 +5828,15 @@ function offlineSpansOf(planned: PlannedExport): OfflineSpan[] {
 		at += part.range.end - part.range.start;
 	}
 	return out;
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve(v: T): void; reject(e: unknown): void } {
+	let resolve!: (v: T) => void;
+	let reject!: (e: unknown) => void;
+	const promise = new Promise<T>((a, b) => {
+		resolve = a;
+		reject = b;
+	});
+	promise.catch(() => {});
+	return { promise, resolve, reject };
 }

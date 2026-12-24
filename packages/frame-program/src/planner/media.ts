@@ -4,13 +4,16 @@ import {
 	type FramePick,
 	type FrameTimes,
 	frameIndexAt,
+	type MediaAsset,
 	type MediaHandle,
 	pickFrames,
 	type Rational,
 	type TimeInterpolation,
 } from '@jasper/project';
 import type { ResourceRef, SourceDef, VideoColor } from '../contract.ts';
+import { UNMATTE_FS } from '../shaders/layer.ts';
 import type { Emitter } from './emit.ts';
+import { uniform } from './plan-passes.ts';
 
 /** What the planner must know of a video file (the engine's probe). */
 export type VideoFacts = {
@@ -30,6 +33,27 @@ export function assumedVideoColor(height: number): VideoColor {
 	return { matrix: height >= 720 ? 'bt709' : 'bt601', range: 'tv', siting: 'center', bitDepth: 8 };
 }
 
+/** What the probe of a media says of its video; null = it has none. */
+export function videoFactsOf(asset: Pick<MediaAsset, 'probe'>): VideoFacts | null {
+	const v = asset.probe.streams.find((s) => s.type === 'video');
+	if (v?.type !== 'video') return null;
+	const m = v.color.matrix;
+	// Untagged footage is BT.709 whatever its size, as previews and exports have always shown it (docs/wp-notes/time.md §15).
+	const matrix = /^bt2020/.test(m)
+		? 'bt2020'
+		: m === 'bt470bg' || m === 'smpte170m'
+			? 'bt601'
+			: /^(?:gbr|rgb)$/.test(m)
+				? 'rgb'
+				: 'bt709';
+	return {
+		rate: v.frameRate,
+		frames: null,
+		...(asset.probe.variableFrameRate ? { variable: true } : {}),
+		color: { matrix, range: v.color.range, siting: 'center', bitDepth: v.bitDepth },
+	};
+}
+
 export class VideoFile {
 	readonly source: number;
 	private readonly table: FrameTimes | null;
@@ -37,9 +61,11 @@ export class VideoFile {
 	constructor(
 		private readonly emit: Emitter,
 		id: string,
-		def: Extract<SourceDef, { kind: 'video' }>,
+		readonly def: VideoSource,
 		private readonly facts: VideoFacts,
 		private readonly loop: boolean,
+		/** What is left to do to its alpha. */
+		private readonly alpha: { matte: readonly number[]; invert: boolean } | null = null,
 	) {
 		this.source = emit.source(`video:${id}`, () => def);
 		this.table = facts.times
@@ -63,7 +89,8 @@ export class VideoFile {
 
 	/** The picture at file time `flicks`. */
 	at(flicks: number): ResourceRef {
-		if (!this.table) return this.emit.use(this.source, 'at', -1, Math.max(0, Math.round(flicks)));
+		if (!this.table)
+			return this.upright(this.emit.use(this.source, 'at', -1, Math.max(0, Math.round(flicks))));
 		return this.frame(frameIndexAt(this.table, this.seconds(flicks)));
 	}
 
@@ -73,33 +100,49 @@ export class VideoFile {
 		const start = times
 			? times[index]! * FLICKS_PER_SECOND
 			: (index * rate.den * FLICKS_PER_SECOND) / rate.num;
-		return this.emit.use(this.source, 'nearest', index, Math.round(start));
+		return this.upright(this.emit.use(this.source, 'nearest', index, Math.round(start)));
+	}
+
+	/** The stored picture with its alpha as interpreted. */
+	private upright(ref: ResourceRef): ResourceRef {
+		const { alpha, def, emit } = this;
+		if (!alpha || (!alpha.invert && alpha.matte.every((v) => v === 0))) return ref;
+		return emit.pass({
+			label: 'unmatte',
+			fragment: UNMATTE_FS,
+			size: def,
+			inputs: { u_in: { ref, filter: 'nearest' } },
+			uniforms: [[uniform('u_matte', ...alpha.matte), uniform('u_invert', alpha.invert ? 1 : 0)]],
+		});
 	}
 }
 
-/** The source of a project video, or the reason no executor can decode it as interpreted. */
-export function videoSourceDef(
+type VideoSource = Extract<SourceDef, { kind: 'video' }>;
+
+/** A project video as its interpretation reads it. */
+export function videoFile(
+	emit: Emitter,
 	mediaId: string,
 	m: MediaHandle,
 	facts: VideoFacts,
-	file?: string,
-): Extract<SourceDef, { kind: 'video' }> | { refused: string } {
+	loop: boolean,
+): VideoFile {
 	const a = m.pixel?.alpha;
-	if (a?.mode === 'premultiplied' && a.matte.some((v) => v > 0))
-		return { refused: 'alpha matted with a colour' };
 	const field = m.pixel?.deinterlace;
-	return {
+	// What a decoder cannot undo itself: a file premultiplied over a colour, an alpha ignored and then inverted.
+	const own = a && (a.mode === 'premultiplied' || (a.mode === 'ignore' && a.invert)) ? a : null;
+	const def: VideoSource = {
 		kind: 'video',
 		mediaId,
-		...(file ? { file } : {}),
 		width: m.width ?? 1,
 		height: m.height ?? 1,
 		opaque: !m.alpha,
 		color: facts.color,
-		alpha: !m.alpha ? 'none' : a?.mode === 'premultiplied' ? 'premultiplied' : 'straight',
-		...(a?.invert ? { invertAlpha: true } : {}),
+		alpha: !m.alpha || a?.mode === 'ignore' ? 'none' : own ? 'premultiplied' : 'straight',
+		...(a?.invert && !own ? { invertAlpha: true } : {}),
 		rotation: m.rotation ?? 0,
 		...(field ? { deinterlace: field === 'upper' ? ('top' as const) : ('bottom' as const) } : {}),
-		store: 'rgba8',
+		store: emit.deep && facts.color.bitDepth > 8 ? 'rgba16f' : 'rgba8',
 	};
+	return new VideoFile(emit, mediaId, def, facts, loop, own);
 }

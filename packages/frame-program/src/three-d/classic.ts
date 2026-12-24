@@ -277,6 +277,7 @@ void main() {
 
 export const CLASSIC_DOF_INIT_FS = `#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler2D;
 uniform sampler2D u_atlas;
 uniform vec4 u_rect;
@@ -306,6 +307,7 @@ void main() {
 
 export const CLASSIC_COPY_FS = `#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler2D;
 uniform sampler2D u_src;
 out vec4 fragColor;
@@ -314,6 +316,7 @@ void main() { fragColor = texelFetch(u_src, ivec2(gl_FragCoord.xy), 0); }
 
 export const CLASSIC_DOF_SCAN_FS = `#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler2D;
 uniform sampler2D u_prev;
 uniform int u_step;
@@ -328,6 +331,7 @@ void main() {
 
 export const CLASSIC_DOF_GATHER_FS = `#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler2D;
 uniform sampler2D u_prefix;
 uniform sampler2D u_spans;

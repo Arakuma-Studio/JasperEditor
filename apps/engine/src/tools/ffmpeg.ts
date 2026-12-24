@@ -22,7 +22,15 @@ import {
 	restrictProbeArgs,
 } from './protocols.ts';
 
-type BinaryPaths = { ffmpeg: string | null; ffprobe: string | null };
+type BinaryPaths = {
+	ffmpeg: string | null;
+	ffprobe: string | null;
+	/**
+	 * The folder of decoded audio (audio/pcm-files.ts) and the native audio engine (audio/native; null: the JavaScript
+	 * mixer). Absent: decoded audio is not kept on disk.
+	 */
+	audio?: { binary: string | null; cacheDir: string } | null;
+};
 
 /** Where the ffmpeg binary came from (D-13 resolution order). */
 export type FfmpegSource = 'env' | 'resources' | 'vendor' | 'path' | 'missing';
@@ -337,6 +345,12 @@ export class Ffmpeg {
 	 * LgplFilterError for a GPL-only filter argument.
 	 */
 	spawnRaw(args: readonly string[], opts: SpawnOptions = {}): ChildProcess {
+		const { bin, args: full } = this.rawCommand(args);
+		return spawnTool(bin, full, opts);
+	}
+
+	/** The command `spawnRaw` runs, for a native tool that starts FFmpeg itself. */
+	rawCommand(args: readonly string[]): { bin: string; args: string[] } {
 		const bin = this.need('ffmpeg');
 		// Synchronous: the demuxer whitelist when this binary's list is already known (any earlier run or probe).
 		const inputs = fileInputCount(args);
@@ -344,7 +358,30 @@ export class Ffmpeg {
 		if (few && !knownDemuxerLists.has(bin)) void demuxerWhitelist(bin);
 		const full = restrictInputs(args, few ? knownDemuxerLists.get(bin) : null);
 		assertLgplGraphArgs(full);
-		return spawnTool(bin, ['-hide_banner', '-nostdin', '-loglevel', 'error', ...full], opts);
+		return { bin, args: ['-hide_banner', '-nostdin', '-loglevel', 'error', ...full] };
+	}
+
+	/**
+	 * What a native tool needs to run ffmpeg itself: the binary, the arguments in front of every run, and for one run its
+	 * arguments with the restrictions `spawnRaw` applies.
+	 */
+	async forTool(): Promise<{
+		binary: string;
+		before: string[];
+		restrict(args: readonly string[]): string[];
+	}> {
+		const binary = this.need('ffmpeg');
+		const formats = await demuxerWhitelist(binary);
+		return {
+			binary,
+			before: ['-hide_banner', '-nostdin', '-loglevel', 'error'],
+			restrict: (args) => {
+				const n = fileInputCount(args);
+				const full = restrictInputs(args, n > 0 && n <= FORMAT_WHITELIST_MAX_INPUTS ? formats : null);
+				assertLgplGraphArgs(full);
+				return full;
+			},
+		};
 	}
 
 	/** `ffprobe -v error -print_format json …` parsed. */

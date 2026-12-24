@@ -5,7 +5,8 @@ Workstream `imports` of the parity program. Everything a user or an agent can ch
 native export (the `imports` native extension and the decode helpers in `apps/engine/src/imports/`), with UI, MCP
 tools and tests. Ported code: `licenses/ported/imports.md` (the Lottie export mapping, after EffectCraft's
 `crates/lottie`, MIT OR Apache-2.0). New dependencies (all permissive): `ag-psd` 31.0.2 (MIT, engine), `pdfjs-dist`
-4.10.38 (Apache-2.0, engine and compositions; 4.x because 5+ needs Node 22), `lottie-web` 5.13.0 (MIT, compositions).
+4.10.38 (Apache-2.0, engine and compositions; 4.x because 5+ needs Node 22), `lottie-web` 5.13.0 (MIT, compositions and
+engine: [raster.md](raster.md) draws SVG, Lottie and PDF pages without a browser).
 
 ## 1. Model (schema additions, all optional, no version bump)
 

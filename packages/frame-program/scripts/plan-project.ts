@@ -136,6 +136,8 @@ function report() {
 	const ms: number[] = [];
 	const passes: number[] = [];
 	const mpx: number[] = [];
+	const fresh: number[] = [];
+	let before = new Set<number>();
 	const why = new Map<string, number>();
 	const labels = new Map<string, { n: number; mpx: number }>();
 	let same = 0;
@@ -155,6 +157,20 @@ function report() {
 		if (f.same) same++;
 		passes.push(f.passes.length);
 		mpx.push(f.passes.reduce((s, p) => s + (p.region[2] * p.region[3]) / 1e6, 0));
+		if (every === 1 && !f.same) {
+			// What an executor that keeps the last frame's results draws.
+			const need = f.passes.map(() => false);
+			let sum = 0;
+			if (f.output >= 0) need[f.output] = true;
+			for (let i = need.length - 1; i >= 0; i--) {
+				const p = f.passes[i]!;
+				if (!need[i] || before.has(p.key)) continue;
+				sum += (p.region[2] * p.region[3]) / 1e6;
+				for (const r of [...p.inputs, p.base]) if (r >= 0) need[r] = true;
+			}
+			fresh.push(sum);
+			before = new Set(f.passes.map((p) => p.key));
+		}
 		for (const r of f.unsupported)
 			why.set(`${r.feature}: ${r.detail}`, (why.get(`${r.feature}: ${r.detail}`) ?? 0) + 1);
 		if (rest.includes('--labels'))
@@ -185,6 +201,7 @@ function report() {
 	show('plan ms', ms, 3);
 	show('passes', passes, 0);
 	show('Mpx shaded', mpx, 1);
+	if (fresh.length) show('Mpx new since the frame before', fresh, 1);
 	const t = range.tables;
 	console.log(
 		`programs ${t.programs.length}, shapes ${t.shapes.length}, sources ${t.sources.length}, bakes ${t.bakes.length}; stream ${(bytes / ms.length / 1024).toFixed(1)} KiB per frame, ${(write / ms.length).toFixed(3)} ms to write`,

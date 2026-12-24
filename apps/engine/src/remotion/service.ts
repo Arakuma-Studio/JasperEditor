@@ -310,14 +310,18 @@ export function findRemotionHeadlessShell(): string | null {
 	return null;
 }
 
-function hashTree(root: string, h: ReturnType<typeof createHash>): void {
+export function hashTree(
+	root: string,
+	h: ReturnType<typeof createHash>,
+	skip: (name: string) => boolean = () => false,
+): void {
 	if (!existsSync(root)) return;
 	const stack = [root];
 	const files: string[] = [];
 	while (stack.length) {
 		const d = stack.pop()!;
 		for (const n of readdirSync(d)) {
-			if (n === 'node_modules' || n.startsWith('.')) continue;
+			if (n === 'node_modules' || n.startsWith('.') || skip(n)) continue;
 			const p = join(d, n);
 			if (statSync(p).isDirectory()) stack.push(p);
 			else files.push(p);

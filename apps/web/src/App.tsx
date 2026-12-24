@@ -6,6 +6,7 @@ import { Home } from './home/Home.tsx';
 import { ProjectLifecycle } from './home/ProjectLifecycle.tsx';
 import { useLanguageEpoch } from './i18n/react.ts';
 import { loadable, useLoaded } from './panels/lazy.ts';
+import { startSpare } from './preview-engine/spare.ts';
 import { EngineGate } from './runtime/bootstrap.tsx';
 import { AgentOpenProject } from './shell/AgentOpenProject.tsx';
 import { GlobalHosts } from './shell/GlobalHosts.tsx';
@@ -70,6 +71,7 @@ function EditorRoute() {
 	useEffect(() => {
 		// Start the download with the route (the session opens meanwhile); a failure is shown by LoadedEditorShell.
 		void editorShell.load().catch(() => undefined);
+		return startSpare();
 	}, []);
 	return (
 		<ProjectSessionHost

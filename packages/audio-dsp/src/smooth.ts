@@ -10,7 +10,8 @@ export class Smoothed {
 	private targetValue: number;
 	private step = 0;
 	private remaining = 0;
-	private readonly ramp: number;
+	/** Samples of a full transition. */
+	readonly ramp: number;
 
 	/** `rampSamples` = length of a full transition (0 = no smoothing). */
 	constructor(value: number, rampSamples: number) {

@@ -12,7 +12,7 @@ import {
 	realize,
 	Sections,
 } from '../../core/design.ts';
-import { EffectBase } from '../../core/effect.ts';
+import { type AudioKernel, EffectBase } from '../../core/effect.ts';
 import { dbToGain, flush } from '../../core/math.ts';
 import { Smoothed } from '../../core/smooth.ts';
 import { SMOOTH_MS } from './bank.ts';
@@ -188,6 +188,12 @@ export class ScientificFilter extends EffectBase {
 				i = stop;
 			}
 		}
+	}
+
+	kernel(): AudioKernel {
+		const c = this.sections.c;
+		const sections = Array.from({ length: this.sections.n }, (_, i) => [...c.subarray(5 * i, 5 * i + 5)]);
+		return { kind: 'sections', sections, blend: false, gain: this.gain.value() };
 	}
 
 	private processSettled(channels: readonly Float32Array[], start: number, end: number): void {

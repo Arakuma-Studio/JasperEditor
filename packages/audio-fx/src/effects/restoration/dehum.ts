@@ -1,7 +1,7 @@
 // DeHummer (ported from filmcraft `effects/restoration.rs` DeHum): a cascade of RBJ notches at the mains fundamental
 // and its harmonics, each stage cross-faded in/out so changing the harmonic count is click-free.
 import { Biquad, type Coeffs, designBiquad, IDENTITY } from '../../core/biquad.ts';
-import { EffectBase } from '../../core/effect.ts';
+import { type AudioKernel, EffectBase } from '../../core/effect.ts';
 import { Smoothed } from '../../core/smooth.ts';
 
 export const MAX_HARMONICS = 10;
@@ -85,6 +85,13 @@ export class DeHum extends EffectBase {
 		for (const s of this.stageMix) s.snap();
 		this.amount.snap();
 		this.humOnly.snap();
+	}
+
+	kernel(): AudioKernel | null {
+		if (this.amount.value() !== 1 || this.humOnly.value() !== 0) return null;
+		const on = this.coeffs.filter((_, k) => this.stageMix[k]!.value() > 0);
+		const sections = on.map((c) => [c.b0, c.b1, c.b2, c.a1, c.a2]);
+		return { kind: 'sections', sections, blend: true, gain: 1 };
 	}
 
 	process(ch: readonly Float32Array[], start: number, end: number): void {

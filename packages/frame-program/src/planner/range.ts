@@ -1,6 +1,7 @@
 // A range of frames of a sequence as frame programs: everything constant is prepared once, `frame` is cheap.
-import type { RenderSnapshot, RGBA } from '@jasper/project';
+import type { RenderSnapshot, RenderVisualClip, RGBA } from '@jasper/project';
 import {
+	DRAW_LIST_VERSION,
 	EMPTY,
 	FRAME_PROGRAM_VERSION,
 	type FrameRange,
@@ -15,7 +16,7 @@ import { assumedVideoColor, type VideoFacts } from './media.ts';
 import type { PlanOptions } from './options.ts';
 import { placeUniforms } from './placed.ts';
 import { uniform } from './plan-passes.ts';
-import { SequencePlanner } from './scene.ts';
+import { MAX_DEPTH, SequencePlanner } from './scene.ts';
 
 export type PreparedRange = {
 	header: RangeHeader;
@@ -25,12 +26,19 @@ export type PreparedRange = {
 	frame(n: number): FrameRecord;
 };
 
+/** The sequence or one nested in it uses Advanced 3D. */
+function drawsLists(doc: RenderSnapshot, depth = 0): boolean {
+	if (doc.scene3d?.renderer === 'advanced') return true;
+	const nested = (c: RenderVisualClip) => 'nest' in c.source && drawsLists(c.source.nest.snapshot, depth + 1);
+	return depth < MAX_DEPTH && doc.videoTracks.some((t) => t.clips.some(nested));
+}
+
 /**
  * Prepares a range of a snapshot whose expressions are already bound (`bindSnapshotExpressions`): frames then need no
  * other input. Not reentrant: one prepared range per thread.
  */
 export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRange {
-	const emit = new Emitter();
+	const emit = new Emitter(opts.depth === 16);
 	const scale = opts.scale !== undefined && opts.scale > 0 ? Math.min(1, opts.scale) : 1;
 	const known = new Map<string, VideoFacts>();
 	const facts = (
@@ -46,25 +54,28 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		}
 		return f;
 	};
+	const clear = !!opts.transparent;
 	const planner = new SequencePlanner(
 		{
 			emit,
 			scale,
+			preview: !!opts.preview,
 			bakes: opts.bakes,
 			assets: opts.assets ?? {},
 			facts: (id, rate, height) => facts(id, opts.facts, rate, height),
 			fileFacts: (url, rate, height) => facts(url, opts.fileFacts, rate, height),
 		},
-		doc,
+		clear ? { ...doc, settings: { ...doc.settings, backgroundColor: [0, 0, 0, 0] } } : doc,
 	);
 	const { out } = planner;
 	const { width, height, fps, backgroundColor: bg } = doc.settings;
 	const header: RangeHeader = {
-		version: FRAME_PROGRAM_VERSION,
+		version: drawsLists(doc) ? DRAW_LIST_VERSION : FRAME_PROGRAM_VERSION,
 		...out,
 		scale,
 		sequence: { id: doc.sequenceId, width, height },
 		fps,
+		...(emit.deep ? { depth: 16 as const } : {}),
 		start: opts.start ?? doc.range.start,
 		end: opts.end ?? doc.range.end,
 	};
@@ -75,12 +86,15 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		tables: emit.tables,
 		frame(n) {
 			emit.begin(n);
-			const s = planner.compose(n, behind);
+			const s = planner.compose(n, clear ? null : behind);
 			let ref = s.ref;
 			if (ref === null)
-				ref = black && s.fill!.every((v, i) => v === behind[i]) ? EMPTY : planner.fill(s.fill!);
+				ref =
+					!s.fill || (black && !clear && s.fill.every((v, i) => v === behind[i]))
+						? EMPTY
+						: planner.fill(s.fill);
 			// Effects cut holes in the stack: the background shows through them. Black needs no pass (premultiplied).
-			else if (!s.opaque && !black)
+			else if (!s.opaque && !black && !clear)
 				ref = emit.pass({
 					label: 'background',
 					fragment: PLACE_FS,

@@ -16,6 +16,8 @@ export type BakePicture = {
 	/** The letters of the text at a clip-local frame, for looks that read them. */
 	spans?: (local: number) => FxTextSpans | undefined;
 	animated: boolean;
+	/** Picture pixels per layer pixel of a producer that makes one size only; default what the output shows of it. */
+	scale?: number;
 };
 
 export type BakePlanner = {

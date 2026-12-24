@@ -1,0 +1,36 @@
+[package]
+name = "jasper-raster"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+license = "LicenseRef-JasperEditor"
+publish = false
+description = "Draws text, captions and shapes as premultiplied RGBA pictures, without a browser"
+
+[lib]
+name = "jasper_raster"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jasper-raster"
+path = "src/main.rs"
+
+[dependencies]
+# embed-freetype: glyph shapes and hinting come from this binary, not from the computer. `gl` is only there because that
+# is the prebuilt combination upstream publishes; nothing here uses a GPU.
+skia-safe = { version = "=0.159.0", default-features = false, features = ["binary-cache", "embed-icudtl", "pdf", "jpeg", "gl", "textlayout", "embed-freetype"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+wuff = "0.2.10"
+lz4_flex = { version = "0.14", default-features = false, features = ["std", "safe-encode", "safe-decode"] }
+sha2 = "0.10"
+unicode-linebreak = "0.1.5"
+# SVG files. Without `text`: files that have some are refused.
+resvg = { version = "=0.50.0", default-features = false, features = ["raster-images"] }
+log = { version = "0.4", features = ["std"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

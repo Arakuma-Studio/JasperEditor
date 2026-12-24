@@ -151,6 +151,8 @@ import {
 	MediaStatusBatchResponseSchema,
 	MediaStatusSchema,
 	RegisteredMediaSchema,
+	ScrubNextRequestSchema,
+	ScrubNextResponseSchema,
 	UploadAppendResponseSchema,
 	UploadCreateRequestSchema,
 	UploadCreateResponseSchema,
@@ -169,6 +171,8 @@ import {
 	MgBundleRebuildRequestSchema,
 	MgBundleScaffoldRequestSchema,
 	MgHtmlImportRequestSchema,
+	MgPageSchema,
+	MgPictureIndexSchema,
 	MgPrerenderRequestSchema,
 	MgPrerenderResultSchema,
 	MgTextMeasureRequestSchema,
@@ -190,6 +194,7 @@ import {
 	RemoteProbeResultSchema,
 } from './processing.ts';
 import {
+	DocumentPutResponseSchema,
 	EnvelopeSchema,
 	LeaseRequestSchema,
 	LeaseSchema,
@@ -235,6 +240,11 @@ import {
 	RangeAudioResponseSchema,
 	SequenceRangeAudioRequestSchema,
 } from './range-view.ts';
+import {
+	RasterDrawRequestSchema,
+	RasterMeasureRequestSchema,
+	RasterMeasureResponseSchema,
+} from './raster.ts';
 import {
 	NetworkSettingsSchema,
 	RemoteAssetPrefetchRequestSchema,
@@ -517,6 +527,13 @@ export const ROUTES = {
 		path: '/api/media/:mediaKey',
 		response: MediaDiscardResponseSchema,
 	},
+	/** Scrubbing copies for these media, the next that is missing; asked again whenever the editor is idle. */
+	mediaScrubNext: {
+		method: 'POST',
+		path: '/api/media/scrub-next',
+		body: ScrubNextRequestSchema,
+		response: ScrubNextResponseSchema,
+	},
 	mediaDerivatives: {
 		method: 'POST',
 		path: '/api/media/:mediaKey/derivatives',
@@ -561,6 +578,13 @@ export const ROUTES = {
 	},
 	jobRetry: { method: 'POST', path: '/api/jobs/:jobId/retry', response: EngineJobSchema },
 
+	/** Uploads a project document once; still and export requests then name it (`DocumentRef`). */
+	documentPut: {
+		method: 'PUT',
+		path: '/api/documents',
+		body: EnvelopeSchema,
+		response: DocumentPutResponseSchema,
+	},
 	exportPlan: {
 		method: 'POST',
 		path: '/api/exports/plan',
@@ -882,6 +906,12 @@ export const ROUTES = {
 		body: MgPrerenderRequestSchema,
 		response: EngineJobSchema,
 	},
+	mgBundlePictureIndex: {
+		method: 'POST',
+		path: '/api/mg-bundles/pictures/index',
+		body: MgPageSchema,
+		response: MgPictureIndexSchema,
+	},
 	mgBundlePrerenderGet: {
 		method: 'GET',
 		path: '/api/mg-bundles/prerender/:renderKey',
@@ -983,6 +1013,21 @@ export const ROUTES = {
 	layerBakeFiles: {
 		method: 'GET',
 		path: '/mg/layers/:key/:file',
+		response: 'binary',
+	},
+
+	/** Sizes of texts and shapes from the rasteriser exports use. */
+	rasterMeasure: {
+		method: 'POST',
+		path: '/api/raster/measure',
+		body: RasterMeasureRequestSchema,
+		response: RasterMeasureResponseSchema,
+	},
+	/** Texts, captions and shapes as pictures (`readRasterPictures`). */
+	rasterDraw: {
+		method: 'POST',
+		path: '/api/raster/draw',
+		body: RasterDrawRequestSchema,
 		response: 'binary',
 	},
 

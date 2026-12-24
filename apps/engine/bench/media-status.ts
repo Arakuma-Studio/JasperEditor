@@ -30,7 +30,7 @@ const baselineFile = fileURLToPath(
 		import.meta.url,
 	),
 );
-const kinds = ['keyframes', 'poster', 'sprite', 'peaks', 'proxy-720', 'proxy-540'] as const;
+const kinds = ['poster', 'sprite', 'peaks', 'proxy-720', 'proxy-540'] as const;
 const settled = process.argv.includes('--settled');
 const median = (xs: number[]) => [...xs].sort((a, b) => a - b)[Math.floor(xs.length / 2)]!;
 try {

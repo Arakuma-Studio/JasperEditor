@@ -74,6 +74,7 @@ for (const f of [
 	'jasper-camtrack.mjs',
 	'sound-worker.mjs',
 	'sd-measure-worker.mjs',
+	'gpu-plan-worker.mjs',
 	'voice-worker.mjs',
 	'dejudder-worker.mjs',
 	'vidstab.wasm',
@@ -106,7 +107,7 @@ function resolvePackage(name, fromDir) {
 
 /**
  * Copies `roots` and their dependency closure into `<dest>/node_modules` (flat; a second version of a
- * package is nested under its dependent). Optional dependencies are never followed.
+ * package is nested under its dependent). Optional dependencies are never followed, except the binary of a canvas.
  */
 function copyRuntimeClosure(roots, fromDir, dest) {
 	const placed = new Map(); // name → version at the top level
@@ -148,6 +149,9 @@ function copyRuntimeClosure(roots, fromDir, dest) {
 			queue.push({ name: dep, from: src, parent: target, required: true });
 		for (const dep of Object.keys(pkg.peerDependencies ?? {}))
 			queue.push({ name: dep, from: src, parent: target, required: !optionalPeers.includes(dep) });
+		if (pkg.name === '@napi-rs/canvas')
+			for (const dep of Object.keys(pkg.optionalDependencies ?? {}))
+				queue.push({ name: dep, from: src, parent: target, required: false });
 	}
 	return count;
 }
@@ -160,9 +164,18 @@ const ORT_EXCLUDED_DLLS = new Set(['directml.dll', 'dxil.dll', 'dxcompiler.dll']
 
 // onnxruntime-node (MIT): the super-resolution runtime of jasper-proc and the speech-to-text runtime of
 // jasper-speech (native binding, loaded lazily). pdfjs-dist (Apache-2.0): PDF / Illustrator page sizes (imports), kept
-// external because it loads its worker module from its own package directory.
+// external because it loads its worker module from its own package directory. lottie-web (MIT): read as text by the
+// raster's animations (src/raster/lottie.ts). @napi-rs/canvas (MIT): PDF pages without a browser; pnpm has the binary of
+// this computer only, elsewhere a browser draws them.
 const packages = copyRuntimeClosure(
-	['@remotion/renderer', '@techstark/opencv-js', 'onnxruntime-node', 'pdfjs-dist'],
+	[
+		'@remotion/renderer',
+		'@techstark/opencv-js',
+		'onnxruntime-node',
+		'pdfjs-dist',
+		'lottie-web',
+		...(key === `${process.platform}-${process.arch}` ? ['@napi-rs/canvas'] : []),
+	],
 	engine,
 	deploy,
 );
@@ -173,18 +186,22 @@ writeFileSync(
 );
 log(`staged ${deploy} (${packages} runtime packages, no optional dependencies)`);
 
-const mgExe = platform === 'win32' ? 'jasper-mg.exe' : 'jasper-mg';
-const mgBuilt = join(root, 'native', 'mg', 'target', 'release', mgExe);
 const binDir = join(root, 'native', 'bin', `${os}-${arch}`);
 rmSync(binDir, { recursive: true, force: true });
 mkdirSync(binDir, { recursive: true });
-if (key === `${process.platform}-${process.arch}` && existsSync(mgBuilt)) {
-	cpSync(mgBuilt, join(binDir, mgExe));
-	log(`staged ${mgExe}`);
-} else {
-	log(
-		`no ${mgExe} for ${key} (run \`pnpm mg:build\` on that platform): motion graphics fall back to Remotion`,
-	);
+for (const [name, without] of [
+	['mg', 'motion graphics fall back to Remotion'],
+	['raster', 'text and shapes are drawn in the browser'],
+	['audio', 'sound is mixed by the slower JavaScript engine'],
+	['render', 'exports are composited by FFmpeg'],
+	['track', 'tracking and picture analyses run in JavaScript, many times slower'],
+]) {
+	const exe = `jasper-${name}${platform === 'win32' ? '.exe' : ''}`;
+	const built = join(root, 'native', name, 'target', 'release', exe);
+	if (key === `${process.platform}-${process.arch}` && existsSync(built)) {
+		cpSync(built, join(binDir, exe));
+		log(`staged ${exe}`);
+	} else log(`no ${exe} for ${key} (run \`pnpm ${name}:build\` on that platform): ${without}`);
 }
 
 const guard = join(root, 'scripts', 'ffmpeg', 'check-lgpl.mjs');

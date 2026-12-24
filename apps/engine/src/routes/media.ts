@@ -6,6 +6,7 @@ import {
 	type MediaStatus,
 	MediaStatusBatchRequestSchema,
 	type MediaStatusBatchResponse,
+	ScrubNextRequestSchema,
 } from '@jasper/api';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { requireUserApproval } from '../agent/user-approval.ts';
@@ -122,6 +123,15 @@ export default async function mediaRoutes(app: FastifyInstance): Promise<void> {
 		}),
 	);
 
+	app.post(
+		'/api/media/scrub-next',
+		guarded(async (req) => {
+			const { mediaKeys } = parseOr400(ScrubNextRequestSchema, req.body);
+			const keys = mediaKeys.filter((k) => MEDIA_KEY_RE.test(k));
+			return derivatives.nextScrub(keys, await core.cache.budgetOf('scrub'));
+		}),
+	);
+
 	app.post<K>(
 		'/api/media/:mediaKey/derivatives',
 		guarded<K>(async (req) => {
@@ -169,9 +179,19 @@ export default async function mediaRoutes(app: FastifyInstance): Promise<void> {
 		}),
 	);
 
+	app.get<K>(
+		'/media/:mediaKey/scrub',
+		guarded<K>(async (req, reply) => {
+			const r = record(req.params.mediaKey);
+			const file = (await derivatives.isReady(r, 'scrub'))
+				? derivatives.paths(r.fingerprint, 'scrub').main
+				: null;
+			return serveArtifact(req, reply, file, 'video/mp4');
+		}),
+	);
+
 	for (const [file, kind, contentType] of [
 		['poster.jpg', 'poster', 'image/jpeg'],
-		['keyframes.json', 'keyframes', 'application/json'],
 		['sprite.json', 'sprite', 'application/json'],
 		['peaks.json', 'peaks', 'application/json'],
 		['playback-audio.json', 'playback-audio', 'application/json'],

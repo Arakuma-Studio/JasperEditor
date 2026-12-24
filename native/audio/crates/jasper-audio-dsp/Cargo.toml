@@ -1,0 +1,7 @@
+[package]
+name = "jasper-audio-dsp"
+description = "Pure DSP of JasperEditor's audio engine: the same arithmetic as @jasper/audio-dsp, block- and thread-parallel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true

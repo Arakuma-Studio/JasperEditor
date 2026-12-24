@@ -212,14 +212,25 @@ export async function displayLutFilter(
 	return writeCubeFilter(lut, dir);
 }
 
+/** The conversion of an output as a `.cube` without the bias of 8-bit filters; null when nothing converts. */
+export async function outputTable(c: ExportColor, dir: string): Promise<string | null> {
+	const fn = outputTransformFn(c.working, c.space);
+	return fn && writeCube(bakeLut(outputLutSize(c), fn, `${c.working.space} to ${c.space.id}`), dir);
+}
+
 async function writeCubeFilter(lut: ReturnType<typeof bakeLut>, dir: string): Promise<string> {
-	const text = serializeCube({ ...lut, data: lut.data.map((v) => v + ROUNDING_BIAS) });
+	const file = await writeCube({ ...lut, data: lut.data.map((v) => v + ROUNDING_BIAS) }, dir);
+	return `lut3d=file=${filterPath(file)}:interp=tetrahedral`;
+}
+
+async function writeCube(lut: ReturnType<typeof bakeLut>, dir: string): Promise<string> {
+	const text = serializeCube(lut);
 	const file = join(dir, `${createHash('sha256').update(text).digest('hex')}.cube`);
 	await mkdir(dir, { recursive: true });
 	const tmp = `${file}.${process.pid}.${Math.random().toString(36).slice(2)}.partial`;
 	await writeFile(tmp, text);
 	await rename(tmp, file);
-	return `lut3d=file=${filterPath(file)}:interp=tetrahedral`;
+	return file;
 }
 
 /** Whether an export output is plain 8-bit BT.709 SDR (what every path wrote before colour management). */

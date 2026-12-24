@@ -4,9 +4,12 @@ import {
 	type Command,
 	createCounterIdSource,
 	createEmptyProject,
+	DEFAULT_LEADER_STYLE,
 	defaultRegistries,
 	FLICKS_PER_SECOND,
 	type RenderSnapshot,
+	renderBars,
+	renderCountingLeader,
 } from '@jasper/project';
 import { describe, expect, it } from 'vitest';
 import {
@@ -254,10 +257,46 @@ describe('planRange', () => {
 		expect([bake!.width, bake!.height]).toEqual([INK[2], INK[3]]);
 	});
 
+	it('carries the pixels of the generators: the bars once, the leader once for each of its frames', () => {
+		const doc = scene([media('image', '$m'), place('$m', 'V1', '$c')]);
+		const show = (generator: object) => {
+			const clips = [{ ...doc.videoTracks[0]!.clips[0]!, source: { generator } as never }];
+			const videoTracks = [{ ...doc.videoTracks[0]!, clips }];
+			return planRange({ ...doc, videoTracks }, { start: 0, end: 3, bakes });
+		};
+		const bars = show({ kind: 'bars' });
+		expect(bars.tables.data.map((d) => [d.bytes, !!d.transient])).toEqual([
+			[new Uint8Array(renderBars(W, H).buffer), false],
+		]);
+		expect(bars.frames.map((f) => f.same)).toEqual([false, true, true]);
+		const style = { ...DEFAULT_LEADER_STYLE };
+		const leader = show({ kind: 'counting-leader', style });
+		expect(leader.tables.data.map((d) => [d.bytes, !!d.transient])).toEqual(
+			[0, 1, 2].map((n) => [new Uint8Array(renderCountingLeader(W, H, n / 30, style, 1 / 30).buffer), true]),
+		);
+	});
+
 	it('asks for baked pictures at the scale of the output', () => {
 		const r = plan([tracks(1), text('$t')], 0, 1, 0.5);
 		expect([r.header.width, r.header.height]).toEqual([W / 2, H / 2]);
 		expect([r.tables.bakes[0]!.width, r.tables.bakes[0]!.height]).toEqual([INK[2] / 2, INK[3] / 2]);
+	});
+
+	it('shrinks the picture of a producer that makes one size only', () => {
+		const full: BakePlanner = { ...bakes, picture: (c) => ({ ...bakes.picture(c), scale: 1 }) };
+		const drawn = (b: BakePlanner) => {
+			const r = planRange(scene([tracks(1), text('$t')]), { start: 0, end: 1, scale: 0.5, bakes: b });
+			const { width, height } = r.tables.bakes[0]!;
+			return { size: [width, height], regions: r.frames[0]!.passes.map((p) => p.region) };
+		};
+		expect(drawn(full)).toEqual({ ...drawn(bakes), size: [INK[2], INK[3]] });
+	});
+
+	it('asks for a text at the size Motion shows it, and in layer pixels for an effect', () => {
+		const large = [tracks(1), text('$t'), motion('$t', 'scale', 250)];
+		const width = (commands: Command[]) => plan(commands, 0, 1).tables.bakes[0]!.width;
+		expect(width(large)).toBe(INK[2] * 2.5);
+		expect(width([...large, ...effect('$t', 'jasper.gaussian-blur', '$e')])).toBe(INK[2]);
 	});
 
 	it('plans both sides of a transition, and one side when the other has ended', () => {

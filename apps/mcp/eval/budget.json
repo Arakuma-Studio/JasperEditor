@@ -1,7 +1,7 @@
 {
   "contexts": {
     "core": 25882,
-    "+project": 11910,
+    "+project": 11800,
     "+media": 15917,
     "+processing": 6277,
     "+editing": 21086,
@@ -27,7 +27,7 @@
     "+automation": 27494,
     "+export": 13017,
     "+ui": 13941,
-    "all": 509012
+    "all": 508902
   },
   "tool": 10493
 }
