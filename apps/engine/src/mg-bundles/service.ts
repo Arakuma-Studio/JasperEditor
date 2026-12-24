@@ -37,8 +37,7 @@ import { Ffmpeg } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, readJsonOrNull } from '../tools/fs.ts';
 import { binaryNames } from '../tools/lgpl.ts';
 import type { CoreServices } from '../tools/services.ts';
-import { type CaptureRequest, type FrameSpan, WebCaptureService } from '../web-capture/service.ts';
-import { captureBrowser } from '../web-capture/shell.ts';
+import type { CaptureRequest, FrameSpan } from '../web-capture/service.ts';
 import { hashBundleDir, listBundleFiles } from './hash.ts';
 import {
 	HTML_MAX_BYTES,
@@ -46,7 +45,6 @@ import {
 	type HtmlBrowserOptions,
 	type HtmlBrowsers,
 	probeHtmlPage,
-	proResSink,
 	renderHtmlProRes,
 	renderHtmlStill,
 } from './html.ts';
@@ -167,8 +165,6 @@ export class MgBundleService {
 	private readonly posterJobs = new Map<string, Promise<string>>();
 	/** Stored bundle directories whose source-map references were checked in this process (`servableDir`). */
 	private readonly servable = new Map<string, Promise<string>>();
-	/** Fast capture of the frames of bundles and pages (docs/wp-notes/web-capture.md). */
-	readonly webCapture: WebCaptureService;
 	private rendererPromise: Promise<RendererModule> | null = null;
 	/** Error detail and hint of failed bundle jobs (EngineJob.error carries code + message only). */
 	private readonly jobErrors = new Map<string, { detail?: unknown; hint?: string }>();
@@ -181,19 +177,6 @@ export class MgBundleService {
 		this.logsDir = join(o.core.config.paths.logsDir, 'mg-bundles');
 		this.watchesFile = join(this.bundlesDir, 'watches.json');
 		this.now = o.now ?? (() => new Date());
-		this.webCapture = new WebCaptureService({
-			dir: this.mgDir,
-			browser: async () => {
-				const { remotion, config } = this.core;
-				return captureBrowser({
-					appdir: config.appdir,
-					fallback: remotion.browserExecutable(),
-					gl: await remotion.renderGl(),
-				});
-			},
-			onUse: (dir) => this.core.cache.touch(dir),
-			...(o.log ? { log: o.log } : {}),
-		});
 	}
 
 	private get core(): CoreServices {
@@ -283,7 +266,6 @@ export class MgBundleService {
 	async stop(): Promise<void> {
 		for (const w of this.watches.values()) this.closeWatch(w);
 		this.watches.clear();
-		await this.webCapture.stop();
 	}
 
 	/** Registry record of a bundle key (kind mg-bundle), or null. */
@@ -1184,36 +1166,21 @@ export class MgBundleService {
 		if (!wanted || span.end > wanted.frameCount) return false;
 		try {
 			const lanes = Math.max(1, concurrency ?? (ctx.slots || MG_PRERENDER_SLOTS));
-			const { dir } = await this.webCapture.capture(wanted, {
+			const { dir } = await this.core.webCapture.capture(wanted, {
 				signal: ctx.signal,
 				lanes,
 				log: (l) => ctx.log(l),
 				onProgress: (n, total) =>
 					ctx.progress((n / total) * 0.7, { stage: `Capturing frames ${n}/${total}` }),
 			});
-			const sink = proResSink(ff, { rate: req.fps, raw: req }, out, {
+			await this.core.webCapture.encode(ff, dir, span.start, req.durationFrames, req.fps, out, {
 				signal: ctx.signal,
 				trackChild: ctx.trackChild,
+				onFrames: (n) =>
+					ctx.progress(0.7 + (n / req.durationFrames) * 0.15, {
+						stage: `Encoding ${n}/${req.durationFrames}`,
+					}),
 			});
-			let n = 0;
-			try {
-				await this.webCapture.read(
-					dir,
-					span.start,
-					req.durationFrames,
-					(frame) => {
-						ctx.progress(0.7 + (n++ / req.durationFrames) * 0.15, {
-							stage: `Encoding ${n}/${req.durationFrames}`,
-						});
-						return sink.write(frame);
-					},
-					ctx.signal,
-				);
-				await sink.end();
-			} catch (e) {
-				sink.kill();
-				throw e;
-			}
 			return true;
 		} catch (e) {
 			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');

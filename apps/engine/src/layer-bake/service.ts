@@ -18,6 +18,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { EngineJob } from '@jasper/api';
+import { sequenceComposition } from '@jasper/compositions/render-host';
 import { emojiKey } from '@jasper/mg-templates';
 import {
 	contentTimeAt,
@@ -292,6 +293,10 @@ type InFlight = { jobId: string; done: Promise<void> };
 type BrowserSlot = { browser: Promise<SharedRenderBrowser | null>; pages: number };
 
 const GL_PROBE_TIMEOUT_MS = 60_000;
+
+/** Layers the page draws from their own data: no video frame to extract, no other master to read. */
+const drawsItself = (s: RenderVisualClip['source']): boolean =>
+	'text' in s || 'color' in s || 'shape' in s || 'generator' in s || ('mg' in s && s.mg.renderer === 'anime');
 
 export class LayerBakeService {
 	readonly dir: string;
@@ -1492,6 +1497,71 @@ export class LayerBakeService {
 		};
 	}
 
+	/**
+	 * The master of a layer without media of its own (text, shapes, colours, anime templates, generators) from captured
+	 * frames (docs/wp-notes/web-capture.md); false = Remotion renders it.
+	 */
+	private async captureMaster(
+		ctx: JobContext,
+		plan: BakePlan,
+		doc: RenderSnapshot,
+		out: string,
+		o: { concurrency: number | undefined; weight: number },
+	): Promise<boolean> {
+		// (a master at another size than the page's is Remotion's `scale`)
+		if (plan.material.scale || !doc.videoTracks.every((t) => t.clips.every((c) => drawsItself(c.source))))
+			return false;
+		const inputProps = this.inputProps(doc, plan);
+		const composition = sequenceComposition(inputProps);
+		if (!composition) return false;
+		const { webCapture, remotion } = this.core;
+		const { width, height, durationInFrames: frameCount } = composition;
+		const { fps } = doc.settings;
+		try {
+			await remotion.recordUsage('media', 'layer-bake');
+			const { dir } = await webCapture.capture(
+				{
+					source: {
+						kind: 'remotion',
+						dir: await remotion.serveUrl(),
+						// The bake's key says what the picture shows; the document also has signed URLs.
+						contentHash: plan.key,
+						compositionId: composition.id,
+						inputProps,
+						keyProps: null,
+					},
+					...{ width, height, frameCount, fps: { num: fps.num, den: fps.den } },
+					spans: [{ start: 0, end: frameCount }],
+				},
+				{
+					signal: ctx.signal,
+					...(o.concurrency ? { lanes: o.concurrency } : {}),
+					log: (line) => {
+						ctx.log(line);
+						this.logHooks.get(ctx.job.id)?.(`layer-bake "${plan.clipName}": ${line}`);
+					},
+					onProgress: (n, total) =>
+						ctx.progress((n / total) * o.weight * 0.7, { stage: `Capturing frames ${n}/${total}` }),
+				},
+			);
+			this.framesCaptured(ctx.job.id);
+			const ff = this.ffmpeg();
+			await webCapture.encode(ff, dir, 0, frameCount, fps, out, {
+				signal: ctx.signal,
+				trackChild: ctx.trackChild,
+				onFrames: (n) =>
+					ctx.progress((0.7 + (n / frameCount) * 0.2) * o.weight, { stage: `Encoding ${n}/${frameCount}` }),
+			});
+			const frames = await ff.countVideoFrames(out, { signal: ctx.signal });
+			if (frames !== frameCount) throw new Error(`the master has ${frames} frames, expected ${frameCount}`);
+			return true;
+		} catch (e) {
+			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
+			ctx.log(`web-capture: ${(e as Error).message}; the layer is rendered the slower way`);
+			return false;
+		}
+	}
+
 	/** Renders a bake into its cache entry (no-op when cached). */
 	private async renderBake(
 		ctx: JobContext,
@@ -1527,7 +1597,7 @@ export class LayerBakeService {
 					...(o.browser ? { browser: o.browser } : {}),
 				});
 				ctx.progress(weight * 0.9, { stage: 'Rendering 1/1 frames' });
-			} else {
+			} else if (!(await this.captureMaster(ctx, plan, doc, tmp, { concurrency, weight }))) {
 				await this.core.remotion.renderAlphaMaster({
 					inputProps: this.inputProps(doc, plan),
 					output: tmp,

@@ -4,16 +4,17 @@
 // lanes that meet a still stretch help with the busy one. A lane asks the page for each frame and takes a picture only
 // when Chrome redrew something. Pictures go to worker threads (box, premultiply, compress) and into the store, which
 // later captures of the same page complete.
-import { execFile } from 'node:child_process';
+import { type ChildProcess, execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { stat } from 'node:fs/promises';
 import { availableParallelism, freemem } from 'node:os';
 import { join } from 'node:path';
 import { canonicalJson } from '@jasper/project';
 import { JobError } from '../jobs/types.ts';
-import { serveHtmlPage } from '../mg-bundles/html.ts';
+import { proResSink, serveHtmlPage } from '../mg-bundles/html.ts';
 import { serveBundleForMeasuring } from '../mg-bundles/text-measure.ts';
 import { BrowserPool, type PooledBrowser } from '../remotion/browser-pool.ts';
+import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { atomicWriteJson } from '../tools/fs.ts';
 import { BrowserGoneError } from './cdp.ts';
 import { PageDriver, PageError, type PageProgram } from './driver.ts';
@@ -187,15 +188,13 @@ export class WebCaptureService {
 	 * Hands frames `[start, start + count)` of a store to `write` in order, as RGBA with straight alpha. The buffer of a
 	 * picture that lasts several frames is the same one each time.
 	 */
-	async read(
-		dir: string,
+	private async read(
+		store: FrameStore,
 		start: number,
 		count: number,
 		write: (frame: Uint8Array) => Promise<void>,
 		signal?: AbortSignal,
 	): Promise<void> {
-		const store = await FrameStore.load(dir);
-		if (!store) throw new JobError('MG_RENDER_FAILED', 'The captured frames cannot be read', true);
 		const { width, height, frames } = store.index;
 		const ahead = new Map<number, Promise<Uint8Array>>();
 		for (let f = start; f < start + count; f++) {
@@ -210,6 +209,38 @@ export class WebCaptureService {
 				ahead.set(n, p);
 			}
 			await write(await ahead.get(frames[f]!)!);
+		}
+	}
+
+	/** Frames `[start, start + count)` of a store as ProRes 4444, encoded as the pages' masters are. */
+	async encode(
+		ff: Ffmpeg,
+		dir: string,
+		start: number,
+		count: number,
+		rate: { num: number; den: number },
+		out: string,
+		o: { signal?: AbortSignal; trackChild?(c: ChildProcess): void; onFrames?(done: number): void } = {},
+	): Promise<void> {
+		const store = await FrameStore.load(dir);
+		if (!store) throw new JobError('MG_RENDER_FAILED', 'The captured frames cannot be read', true);
+		const sink = proResSink(ff, { rate, raw: store.index }, out, o);
+		let n = 0;
+		try {
+			await this.read(
+				store,
+				start,
+				count,
+				async (frame) => {
+					await sink.write(frame);
+					o.onFrames?.(++n);
+				},
+				o.signal,
+			);
+			await sink.end();
+		} catch (e) {
+			sink.kill();
+			throw o.signal?.aborted ? cancelled() : e;
 		}
 	}
 
