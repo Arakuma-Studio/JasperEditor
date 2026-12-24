@@ -107,6 +107,7 @@ import { type DeliveryDeps, type DeliveryFrames, runAlphaDelivery } from './deli
 import { runGamutCheck } from './delivery/gamut.ts';
 import { runPsdExport } from './delivery/psd-job.ts';
 import { planPsd } from './delivery/psd-plan.ts';
+import { adoptDocument, DocumentStore, loadedDocument } from './documents.ts';
 import {
 	cudaErrorOf,
 	decodeErrorOf,
@@ -281,8 +282,14 @@ type StoredRequest =
 
 const JOB_ID_RE = /^job_[0-9a-f]{16}$/;
 
+/** Plans kept for the next request of the same export, and for how long (`planOnce`). */
+const PLANS_KEPT = 2;
+const PLAN_KEPT_MS = 10 * 60 * 1000;
+
 /** Same retention as the job journal (S04:JB-030: 7 days): older jobs cannot be retried anyway. */
 const REQUEST_RETENTION_MS = 7 * 24 * 3600 * 1000;
+/** Every edit an agent looks at stores a document of megabytes: they are swept while the engine runs too. */
+const SWEEP_EVERY_MS = 10 * 60 * 1000;
 
 type ExportServiceDeps = {
 	rendersDir: string;
@@ -338,7 +345,11 @@ export class ExportService {
 		return r;
 	}
 
+	/** The project documents requests are made with (documents.ts). */
+	readonly documents: DocumentStore;
+
 	constructor(private readonly deps: ExportServiceDeps) {
+		this.documents = new DocumentStore(join(deps.rendersDir, '.requests', 'documents'));
 		// edit-structure: Bars and Tone / counting leader pictures and tones (always available: ffmpeg only).
 		this.nativeExtensions.register(createSyntheticExtension({ ffmpeg: deps.ff }));
 		// layer-routes.ts: the placeholders of layer-route passes (the base under the next pass).
@@ -471,8 +482,11 @@ export class ExportService {
 		}
 	}
 
+	private sweptAt = 0;
+
 	/** Removes stored render requests older than `maxAgeMs` (default: the 7-day job journal retention). */
 	async sweepRequests(maxAgeMs = REQUEST_RETENTION_MS, now = Date.now()): Promise<number> {
+		this.sweptAt = now;
 		const dir = join(this.deps.rendersDir, '.requests');
 		let names: string[];
 		try {
@@ -493,7 +507,87 @@ export class ExportService {
 				// raced with a runner removing it
 			}
 		}
+		await this.documents.sweep(
+			names.filter((n) => n.endsWith('.json')).map((n) => join(dir, n)),
+			now,
+		);
 		return removed;
+	}
+
+	/** Plans made lately, oldest first (`planOnce`). */
+	private recentPlans: {
+		document: ProjectDocument;
+		request: string;
+		capabilities: string;
+		at: number;
+		planned: PlannedExport;
+	}[] = [];
+	private plansTimer: NodeJS.Timeout | undefined;
+
+	/**
+	 * The plan of an export request, made once: the export dialog's plan, `start`'s check and the job itself ask for the
+	 * same one. Made again when a media file, a font or the engine's capabilities changed, or after ten minutes.
+	 */
+	async planOnce(
+		req: Pick<ExportStartRequest, 'envelope' | 'sequenceId' | 'settings'>,
+	): Promise<PlannedExport> {
+		const { settings } = req;
+		// (render previews and proxies come and go while an export waits)
+		if (settings.usePreviews || settings.draftUseProxies || joinedRanges(settings)) return this.plan(req);
+		let document: ProjectDocument;
+		try {
+			document = loadedDocument(req.envelope);
+		} catch {
+			return this.plan(req); // (refused there, by name)
+		}
+		const caps = await this.deps.capabilities();
+		const capabilities = JSON.stringify([caps, caps.webglKnown?.(), this.nativeExtensions.all().length]);
+		const request = canonicalJson([req.sequenceId, req.envelope.revision, settings]);
+		const oldest = Date.now() - PLAN_KEPT_MS;
+		this.recentPlans = this.recentPlans.filter((p) => p.at > oldest);
+		const had = this.recentPlans.find(
+			(p) => p.document === document && p.request === request && p.capabilities === capabilities,
+		);
+		let planned = had?.planned;
+		if (!planned || !(await this.planCurrent(planned))) {
+			planned = await this.plan(req);
+			this.recentPlans = [
+				...this.recentPlans.filter((p) => p !== had).slice(1 - PLANS_KEPT),
+				{ document, request, capabilities, at: Date.now(), planned },
+			];
+			clearTimeout(this.plansTimer);
+			this.plansTimer = setTimeout(() => {
+				this.recentPlans = [];
+			}, PLAN_KEPT_MS).unref();
+		}
+		// (a render adjusts its own output and may add media and warnings)
+		return {
+			...planned,
+			plan: structuredClone(planned.plan),
+			output: { ...planned.output },
+			media: { ...planned.media },
+		};
+	}
+
+	/** Whether the files a plan names are still the registered ones, on disk as registered. */
+	private async planCurrent(planned: PlannedExport): Promise<boolean> {
+		const { registry, fonts } = this.deps;
+		const media = await Promise.all(
+			Object.values(planned.document.media).map(async (asset) => {
+				const key = mediaKeyOf(asset);
+				const record = key ? registry.get(key) : null;
+				const online = !!record && (await fileMatches(record));
+				return planned.media[asset.id]?.record === (online ? record : undefined);
+			}),
+		);
+		return (
+			media.every(Boolean) &&
+			planned.snapshot.fonts.every(
+				(f) =>
+					f.fontId.startsWith('template:') ||
+					(fonts.resolve(f.family, f.weight, f.style === 'italic')?.url ?? null) === f.url,
+			)
+		);
 	}
 
 	async plan(req: {
@@ -1190,7 +1284,9 @@ export class ExportService {
 		const dir = join(this.deps.rendersDir, '.requests');
 		await mkdir(dir, { recursive: true });
 		const file = join(dir, `${randomId('req', 8)}.json`);
-		await writeFile(file, JSON.stringify(r));
+		const stored = { kind: r.kind, request: await this.documents.compact(r.request) };
+		await writeFile(file, JSON.stringify(stored));
+		if (Date.now() - this.sweptAt > SWEEP_EVERY_MS) void this.sweepRequests().catch(() => {});
 		return file;
 	}
 
@@ -1208,7 +1304,7 @@ export class ExportService {
 		}
 		// touching ranges that merge into one are stored as the plain range export they are (fallbacks re-plan it)
 		req = asOneRange(req);
-		const planned = await this.plan(req);
+		const planned = await this.planOnce(req);
 		const file = await this.storeRequest({ kind: 'export', request: req });
 		const cores = this.deps.queue.totalSlots;
 		const seqName = sequenceName(planned);
@@ -1512,7 +1608,8 @@ export class ExportService {
 		const file = (ctx.input as { request?: string })?.request;
 		if (!file) throw new JobError('BAD_REQUEST', 'Missing render request', false);
 		try {
-			return JSON.parse(await readFile(file, 'utf8')) as StoredRequest;
+			const stored = JSON.parse(await readFile(file, 'utf8')) as StoredRequest;
+			return { ...stored, request: await this.documents.expand(stored.request) } as StoredRequest;
 		} catch {
 			throw new JobError('BAD_REQUEST', 'The render request is no longer available', false);
 		}
@@ -3481,7 +3578,7 @@ export class ExportService {
 		ctx.progress(0, { stage: 'Planning' });
 		let planned: PlannedExport;
 		try {
-			planned = await this.plan(req);
+			planned = await this.planOnce(req);
 		} catch (e) {
 			if (e instanceof PlanError) throw new JobError(e.code, e.message, false, e.detail);
 			throw e;
@@ -4823,12 +4920,21 @@ function withHiddenClips(
 	hide: readonly string[] | undefined,
 ): StillSheetRequest['documents'][number] {
 	if (!hide?.length) return envelope;
-	const document = structuredClone(envelope.document) as {
-		sequences?: Record<string, { clips?: Record<string, { enabled?: boolean }> }>;
-	};
-	const clips = document.sequences?.[sequenceId]?.clips;
-	if (clips) for (const id of hide) if (clips[id]) clips[id].enabled = false;
-	return { ...envelope, document };
+	let base: ProjectDocument;
+	try {
+		base = loadedDocument(envelope);
+	} catch {
+		return envelope; // (planning the cell reports it)
+	}
+	const seq = base.sequences[sequenceId];
+	if (!seq) return envelope;
+	const off = new Set(hide);
+	const clips: typeof seq.clips = Object.create(null);
+	for (const [id, c] of Object.entries(seq.clips)) clips[id] = off.has(id) ? { ...c, enabled: false } : c;
+	const sequences: typeof base.sequences = Object.assign(Object.create(null), base.sequences, {
+		[sequenceId]: { ...seq, clips },
+	});
+	return { ...envelope, document: adoptDocument({ ...base, sequences }) };
 }
 
 /** Warnings of a render that is delivered but not kept for other exports. */

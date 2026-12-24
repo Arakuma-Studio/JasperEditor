@@ -7,7 +7,6 @@ import { createHash } from 'node:crypto';
 import { availableParallelism } from 'node:os';
 import type { EncoderChoice, ExportSettings, RenderPlan } from '@jasper/api';
 import { installAudioFxProcessors } from '@jasper/audio-fx';
-import { mgRegistry } from '@jasper/mg-templates';
 import {
 	advanced3dLimitWarnings,
 	allUsedVideoTracksHidden,
@@ -23,7 +22,6 @@ import {
 	hiddenCover,
 	hiddenTracksPhrase,
 	isAnimated,
-	loadProject,
 	type MediaAsset,
 	type MediaHandle,
 	maskExportRoute,
@@ -98,6 +96,7 @@ import {
 	gifFrames,
 	pcmEncoderOf,
 } from './deliverables.ts';
+import { documentHash, loadedDocument } from './documents.ts';
 import { layerRouteOf } from './layer-routes.ts';
 import { describeUse, offlineUsesOf } from './media-guard.ts';
 import {
@@ -432,8 +431,7 @@ const upperFirst = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 export async function planExport(input: PlanInput, deps: PlanDeps): Promise<PlannedExport> {
 	let document: ProjectDocument;
 	try {
-		const loaded = loadProject(input.envelope, { mgTemplates: mgRegistry });
-		document = loaded.document;
+		document = loadedDocument(input.envelope);
 	} catch (e) {
 		throw new PlanError('VALIDATION_FAILED', 400, `Invalid project: ${(e as Error).message}`);
 	}
@@ -1224,7 +1222,7 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 	const documentRevision = input.envelope.revision;
 	const planId = planIdOf({
 		documentRevision,
-		doc: createHash('sha256').update(JSON.stringify(document)).digest('hex'),
+		doc: documentHash(document),
 		sequenceId: input.sequenceId,
 		settings: requested,
 		caps: deps.capabilities,
@@ -1418,7 +1416,7 @@ function planAudioOnly(o: {
 	const headroom = codecHeadroomDb({ codec: spec.codec, bitrateKbps, channels: audioOut.channels });
 	const planId = planIdOf({
 		documentRevision: input.envelope.revision,
-		doc: createHash('sha256').update(JSON.stringify(document)).digest('hex'),
+		doc: documentHash(document),
 		sequenceId: input.sequenceId,
 		settings,
 		caps: deps.capabilities,

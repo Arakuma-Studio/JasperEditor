@@ -12,6 +12,7 @@ import captionRoutes from './captions.ts';
 import cleanupRoutes from './cleanup.ts';
 import colorRoutes from './color.ts';
 import deliveryRoutes from './delivery.ts';
+import documentsRoutes from './documents.ts';
 import effectPresetRoutes from './effect-presets.ts';
 import eventsRoutes from './events.ts';
 import exportsRoutes from './exports.ts';
@@ -56,6 +57,7 @@ const ROUTE_PLUGINS = [
 	mediaRoutes,
 	uploadsRoutes,
 	jobsRoutes,
+	documentsRoutes,
 	exportsRoutes,
 	stillsRoutes,
 	titleLookRoutes,

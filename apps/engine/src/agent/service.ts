@@ -139,6 +139,9 @@ const RELAYED_SESSION_EVENTS = new Set(['doc.changed', 'selection.changed', 'pla
 /** The user's answer, or `no-editor`: no editor window that could show the card is connected. */
 type UserApprovalOutcome = ApprovalDecision | 'no-editor';
 
+/** Stored projects kept loaded for the next query. */
+const KEPT_PROJECTS = 2;
+
 export class AgentService {
 	readonly sessions: SessionRegistry;
 	readonly approvals: ApprovalGate;
@@ -395,6 +398,12 @@ export class AgentService {
 		};
 	}
 
+	/** The projects last loaded from the store (least recent first), while their file is unchanged. */
+	private readonly loaded = new Map<
+		string,
+		{ stamp: string; doc: ProjectDocument; revision: number; envelope: EnvelopeJson; readOnly: boolean }
+	>();
+
 	/**
 	 * The stored project. `forApply`: while the stored revision is still the one the last headless step saved, its
 	 * document object from the headless history (what was saved, sharing structure with the undo snapshots).
@@ -408,7 +417,15 @@ export class AgentService {
 		envelope: EnvelopeJson;
 		readOnly: boolean;
 	}> {
-		const stored = await this.opts.store().load(projectId);
+		const store = this.opts.store();
+		const stamp = (await store.stamp?.(projectId)) ?? null;
+		const last = this.loaded.get(projectId);
+		if (last && last.stamp === stamp) {
+			const { stamp: _stamp, ...same } = last;
+			return { ...same, doc: (opts.forApply && this.history.document(projectId, last.revision)) || last.doc };
+		}
+		this.loaded.delete(projectId);
+		const stored = await store.load(projectId);
 		if (!stored) throw new AgentApiError(404, 'PROJECT_NOT_FOUND', `Project not found: ${projectId}`);
 		const kept = opts.forApply ? this.history.document(projectId, stored.revision) : null;
 		if (kept) return { doc: kept, revision: stored.revision, envelope: stored.envelope, readOnly: false };
@@ -418,12 +435,17 @@ export class AgentService {
 				effects: this.opts.registries.effects,
 				mgTemplates: this.opts.registries.mgTemplates,
 			});
-			return {
+			const value = {
 				doc: loaded.document,
 				revision: stored.revision,
 				envelope: stored.envelope,
 				readOnly: loaded.readOnly,
 			};
+			if (stamp) {
+				this.loaded.set(projectId, { stamp, ...value });
+				if (this.loaded.size > KEPT_PROJECTS) this.loaded.delete(this.loaded.keys().next().value as string);
+			}
+			return value;
 		} catch (e) {
 			throw new AgentApiError(
 				422,

@@ -153,6 +153,9 @@ export class ProjectStoreFs {
 		return parsed.data;
 	}
 
+	/** Summaries by the stamp of the file they were read from: a list reads only the files written since the last one. */
+	private summaries = new Map<string, { stamp: string; summary: ProjectSummary | null }>();
+
 	async list(): Promise<ProjectSummary[]> {
 		let ids: string[];
 		try {
@@ -162,12 +165,22 @@ export class ProjectStoreFs {
 			throw error;
 		}
 		const out: ProjectSummary[] = [];
+		const known = this.summaries;
+		const summaries: typeof known = new Map();
 		for (const id of ids) {
 			if (!PROJECT_ID_RE.test(id)) continue;
+			const stamp = await this.stamp(id);
+			if (!stamp) continue;
+			const had = known.get(id);
+			if (had?.stamp === stamp) {
+				summaries.set(id, had);
+				if (had.summary) out.push({ ...had.summary });
+				continue;
+			}
 			try {
 				const text = await readFile(this.opts.paths.projectFile(id), 'utf8');
 				const env = this.parseEnvelope(text);
-				out.push({
+				const summary: ProjectSummary = {
 					projectId: id,
 					name: typeof env.document?.name === 'string' ? env.document.name : id,
 					modifiedAt: env.savedAt,
@@ -175,12 +188,18 @@ export class ProjectStoreFs {
 					schemaVersion: env.schemaVersion,
 					sizeBytes: Buffer.byteLength(text),
 					revision: env.revision,
-				});
+				};
+				summaries.set(id, { stamp, summary });
+				out.push({ ...summary });
 			} catch (error) {
-				if (error instanceof ProjectError && error.code === 'VALIDATION_FAILED') continue;
+				if (error instanceof ProjectError && error.code === 'VALIDATION_FAILED') {
+					summaries.set(id, { stamp, summary: null });
+					continue;
+				}
 				if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 			}
 		}
+		this.summaries = summaries;
 		return out.sort((a, b) => (a.modifiedAt < b.modifiedAt ? 1 : -1));
 	}
 
@@ -208,6 +227,18 @@ export class ProjectStoreFs {
 			view,
 			revision: envelope.revision,
 		};
+	}
+
+	/** Identity, size and time of the project file: another value whenever it was written. Null when there is none. */
+	async stamp(projectId: string): Promise<string | null> {
+		if (!PROJECT_ID_RE.test(projectId)) return null;
+		try {
+			const s = await stat(this.opts.paths.projectFile(projectId), { bigint: true });
+			return `${s.ino}:${s.size}:${s.mtimeNs}`;
+		} catch (error) {
+			if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+			throw error;
+		}
 	}
 
 	/** Current revision, or null when the project does not exist. */
