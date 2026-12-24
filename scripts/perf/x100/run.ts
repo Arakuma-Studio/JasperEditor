@@ -20,7 +20,7 @@
 // render browser opened, by a still of another document). The system's file cache is not dropped. warm and edit run on
 // what cold left. A run past `--limit` seconds is cancelled and reported as timed out, never as a time, and the runs
 // that need its caches are skipped.
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { cpus, tmpdir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { EngineJob, ExportSettings } from '../../../packages/api/src/index.ts';
@@ -496,6 +496,7 @@ async function main() {
 			process.exitCode = 1;
 		} finally {
 			await engine.stop();
+			rmSync(appdir, { recursive: true, force: true });
 		}
 	}
 	if (flag('check')) await check(rows, golden, ranges, out, save);

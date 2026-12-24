@@ -393,3 +393,19 @@ extents) grows the look's canvas, and with it the shape field every layer pays f
 rows of distance fields, a polygon loop per row). Soft generators (Fire, Smoke, Corona) draw at half size by design (`lowRes`).
 Every generator is time dependent, so an animated look with one redraws every frame: on this host a title-sized look with a
 generator is 1–7 s per 1080p frame. Nothing was measured on a GPU.
+
+## 8. Before/after of a rendering change (x100)
+
+`scripts/perf/x100/` judges a rewrite by the same pictures, the same sound and the same clock:
+
+- `micro.ts` writes a synthetic project (generated media only) with every feature group the tools look at.
+- `golden.ts` renders references with this checkout's Program composition through Remotion, from the whole sequence: PNG
+  frames chosen by feature and phase, and the mix as WAV.
+- `compare.ts` compares pictures (SSIM, PSNR, maximum and mean error) or sound (alignment, peak and RMS error, LUFS, true
+  peak) with those references and draws the worst frames; `--profile exact` is the determinism check.
+- `run.ts` starts an engine of any checkout on a fresh copy of an app directory and times named scenarios with cold caches,
+  warm caches and after a one-clip edit, with a hard limit per run.
+
+Each file's header has its options. References of a user's project are private: keep them outside the repository. A document cut to
+a few frames is not a reference: with a single adjustment track left in it, the composition captures the page through
+HTML-in-Canvas, which misplaces a still that has a padded shader effect and a CSS shadow.
