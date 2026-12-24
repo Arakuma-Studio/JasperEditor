@@ -1,28 +1,27 @@
-//! A whole render: a frame range in, an encoded file out. Threads: the feeder (parses and announces needs), the decoder
-//! lanes, this thread (OpenGL), and the encoder's output thread (muxing).
+//! A whole render: a frame range in, encoded files or pictures out. Threads: the feeder (parses and announces needs), the
+//! decoder lanes, this thread (OpenGL), and the encoder's output thread (muxing). A `Machine` keeps the GPU, its decoders,
+//! compiled programs and open files from one job to the next.
 use crate::bakes::{Budget, Pixels, RasterSetup, Shelf};
 use crate::cuda::Cuda;
 use crate::demux::Video;
 use crate::error::{Error, Result};
 use crate::ff::{self, FileSource};
 use crate::gl::{Context, Device};
-use crate::mux::Mp4Writer;
 use crate::nvdec::Nvdec;
 use crate::nvenc::{Encoder, Nvenc, Settings};
+use crate::output::{Files, Out, StillFormat, part, still};
 use crate::plan::{Plan, Planner};
 use crate::pool::{Config, Later, Media, Pool, Slot, Stats};
 use crate::render::{Grown, Job, Picture, Renderer, Timing};
 use crate::transport::{self, Alpha, Matrix, Reader, Source, SourceKind, Store, VideoColor};
 use serde::Deserialize;
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::{BufWriter, Read};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Options {
@@ -37,11 +36,13 @@ pub struct Options {
     pub lenient: bool,
     /// Draws everything and encodes nothing (to measure the rest).
     pub discard: bool,
+    /// GPU memory for pictures: half for passes, a fifth for stills and text, the rest for decoded frames.
+    pub memory: u64,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_rgba: 24 }, batch: 8, window: 384, device: None, lenient: false, discard: false }
+        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_rgba: 24, stock_least: 18, memory: 0 }, batch: 8, window: 384, device: None, lenient: false, discard: false, memory: 8 << 30 }
     }
 }
 
@@ -63,12 +64,22 @@ pub struct Report {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Setup {
-    pub output: PathBuf,
-    /// `output` is a folder that gets `f000123.png` for each frame of the range, which may leave frames out.
+    /// A file; with `chunkFrames` or `stills` a folder. Stills without it are sent back in messages.
+    #[serde(default)]
+    pub output: Option<PathBuf>,
+    /// Pictures of single frames (`f000123.png`) of a range that may leave frames out.
     #[serde(default)]
     pub stills: bool,
     #[serde(default)]
+    pub picture: StillFormat,
+    /// A file (`c000123.mp4`) for every so many frames, each of which can be decoded on its own.
+    #[serde(default)]
+    pub chunk_frames: Option<u64>,
+    #[serde(default)]
     pub encoder: Settings,
+    /// Encode with ffmpeg and these arguments, from 8-bit RGBA (`["-c:v","prores_ks","-profile:v","3"]`).
+    #[serde(default)]
+    pub ffmpeg: Option<Vec<String>>,
     /// Arguments of an ffmpeg encoder used when there is no NVENC, e.g. `["-c:v","libopenh264","-b:v","12M"]`.
     #[serde(default)]
     pub fallback_encoder: Vec<String>,
@@ -80,6 +91,25 @@ pub struct Setup {
     /// Draws text, captions and shapes.
     #[serde(default)]
     pub raster: Option<RasterSetup>,
+}
+
+/// What a job tells while it runs.
+pub enum Event {
+    /// Frames drawn so far.
+    Progress(u64),
+    /// A complete file with the frames from sequence frame `first` on.
+    File { path: PathBuf, first: i64, frames: u64, bytes: u64 },
+    Picture { frame: i32, size: (u32, u32), format: StillFormat, bytes: Vec<u8> },
+}
+
+#[derive(Clone, Default)]
+pub struct Events(pub Option<Arc<dyn Fn(Event) + Send + Sync>>);
+impl Events {
+    pub fn send(&self, e: Event) {
+        if let Some(f) = &self.0 {
+            f(e);
+        }
+    }
 }
 
 enum Message {
@@ -98,7 +128,7 @@ struct Announced {
 /// Where the pictures of a source come from.
 enum Origin {
     Video(usize, Arc<Video>),
-    Image(Arc<Later<Pixels>>),
+    Image(FileSource),
     Baked(usize),
     Table,
 }
@@ -113,7 +143,7 @@ struct Feeder<'a> {
     /// Files already open, with how they are read.
     files: Vec<(PathBuf, Option<VideoColor>, bool, usize, Arc<Video>)>,
     shelf: &'a mut Shelf,
-    stills: Vec<JoinHandle<()>>,
+    videos: &'a mut Videos,
     planner: Planner,
     /// Table entries sent already.
     sent: [usize; 4],
@@ -198,7 +228,7 @@ impl Feeder<'_> {
                 let deep = *store == Store::Rgba16f && color.bit_depth > 8;
                 let video = match self.files.iter().find(|f| f.0 == path) {
                     Some(f) => f.4.clone(),
-                    None => Arc::new(Video::open(&path)?),
+                    None => self.videos.open(&path)?,
                 };
                 // 4:2:0 goes to the GPU; the software decoder next to it gives 8 bits only.
                 let planar = *alpha == Alpha::None && color.matrix != Matrix::Rgb && (video.depth == 8 || video.depth > 8 && self.gpu);
@@ -215,15 +245,7 @@ impl Feeder<'_> {
                 Ok(Origin::Video(id, video))
             }
             SourceKind::Image { media_id } => {
-                let f = FileSource { path: path(media_id, None)?, size: (s.width, s.height), deep: false, color: None, index: None };
-                let later = Arc::new(Later::default());
-                let l = later.clone();
-                self.stills.retain(|t| !t.is_finished());
-                if self.stills.len() >= 8 {
-                    let _ = self.stills.remove(0).join();
-                }
-                self.stills.push(std::thread::Builder::new().name("still".into()).spawn(move || l.put(f.picture()))?);
-                Ok(Origin::Image(later))
+                Ok(Origin::Image(FileSource { path: path(media_id, None)?, size: (s.width, s.height), deep: false, color: None, index: None }))
             }
             SourceKind::Baked { bake, .. } => Ok(Origin::Baked(*bake)),
             _ => Ok(Origin::Table),
@@ -239,7 +261,7 @@ impl Feeder<'_> {
                     let f = v.frame_at(u.time, u.at);
                     video.push((i, self.pool.need(*id, f, self.time, inputs)?));
                 }
-                Origin::Image(l) => raw.push((i, l.clone())),
+                Origin::Image(f) => raw.push((i, self.shelf.still(f)?)),
                 Origin::Baked(bake) => match self.shelf.picture(&tables.bakes, *bake, u.index.cast_unsigned()) {
                     Ok((index, p)) => {
                         u.index = index.cast_signed();
@@ -262,128 +284,170 @@ impl Feeder<'_> {
     }
 }
 
-enum Out {
-    Nvenc(Encoder, Arc<Mutex<Option<Mp4Writer>>>),
-    Ffmpeg(ff::FileWriter, Vec<u8>),
-    /// Pictures being compressed, a few at a time.
-    Stills(PathBuf, VecDeque<JoinHandle<Result<()>>>),
-    Nothing,
+/// Files already opened, by path; a changed file is opened again.
+#[derive(Default)]
+struct Videos(HashMap<PathBuf, (Option<SystemTime>, u64, Arc<Video>)>);
+
+impl Videos {
+    fn open(&mut self, path: &std::path::Path) -> Result<Arc<Video>> {
+        let m = std::fs::metadata(path).map_err(|e| Error::new("E_MEDIA_MISSING", format!("{}: {e}", path.display())))?;
+        let (time, len) = (m.modified().ok(), m.len());
+        if let Some((_, _, v)) = self.0.get(path).filter(|x| (x.0, x.1) == (time, len)) {
+            return Ok(v.clone());
+        }
+        let v = Arc::new(Video::open(path)?);
+        if self.0.len() >= 512 {
+            self.0.clear();
+        }
+        self.0.insert(path.into(), (time, len, v.clone()));
+        Ok(v)
+    }
 }
 
-pub fn render(input: &mut (dyn Read + Send), opt: &Options) -> Result<Report> {
-    let mut reader = Reader::new(input)?;
-    let setup = reader.setup.take().ok_or_else(|| Error::new("E_JOB_INVALID", "the setup chunk is missing"))?;
-    let setup: Setup = serde_json::from_slice(&setup).map_err(|e| Error::new("E_JOB_INVALID", format!("setup: {e}")))?;
-    reader.sparse = setup.stills;
-    reader.lenient = opt.lenient;
-    let h = reader.header.clone();
-    let (size, fps) = ((h.width, h.height), (h.fps.num, h.fps.den));
-    if h.width % 2 != 0 || h.height % 2 != 0 || h.width < 64 || h.height < 64 || h.width > 8192 || h.height > 8192 {
-        return Err(Error::new("E_JOB_INVALID", format!("output size {}x{} is out of range", h.width, h.height)));
-    }
+pub struct Machine {
+    opt: Options,
+    cuda: Option<Arc<Cuda>>,
+    nvenc: Option<Arc<Nvenc>>,
+    pub name: String,
+    videos: Videos,
+    shelf: Shelf,
+    // The pool's frames live in CUDA memory the renderer may still read: the renderer goes first.
+    renderer: Renderer,
+    pool: Pool,
+}
 
-    let cuda = match opt.device {
-        None | Some(Device::Cuda(_)) => match Cuda::open(if let Some(Device::Cuda(o)) = opt.device { o } else { 0 }) {
-            Ok(c) => Some(c),
-            Err(e) if opt.device.is_none() => {
-                eprintln!("{e}: rendering without NVIDIA");
-                None
-            }
-            Err(e) => return Err(e),
-        },
-        _ => None,
-    };
-    let device = opt.device.unwrap_or(if cuda.is_some() { Device::Cuda(0) } else { Device::Any });
-    let cx = Context::new(device)?;
-    let renderer_name = format!("{} ({})", cx.renderer, cx.version);
-    let mut r = Renderer::new(cx, cuda.as_ref(), size, setup.stills)?;
-    let nvdec = cuda.as_ref().map(|c| Nvdec::open(c).map(|d| (c.clone(), d))).transpose()?;
-
-    let mut out = match cuda.as_ref().map(Nvenc::open) {
-        _ if opt.discard => Out::Nothing,
-        _ if setup.stills => Out::Stills(setup.output.clone(), VecDeque::new()),
-        Some(Ok(nv)) => {
-            let writer = Arc::new(Mutex::new(None::<Mp4Writer>));
-            let w = writer.clone();
-            let e = Encoder::new(&nv, h.width, h.height, fps, &setup.encoder, move |p| match &mut *w.lock().unwrap_or_else(PoisonError::into_inner) {
-                Some(w) => w.packet(p.data, p.ts, p.key),
-                None => Err(Error::new("E_INTERNAL", "no output file")),
-            })?;
-            *writer.lock().unwrap_or_else(PoisonError::into_inner) = Some(Mp4Writer::create(&setup.output, setup.encoder.codec()?, size, fps, e.headers.clone())?);
-            Out::Nvenc(e, writer)
-        }
-        _ if setup.fallback_encoder.is_empty() => return Err(Error::new("E_NO_ENCODER", "no NVENC and the setup names no fallback encoder")),
-        _ => Out::Ffmpeg(ff::FileWriter::create(&setup.output, size, fps, &setup.fallback_encoder)?, vec![]),
-    };
-    let encoder = match out {
-        Out::Nvenc(..) => "nvenc",
-        Out::Ffmpeg(..) => "ffmpeg",
-        Out::Stills(..) => "png",
-        Out::Nothing => "none",
-    };
-
-    let cancel = Arc::new(AtomicBool::new(false));
-    let batch = opt.batch.clamp(1, 16);
-    // Two batches of one source can be alive at once; with fewer buffers the renderer would wait for itself.
-    let cfg = Config { stock: opt.pool.stock.max(2 * batch + 2), stock_rgba: opt.pool.stock_rgba.max(2 * batch + 2), gpu_lanes: opt.pool.gpu_lanes.max(1), ..opt.pool };
-    let mut pool = Pool::new(nvdec, cfg, cancel.clone());
-    let mut shelf = Shelf::new(setup.raster.clone());
-    let budget = shelf.budget.clone();
-    let start = Instant::now();
-    let mut time = Timing::default();
-    let (tx, rx) = sync_channel::<Result<Message>>(opt.window.max(1));
-    let (count, stats) = std::thread::scope(|sc| -> Result<(u64, Stats)> {
-        let feeder = sc.spawn(|| {
-            let tx = tx;
-            let mut feeder = Feeder { setup: &setup, lenient: opt.lenient, gpu: cuda.is_some(), pool: &mut pool, origins: vec![], files: vec![], shelf: &mut shelf, stills: vec![], planner: Planner::default(), sent: [0; 4], time: 0 };
-            let end = feeder.run(&mut reader, &tx);
-            for t in feeder.stills {
-                let _ = t.join();
-            }
-            if let Err(e) = end {
-                pool.kick();
-                let _ = tx.send(Err(e));
-            }
-            pool.end();
-            // The pool ends (and joins its lanes) with this thread, once the renderer has taken everything.
-            drop(tx);
-            pool
+impl Machine {
+    pub fn open(opt: &Options) -> Result<Self> {
+        let cuda = match opt.device {
+            None | Some(Device::Cuda(_)) => match Cuda::open(if let Some(Device::Cuda(o)) = opt.device { o } else { 0 }) {
+                Ok(c) => Some(c),
+                Err(e) if opt.device.is_none() => {
+                    eprintln!("{e}: rendering without NVIDIA");
+                    None
+                }
+                Err(e) => return Err(e),
+            },
+            _ => None,
+        };
+        let cx = Context::new(opt.device.unwrap_or(if cuda.is_some() { Device::Cuda(0) } else { Device::Any }))?;
+        let name = format!("{} ({})", cx.renderer, cx.version);
+        let renderer = Renderer::new(cx, cuda.as_ref(), opt.memory / 2, opt.memory / 5)?;
+        let nvdec = cuda.as_ref().map(|c| Nvdec::open(c).map(|d| (c.clone(), d))).transpose()?;
+        let nvenc = cuda.as_ref().map(Nvenc::open).transpose().unwrap_or_else(|e| {
+            eprintln!("{e}: no hardware encoder");
+            None
         });
-        let r = draw_all(&mut r, &rx, &mut out, batch, &mut time, &budget);
-        if r.is_err() {
-            cancel.store(true, SeqCst);
-        }
-        drop(rx);
-        let pool = feeder.join().map_err(|_| Error::new("E_INTERNAL", "the feeder panicked"))?;
-        Ok((r?, pool.stats()))
-    })?;
-    match out {
-        Out::Nvenc(e, w) => {
-            e.finish()?;
-            let w = w.lock().unwrap_or_else(PoisonError::into_inner).take();
-            let n = w.map_or(Ok(0), Mp4Writer::finish)?;
-            if n != count {
-                return Err(Error::new("E_FRAME_ORDER", format!("{n} frames written instead of {count}")));
-            }
-        }
-        Out::Ffmpeg(w, _) => w.finish()?,
-        Out::Stills(_, writing) => writing.into_iter().try_for_each(|t| t.join().map_err(|_| Error::new("E_INTERNAL", "a picture writer panicked"))?)?,
-        Out::Nothing => {}
+        // Two batches of one source can be alive at once; with fewer buffers the renderer would wait for itself.
+        let least = 2 * opt.batch.clamp(1, 16) + 2;
+        let cfg = Config { stock: opt.pool.stock.max(least), stock_rgba: opt.pool.stock_rgba.max(least), stock_least: least, memory: opt.memory * 3 / 10, gpu_lanes: opt.pool.gpu_lanes.max(1), ..opt.pool };
+        Ok(Self { opt: *opt, nvenc, name, videos: Videos::default(), shelf: Shelf::default(), renderer, pool: Pool::new(nvdec, cfg), cuda })
     }
-    let seconds = start.elapsed().as_secs_f64();
-    Ok(Report { frames: count, seconds, fps: count as f64 / seconds, renderer: renderer_name, encoder, decode: stats, baked: shelf.made(), timing: time })
+
+    /// Renders one range. After an error the machine can be used again, unless the error says the device failed.
+    pub fn render(&mut self, input: &mut (dyn Read + Send), cancel: &Arc<AtomicBool>, events: &Events) -> Result<Report> {
+        let start = Instant::now();
+        let mut reader = Reader::new(input)?;
+        let setup = reader.setup.take().ok_or_else(|| Error::new("E_JOB_INVALID", "the setup chunk is missing"))?;
+        let setup: Setup = serde_json::from_slice(&setup).map_err(|e| Error::new("E_JOB_INVALID", format!("setup: {e}")))?;
+        reader.sparse = setup.stills;
+        reader.lenient = self.opt.lenient;
+        let h = reader.header.clone();
+        let (size, fps) = ((h.width, h.height), (h.fps.num, h.fps.den));
+        let even = setup.stills || setup.ffmpeg.is_some() || h.width % 2 == 0 && h.height % 2 == 0 && h.width >= 64 && h.height >= 64;
+        if !even || h.width > 8192 || h.height > 8192 || setup.chunk_frames == Some(0) {
+            return Err(Error::new("E_JOB_INVALID", format!("output size {}x{} or chunk length is out of range", h.width, h.height)));
+        }
+        let output = || setup.output.clone().ok_or_else(|| Error::new("E_JOB_INVALID", "the setup names no output"));
+        let mut out = match &self.nvenc {
+            _ if self.opt.discard => Out::Nothing,
+            _ if setup.stills => Out::Stills(setup.output.clone(), setup.picture, VecDeque::new()),
+            _ if setup.ffmpeg.is_some() => {
+                let to = output()?;
+                Out::Ffmpeg(ff::FileWriter::create(&part(&to), &to, size, fps, "rgba", setup.ffmpeg.as_deref().unwrap_or_default())?, vec![], to)
+            }
+            Some(nv) => {
+                let files = Arc::new(Mutex::new(Files::new(output()?, setup.chunk_frames, setup.encoder.codec()?, size, fps, h.start.into(), events.clone())));
+                let f = files.clone();
+                let e = Encoder::new(nv, h.width, h.height, fps, &setup.encoder, move |p| f.lock().unwrap_or_else(PoisonError::into_inner).packet(&p))?;
+                files.lock().unwrap_or_else(PoisonError::into_inner).headers.clone_from(&e.headers);
+                Out::Nvenc(e, files)
+            }
+            None if setup.fallback_encoder.is_empty() => return Err(Error::new("E_NO_ENCODER", "no NVENC and the setup names no fallback encoder")),
+            None => {
+                let to = output()?;
+                Out::Ffmpeg(ff::FileWriter::create(&part(&to), &to, size, fps, "nv12", &setup.fallback_encoder)?, vec![], to)
+            }
+        };
+        let encoder = match out {
+            Out::Nvenc(..) => "nvenc",
+            Out::Ffmpeg(..) => "ffmpeg",
+            Out::Stills(..) => "stills",
+            Out::Nothing => "none",
+        };
+        self.renderer.begin(size, setup.stills || setup.ffmpeg.is_some())?;
+        self.pool.begin(cancel.clone());
+        self.shelf.begin(setup.raster.clone());
+        let Self { renderer, pool, shelf, videos, opt, cuda, .. } = self;
+        let budget = shelf.budget.clone();
+        let batch = opt.batch.clamp(1, 16);
+        let mut time = Timing::default();
+        let (tx, rx) = sync_channel::<Result<Message>>(opt.window.max(1));
+        let count = std::thread::scope(|sc| -> Result<u64> {
+            let gpu = cuda.is_some();
+            let (setup, reader, pool, shelf) = (&setup, &mut reader, &mut *pool, &mut *shelf);
+            let feeder = sc.spawn(move || {
+                let mut feeder = Feeder { setup, lenient: opt.lenient, gpu, pool, origins: vec![], files: vec![], shelf, videos, planner: Planner::default(), sent: [0; 4], time: 0 };
+                if let Err(e) = feeder.run(reader, &tx) {
+                    feeder.pool.kick();
+                    let _ = tx.send(Err(e));
+                }
+                feeder.pool.end();
+            });
+            let r = draw_all(renderer, rx, &mut out, batch, &mut time, &budget, &Watch { cancel, events, total: u64::from(h.end.abs_diff(h.start)) });
+            if r.is_err() {
+                // The feeder, the lanes and whoever writes the range see it.
+                cancel.store(true, SeqCst);
+            }
+            feeder.join().map_err(|_| Error::new("E_INTERNAL", "the feeder panicked"))?;
+            r
+        });
+        let count = match count {
+            Ok(n) => n,
+            Err(e) => {
+                // Pictures of a stopped job must not hold the decoders' buffers.
+                renderer.begin(size, true)?;
+                return Err(e);
+            }
+        };
+        match out {
+            Out::Nvenc(e, w) => {
+                e.finish()?;
+                w.lock().unwrap_or_else(PoisonError::into_inner).finish(count)?;
+            }
+            Out::Ffmpeg(w, _, to) => {
+                w.finish()?;
+                std::fs::rename(part(&to), &to)?;
+                let bytes = std::fs::metadata(&to)?.len();
+                events.send(Event::File { path: to, first: h.start.into(), frames: count, bytes });
+            }
+            Out::Stills(_, _, writing) => writing.into_iter().try_for_each(|t| t.join().map_err(|_| Error::new("E_INTERNAL", "a picture writer panicked"))?)?,
+            Out::Nothing => {}
+        }
+        let seconds = start.elapsed().as_secs_f64();
+        Ok(Report { frames: count, seconds, fps: count as f64 / seconds, renderer: self.name.clone(), encoder, decode: self.pool.stats(), baked: self.shelf.made(), timing: time })
+    }
 }
 
-/// An opaque sRGB picture, whole or not at all.
-fn write_png(path: &Path, size: (u32, u32), rgba: &[u8]) -> Result<()> {
-    let rgb: Vec<u8> = rgba.chunks_exact(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
-    let part = path.with_extension("part");
-    let fail = |e: png::EncodingError| Error::new("E_IO", format!("cannot write a picture: {e}"));
-    let mut e = png::Encoder::new(BufWriter::new(File::create(&part)?), size.0, size.1);
-    e.set_color(png::ColorType::Rgb);
-    e.set_compression(png::Compression::Fast);
-    e.write_header().and_then(|mut w| w.write_image_data(&rgb).and_then(|()| w.finish())).map_err(fail)?;
-    Ok(std::fs::rename(&part, path)?)
+/// One range on a machine of its own.
+pub fn render(input: &mut (dyn Read + Send), opt: &Options) -> Result<Report> {
+    Machine::open(opt)?.render(input, &Arc::default(), &Events::default())
+}
+
+/// Stops a job and tells how far it is.
+struct Watch<'a> {
+    cancel: &'a AtomicBool,
+    events: &'a Events,
+    total: u64,
 }
 
 /// Waits for the pictures of an announced frame.
@@ -403,9 +467,18 @@ fn ready(m: Message, budget: &Budget) -> Result<Option<Job>> {
     Ok(Some(job))
 }
 
-fn draw_all(r: &mut Renderer, rx: &Receiver<Result<Message>>, out: &mut Out, batch: usize, time: &mut Timing, budget: &Budget) -> Result<u64> {
+#[allow(clippy::needless_pass_by_value)] // Dropping the receiver tells the feeder to stop.
+fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batch: usize, time: &mut Timing, budget: &Budget, watch: &Watch) -> Result<u64> {
     let mut count = 0u64;
+    let mut told = Instant::now();
     loop {
+        if watch.cancel.load(SeqCst) {
+            return Err(Error::new("E_CANCELLED", "the render was stopped"));
+        }
+        if told.elapsed().as_millis() >= 100 {
+            told = Instant::now();
+            watch.events.send(Event::Progress(count.min(watch.total)));
+        }
         let t = Instant::now();
         // Whatever is announced already, up to a batch: waiting for more could wait for ourselves.
         let mut list = Vec::with_capacity(batch);
@@ -426,7 +499,8 @@ fn draw_all(r: &mut Renderer, rx: &Receiver<Result<Message>>, out: &mut Out, bat
         let numbers: Vec<i32> = jobs.iter().flatten().map(|j| j.frame.frame).collect();
         drop(jobs);
         match out {
-            Out::Nvenc(e, _) => {
+            Out::Nvenc(e, files) => {
+                let every = files.lock().unwrap_or_else(PoisonError::into_inner).every;
                 let t = Instant::now();
                 let slots = (0..n).map(|_| e.acquire()).collect::<Result<Vec<_>>>()?;
                 let t2 = Instant::now();
@@ -434,26 +508,27 @@ fn draw_all(r: &mut Renderer, rx: &Receiver<Result<Message>>, out: &mut Out, bat
                 r.copy_out(&to, e.stream())?;
                 let t3 = Instant::now();
                 for (i, s) in slots.iter().enumerate() {
-                    e.submit(s.0, count + i as u64)?;
+                    let n = count + i as u64;
+                    e.submit(s.0, n, every.is_some_and(|e| n % e == 0))?;
                 }
                 time.encode_wait += (t2 - t).as_secs_f64() + t3.elapsed().as_secs_f64();
                 time.download += (t3 - t2).as_secs_f64();
                 count += n as u64;
             }
-            Out::Stills(dir, writing) => {
+            Out::Stills(dir, format, writing) => {
                 if numbers.len() != n {
                     return Err(Error::new("E_JOB_INVALID", "a repeated frame among single pictures"));
                 }
                 for (i, number) in numbers.iter().enumerate() {
                     let mut rgba = Vec::new();
                     r.read_back(i, &mut rgba)?;
-                    let (path, size) = (dir.join(format!("f{number:06}.png")), r.size());
                     if writing.len() >= 8 {
                         if let Some(t) = writing.pop_front() {
                             t.join().map_err(|_| Error::new("E_INTERNAL", "a picture writer panicked"))??;
                         }
                     }
-                    writing.push_back(std::thread::Builder::new().name("png".into()).spawn(move || write_png(&path, size, &rgba))?);
+                    let (dir, format, number, size, events) = (dir.clone(), *format, *number, r.size(), watch.events.clone());
+                    writing.push_back(std::thread::Builder::new().name("still".into()).spawn(move || still(dir.as_deref(), format, number, size, rgba, &events))?);
                     count += 1;
                 }
             }
@@ -461,7 +536,7 @@ fn draw_all(r: &mut Renderer, rx: &Receiver<Result<Message>>, out: &mut Out, bat
                 r.wait_idle();
                 count += n as u64;
             }
-            Out::Ffmpeg(w, buf) => {
+            Out::Ffmpeg(w, buf, _) => {
                 for i in 0..n {
                     let t = Instant::now();
                     r.read_back(i, buf)?;

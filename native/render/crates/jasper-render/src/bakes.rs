@@ -1,7 +1,9 @@
 //! Pictures that producers make: text and shapes (drawn on demand by a `jasper-raster` process), web layers (read from a
-//! growing file), or bytes that came with the range. They are fetched when a frame that shows them is announced, so the
-//! look-ahead of the feeder is also theirs, and forgotten after the last announced use.
+//! growing file), or bytes that came with the range. Stills of the project are fetched the same way. All of them are fetched
+//! when a frame that shows them is announced, so the look-ahead of the feeder is also theirs; the last ones stay in memory
+//! for the next job.
 use crate::error::{Error, Result};
+use crate::ff::FileSource;
 use crate::pool::Later;
 use crate::transport::{Bake, Baked, Stored, StoredPicture};
 use serde::Deserialize;
@@ -17,6 +19,8 @@ use std::thread::JoinHandle;
 
 /// Bytes of unpacked pictures that may wait for the renderer.
 const AHEAD: usize = 768 << 20;
+/// Bytes of pictures kept after their last use.
+const KEEP: usize = 256 << 20;
 const THREADS: usize = 4;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -82,7 +86,7 @@ impl Budget {
 }
 
 /// How the text and shape rasteriser is started (SETUP).
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RasterSetup {
     pub binary: PathBuf,
@@ -109,8 +113,6 @@ struct Raster {
     pending: Pending,
     reader: Option<JoinHandle<()>>,
     next: u64,
-    /// The members every request has.
-    common: String,
 }
 
 #[derive(Deserialize)]
@@ -179,21 +181,17 @@ impl Raster {
                 lock(&p).drain().for_each(|(_, w)| w.0.put(Err(e.clone())));
             }
         })?;
-        let mut common = format!("\"op\":\"draw\",\"fonts\":{}", serde_json::to_string(&s.fonts).unwrap_or_default());
-        if let Some(c) = &s.cache {
-            common += &format!(",\"cache\":{}", serde_json::to_string(c).unwrap_or_default());
-        }
-        Ok(Self { child, input, pending, reader: Some(reader), next: 1, common })
+        Ok(Self { child, input, pending, reader: Some(reader), next: 1 })
     }
 
-    fn draw(&mut self, b: &Bake, index: u32, scene: &RawValue, slot: &Promise) -> Result<()> {
+    fn draw(&mut self, common: &str, b: &Bake, index: u32, scene: &RawValue, slot: &Promise) -> Result<()> {
         let id = self.next;
         self.next += 1;
         let name = if b.many() { format!("{}-{index}", b.key) } else { b.key.clone() };
         let key = serde_json::to_string(&name).unwrap_or_default();
         let m = format!(
             "{{\"id\":{id},{},\"pictures\":[{{\"key\":{key},\"width\":{},\"height\":{},\"x\":{},\"y\":{},\"scale\":{},\"scene\":{}}}]}}",
-            self.common,
+            common,
             b.width,
             b.height,
             b.rect[0],
@@ -238,6 +236,14 @@ struct Kept {
     first: HashMap<[u64; 7], u32>,
 }
 
+fn common(s: &RasterSetup) -> String {
+    let mut common = format!("\"op\":\"draw\",\"fonts\":{}", serde_json::to_string(&s.fonts).unwrap_or_default());
+    if let Some(c) = &s.cache {
+        common += &format!(",\"cache\":{}", serde_json::to_string(c).unwrap_or_default());
+    }
+    common
+}
+
 type Task = Box<dyn FnOnce() + Send>;
 #[derive(Default)]
 struct Tasks {
@@ -245,27 +251,94 @@ struct Tasks {
     wake: Condvar,
 }
 
-/// All baked pictures of a render.
+/// Names a picture for as long as the process runs.
+type Name = (String, u32);
+
+/// All pictures in main memory: baked ones and stills.
 pub struct Shelf {
     raster: Option<RasterSetup>,
+    /// The members every request to the rasteriser has.
+    common: String,
     process: Option<Raster>,
     kept: HashMap<String, Kept>,
-    /// Pictures some announced frame still holds.
-    live: HashMap<(usize, u32), Weak<Later<Pixels>>>,
+    /// Pictures somebody still holds.
+    live: HashMap<Name, Weak<Later<Pixels>>>,
+    /// The last ones used, and their bytes.
+    recent: VecDeque<(Name, Promise, usize)>,
+    recent_bytes: usize,
     pub budget: Arc<Budget>,
     tasks: Arc<Tasks>,
     workers: Vec<JoinHandle<()>>,
     made: u64,
 }
 
+impl Default for Shelf {
+    fn default() -> Self {
+        Self {
+            raster: None,
+            common: String::new(),
+            process: None,
+            kept: HashMap::new(),
+            live: HashMap::new(),
+            recent: VecDeque::new(),
+            recent_bytes: 0,
+            budget: Arc::default(),
+            tasks: Arc::default(),
+            workers: vec![],
+            made: 0,
+        }
+    }
+}
+
 impl Shelf {
-    pub fn new(raster: Option<RasterSetup>) -> Self {
-        Self { raster, process: None, kept: HashMap::new(), live: HashMap::new(), budget: Arc::default(), tasks: Arc::default(), workers: vec![], made: 0 }
+    /// Another job begins: the pictures and the rasteriser of the last one stay when they still fit.
+    pub fn begin(&mut self, raster: Option<RasterSetup>) {
+        if self.raster.as_ref().map(|r| (&r.binary, r.threads)) != raster.as_ref().map(|r| (&r.binary, r.threads)) {
+            self.process = None;
+        }
+        self.common = raster.as_ref().map(common).unwrap_or_default();
+        self.raster = raster;
+        self.kept.clear();
+        self.made = 0;
     }
 
-    /// Pictures fetched so far.
+    /// Pictures fetched for this job.
     pub fn made(&self) -> u64 {
         self.made
+    }
+
+    fn known(&mut self, name: &Name) -> Option<Promise> {
+        let l = self.live.get(name).and_then(Weak::upgrade)?;
+        // A failure is tried again.
+        (!l.failed()).then_some(l)
+    }
+
+    fn remember(&mut self, name: Name, slot: &Promise, bytes: usize) {
+        self.made += 1;
+        self.live.insert(name.clone(), Arc::downgrade(slot));
+        self.recent.push_back((name, slot.clone(), bytes));
+        self.recent_bytes += bytes;
+        while self.recent_bytes > KEEP {
+            let Some((_, _, n)) = self.recent.pop_front() else { break };
+            self.recent_bytes -= n;
+        }
+        if self.live.len() > 4096 {
+            self.live.retain(|_, w| w.strong_count() > 0);
+        }
+    }
+
+    /// A still of the project: straight RGBA.
+    pub fn still(&mut self, f: &FileSource) -> Result<Promise> {
+        let m = std::fs::metadata(&f.path).map_err(|e| Error::new("E_MEDIA_MISSING", format!("{}: {e}", f.path.display())))?;
+        let name = (format!("{}|{:?}|{}|{}x{}", f.path.display(), m.modified().ok(), m.len(), f.size.0, f.size.1), 0);
+        if let Some(p) = self.known(&name) {
+            return Ok(p);
+        }
+        let (slot, bytes) = (Promise::default(), f.frame_bytes());
+        let (s, f) = (slot.clone(), f.clone());
+        self.task(Box::new(move || s.put(f.picture())))?;
+        self.remember(name, &slot, bytes);
+        Ok(slot)
     }
 
     /// A picture that came with the range.
@@ -318,7 +391,8 @@ impl Shelf {
         if let Some((i, _)) = scene {
             index = i;
         }
-        if let Some(l) = self.live.get(&(bake, index)).and_then(Weak::upgrade) {
+        let name = (b.key.clone(), index);
+        if let Some(l) = self.known(&name) {
             return Ok((index, l));
         }
         let slot = Promise::default();
@@ -334,7 +408,7 @@ impl Shelf {
                 self.process = Some(Raster::start(setup)?);
             }
             if let Some(r) = &mut self.process {
-                if let Err(e) = r.draw(b, index, scene, &slot) {
+                if let Err(e) = r.draw(&self.common, b, index, scene, &slot) {
                     self.process = None;
                     return Err(e);
                 }
@@ -342,11 +416,7 @@ impl Shelf {
         } else {
             return Err(Error::new("E_BAKE_MISSING", format!("picture {index} of {} never arrived", b.key)));
         }
-        self.made += 1;
-        self.live.insert((bake, index), Arc::downgrade(&slot));
-        if self.made % 1024 == 0 {
-            self.live.retain(|_, w| w.strong_count() > 0);
-        }
+        self.remember(name, &slot, b.width as usize * b.height as usize * 4);
         Ok((index, slot))
     }
 
@@ -437,7 +507,7 @@ mod tests {
         let bakes: Vec<Bake> = serde_json::from_value(serde_json::json!([{ "key": "k", "width": 3, "height": 2, "rect": [0, 0, 3, 2], "scale": 1 }])).unwrap();
         let store = |pictures: serde_json::Value| serde_json::from_value(serde_json::json!({ "key": "k", "path": path, "pictures": pictures })).unwrap();
         let p = |index: u32, codec: u8, offset: usize, size: usize, r: [u32; 4]| serde_json::json!({ "index": index, "codec": codec, "offset": offset, "size": size, "x": r[0], "y": r[1], "width": r[2], "height": r[3] });
-        let mut s = Shelf::new(None);
+        let mut s = Shelf::default();
         s.store(store(serde_json::json!([p(0, 0, 0, 8, [1, 1, 2, 1]), p(1, 1, 8, packed.len(), [0, 0, 3, 2]), p(2, 1, 8, packed.len(), [0, 0, 3, 2])]))).unwrap();
         s.store(store(serde_json::json!([p(3, 0, 0, 0, [0, 0, 0, 0]), p(4, 0, 0, 8, [2, 1, 2, 1]), p(5, 0, 0, 4, [1, 1, 2, 1]), p(6, 1, 0, 8, [0, 0, 3, 2])]))).unwrap();
         let mut get = |i| s.picture(&bakes, 0, i).and_then(|(i, l)| Ok((i, l.wait()?.to_vec())));

@@ -96,7 +96,7 @@ pub fn encode(file: &Path, pool: u32, frames: u32, sessions: usize, set: &Settin
             let k = i % (2 * n - 2).max(1);
             let b = &pics[if k < n { k } else { 2 * n - 2 - k }];
             cuda.copy(&dev_to_dev(b.ptr, b.pitch, ptr, pitch, v.width as usize, rows), Some(e.stream()))?;
-            e.submit(slot, i as u64)?;
+            e.submit(slot, i as u64, false)?;
         }
         e.finish()?;
         if let Some(w) = writer.lock().unwrap().take() {

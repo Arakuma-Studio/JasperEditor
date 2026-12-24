@@ -81,6 +81,7 @@ impl Drop for Process {
 }
 
 /// A file ffmpeg decodes to RGBA: what NVDEC and the 4:2:0 path cannot take.
+#[derive(Clone)]
 pub struct FileSource {
     pub path: PathBuf,
     /// Stored size (before rotation).
@@ -193,16 +194,46 @@ impl UnitDecoder {
 pub struct FileWriter {
     input: Option<ChildStdin>,
     process: Option<Process>,
+    /// Removed unless the file was finished.
+    path: Option<PathBuf>,
+}
+
+impl Drop for FileWriter {
+    fn drop(&mut self) {
+        self.input.take();
+        self.process.take();
+        if let Some(p) = &self.path {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 impl FileWriter {
-    pub fn create(path: &Path, size: (u32, u32), fps: (u32, u32), encoder: &[String]) -> Result<Self> {
+    /// Writes to `path`, which gets the container `name` stands for. `pixels`: "nv12" (BT.709, limited range) or "rgba".
+    pub fn create(path: &Path, name: &Path, size: (u32, u32), fps: (u32, u32), pixels: &str, encoder: &[String]) -> Result<Self> {
         let mut c = command();
-        c.args(["-f", "rawvideo", "-pix_fmt", "nv12", "-s", &format!("{}x{}", size.0, size.1), "-r", &format!("{}/{}", fps.0, fps.1)]);
-        c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-i", "-"]);
-        c.args(encoder).arg("-y").arg(path);
+        c.args(["-f", "rawvideo", "-pix_fmt", pixels, "-s", &format!("{}x{}", size.0, size.1), "-r", &format!("{}/{}", fps.0, fps.1)]);
+        if pixels == "nv12" {
+            c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv", "-i", "-"]);
+        } else {
+            c.args(["-i", "-", "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp"]);
+            c.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv"]);
+        }
+        c.args(encoder);
+        if !encoder.iter().any(|a| a == "-f") {
+            let format = match name.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase().as_str() {
+                "mp4" | "m4v" => "mp4",
+                "mov" => "mov",
+                "mkv" => "matroska",
+                "webm" => "webm",
+                "mxf" => "mxf",
+                e => return Err(Error::new("E_JOB_INVALID", format!("no container is known for .{e}: name it with -f"))),
+            };
+            c.args(["-f", format]);
+        }
+        c.arg("-y").arg(path);
         let (process, input, _) = Process::start(c, true, false)?;
-        Ok(Self { input, process: Some(process) })
+        Ok(Self { input, process: Some(process), path: Some(path.into()) })
     }
     pub fn frame(&mut self, data: &[u8]) -> Result<()> {
         let Some(i) = &mut self.input else { return Err(Error::new("E_INTERNAL", "encoder already closed")) };
@@ -210,7 +241,9 @@ impl FileWriter {
     }
     pub fn finish(mut self) -> Result<()> {
         self.input.take();
-        self.process.take().map_or(Ok(()), Process::finish)
+        self.process.take().map_or(Ok(()), Process::finish)?;
+        self.path = None;
+        Ok(())
     }
 }
 

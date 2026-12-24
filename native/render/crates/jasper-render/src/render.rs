@@ -28,10 +28,6 @@ out vec4 o;
 void main() { o = vec4(texelFetch(u_rgb, ivec2(gl_FragCoord.xy), 0).rgb, 1.0); }
 ";
 
-/// Texture memory for passes and video pictures, and for pictures that stay (stills, text).
-const TEXTURE_LIMIT: u64 = 5 << 30;
-const STATIC_LIMIT: u64 = 2 << 30;
-
 #[derive(Debug, Default, Clone, Copy, serde::Serialize)]
 pub struct Timing {
     /// Seconds the render thread spent waiting for decoded frames, copying them in, drawing, copying out, and
@@ -122,6 +118,7 @@ pub struct Renderer {
     videos: Vec<(Arc<Frame>, usize, Target)>,
     statics: HashMap<(usize, i32), Static>,
     static_bytes: u64,
+    static_limit: u64,
     arrays: HashMap<(u32, u32, u32, bool), u32>,
     layer_fbo: u32,
     held: HashMap<u64, Target>,
@@ -167,7 +164,7 @@ fn fits(kind: UniformType, u: Uniform) -> bool {
 }
 
 impl Renderer {
-    pub fn new(cx: Context, cuda: Option<&Arc<Cuda>>, size: (u32, u32), rgba: bool) -> Result<Self> {
+    pub fn new(cx: Context, cuda: Option<&Arc<Cuda>>, texture_limit: u64, static_limit: u64) -> Result<Self> {
         let interop = match cuda {
             Some(c) => Some(Interop { cuda: c.clone(), stream: c.stream()? }),
             None => None,
@@ -214,10 +211,11 @@ impl Renderer {
             videos: vec![],
             statics: HashMap::new(),
             static_bytes: 0,
+            static_limit,
             arrays: HashMap::new(),
             layer_fbo,
             held: HashMap::new(),
-            targets: Targets::new(TEXTURE_LIMIT),
+            targets: Targets::new(texture_limit + static_limit),
             programs: Programs::default(),
             bound: vec![],
             last_shape: vec![],
@@ -226,10 +224,51 @@ impl Renderer {
             tables: Grown::default(),
             pbo: None,
             cx,
-            size,
-            rgba,
+            size: (0, 0),
+            rgba: false,
             clock: 0,
         })
+    }
+
+    /// Starts a job. Compiled programs and free textures stay. `rgba`: frames are read as RGBA instead of NV12.
+    pub fn begin(&mut self, size: (u32, u32), rgba: bool) -> Result<()> {
+        if let Some(io) = &self.interop {
+            io.stream.sync()?;
+        }
+        for (_, _, t) in std::mem::take(&mut self.videos) {
+            self.targets.give(t);
+        }
+        for (_, t) in std::mem::take(&mut self.held) {
+            self.targets.give(t);
+        }
+        for k in self.statics.keys().copied().collect::<Vec<_>>() {
+            self.forget(k);
+        }
+        self.tables = Grown::default();
+        self.bound.clear();
+        self.last_shape.fill(usize::MAX);
+        self.shown.clear();
+        if (size, rgba) != (self.size, self.rgba) {
+            for mut o in self.outputs.drain(..) {
+                o.res = None;
+                o.tex.delete(&self.cx.gl);
+            }
+            if let Some((b, _)) = self.pbo.take() {
+                // SAFETY: own buffer, deleted once.
+                unsafe { (self.cx.gl.DeleteBuffers)(1, &b) };
+            }
+            (self.size, self.rgba) = (size, rgba);
+        }
+        // Textures of sizes the last job needed.
+        for a in self.arrays.drain() {
+            // SAFETY: own texture, deleted once.
+            unsafe { (self.cx.gl.DeleteTextures)(1, &a.1) };
+        }
+        for mut s in self.inputs.drain(..) {
+            s.res = None;
+            s.tex.delete(&self.cx.gl);
+        }
+        self.cx.check("a new job")
     }
 
     /// Draws a program over the whole target, blending off; samplers read exact texels or as set by the caller.
@@ -424,7 +463,7 @@ impl Renderer {
         };
         self.static_bytes += bytes;
         self.statics.insert((source, index), Static { tex, target, bytes, used: clock });
-        while self.static_bytes > STATIC_LIMIT {
+        while self.static_bytes > self.static_limit {
             // The one unused for longest; never one of this frame.
             let Some(k) = self.statics.iter().filter(|s| s.1.used < clock).min_by_key(|s| s.1.used).map(|s| *s.0) else { break };
             self.forget(k);
@@ -776,6 +815,7 @@ impl Renderer {
 
     /// Draws a batch: `None` repeats the frame before it.
     pub fn batch(&mut self, jobs: &mut [Option<Job>], time: &mut Timing) -> Result<()> {
+        self.cx.alive()?;
         let t0 = Instant::now();
         for j in jobs.iter_mut().flatten() {
             let g = std::mem::take(&mut j.grown);

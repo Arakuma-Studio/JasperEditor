@@ -1,13 +1,14 @@
 use jasper_render::error::{Error, Result};
 use jasper_render::gl::{Context, Device};
-use jasper_render::{bench, cuda, nvdec, nvenc, pipeline};
+use jasper_render::{bench, cuda, nvdec, nvenc, pipeline, serve};
 use std::io::{Read, Write};
 use std::path::Path;
 
 const USAGE: &str = "usage:
   jasper-render probe                                     what this machine can do, as JSON
   jasper-render render [options] < range                  renders a frame range (see src/transport.rs)
-      --device auto|nvidia|any|software  --batch N  --window N  --gpu-lanes N  --cpu-lanes N  --cpu-threads N  --stock N  --discard 1  --lenient 1
+  jasper-render serve [options] [--workers N] [--idle SECONDS]   renders jobs from stdin until it ends (see src/serve.rs)
+      --device auto|nvidia|any|software  --batch N  --window N  --gpu-lanes N  --cpu-lanes N  --cpu-threads N  --stock N  --memory MB  --discard 1  --lenient 1
   jasper-render compile < programs.jsonl                  compiles {id, fragment, vertex} lines, reports failures
   jasper-render convert rgba|nv12 <w> <h> < raw > raw   converts one picture to that layout
   jasper-render bench decode <sessions> <frames> <file>...
@@ -47,6 +48,21 @@ fn run(a: &[String]) -> Result<serde_json::Value> {
             let report = pipeline::render(&mut std::io::BufReader::with_capacity(1 << 20, std::io::stdin()), &opt)?;
             serde_json::to_value(report).map_err(|e| Error::new("E_INTERNAL", e.to_string()))
         }
+        (Some("serve"), _) => {
+            let (mut rest, mut workers, mut idle) = (vec![], 1, 60);
+            for pair in a[1..].chunks(2) {
+                match pair[0].as_str() {
+                    "--workers" => workers = num(pair.get(1))?.min(4),
+                    "--idle" => idle = num(pair.get(1))?,
+                    _ => rest.extend_from_slice(pair),
+                }
+            }
+            let mut hello = probe();
+            hello["version"] = env!("CARGO_PKG_VERSION").into();
+            let input = &mut std::io::BufReader::with_capacity(1 << 20, std::io::stdin());
+            serve::serve(input, Box::new(std::io::BufWriter::with_capacity(1 << 20, std::io::stdout())), &options(&rest)?, workers as usize, std::time::Duration::from_secs(idle.into()), &hello)?;
+            std::process::exit(0);
+        }
         (Some("probe"), _) => Ok(probe()),
         (Some("compile"), _) => compile(if a.get(1).is_some_and(|d| d == "software") { Device::Software } else { Device::Any }),
         _ => Err(usage()),
@@ -72,6 +88,7 @@ fn options(a: &[String]) -> Result<pipeline::Options> {
             "--gpu-lanes" => o.pool.gpu_lanes = n()?.min(64) as usize,
             "--cpu-lanes" => o.pool.cpu_lanes = n()?.min(64) as usize,
             "--cpu-threads" => o.pool.cpu_threads = n()?.min(64),
+            "--memory" => o.memory = u64::from(n()?.clamp(256, 1 << 20)) << 20,
             "--lenient" => o.lenient = n()? == 1,
             "--discard" => o.discard = n()? == 1,
             "--stock" => o.pool.stock = n()?.min(1024) as usize,

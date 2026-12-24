@@ -25,6 +25,8 @@ type PlatformDisplay = unsafe extern "C" fn(c_uint, Ptr, *const c_int) -> Ptr;
 type DeviceAttrib = unsafe extern "C" fn(Ptr, c_int, *mut isize) -> c_uint;
 type DeviceString = unsafe extern "C" fn(Ptr, c_int) -> *const c_char;
 
+type ResetStatus = unsafe extern "system" fn() -> c_uint;
+
 const PLATFORM_DEVICE: c_uint = 0x313F;
 const CUDA_DEVICE: c_int = 0x323A;
 const EXTENSIONS: c_int = 0x3055;
@@ -34,6 +36,8 @@ pub struct Context {
     display: Ptr,
     ctx: Ptr,
     pub gl: Gl,
+    /// Tells whether the GPU was reset.
+    lost: Option<ResetStatus>,
     pub renderer: String,
     pub version: String,
 }
@@ -105,7 +109,11 @@ impl Context {
                         if p.is_null() { String::new() } else { CStr::from_ptr(p.cast()).to_string_lossy().into_owned() }
                     };
                     let (renderer, version) = (text(0x1F01), text(0x1F02));
-                    return Ok(Self { egl, display, ctx, gl, renderer, version });
+                    // Part of ES 3.2; older contexts cannot tell.
+                    let p = get("glGetGraphicsResetStatus");
+                    // SAFETY: the signature of that function.
+                    let lost = (version.contains("ES 3.2") && !p.is_null()).then(|| unsafe { std::mem::transmute::<*const c_void, ResetStatus>(p) });
+                    return Ok(Self { egl, display, ctx, gl, lost, renderer, version });
                 }
                 Err(e) => tried = e.to_string(),
             }
@@ -130,8 +138,9 @@ impl Context {
             if (egl.choose)(display, want.as_ptr(), &mut config, 1, &mut n) == 0 || n == 0 {
                 return Err(fail("eglChooseConfig"));
             }
-            for minor in [2, 1, 0] {
-                let attrs = [0x3098, 3, 0x30FB, minor, 0x3038];
+            // With EGL_CONTEXT_OPENGL_RESET_NOTIFICATION_STRATEGY = LOSE_CONTEXT_ON_RESET, a reset of the GPU can be seen.
+            for (minor, watched) in [(2, true), (2, false), (1, false), (0, false)] {
+                let attrs = [0x3098, 3, 0x30FB, minor, if watched { 0x31BD } else { 0x3038 }, 0x31BF, 0x3038];
                 let ctx = (egl.create)(display, config, null_mut(), attrs.as_ptr());
                 if ctx.is_null() {
                     continue;
@@ -143,6 +152,15 @@ impl Context {
                 return Ok((display, ctx));
             }
             Err(fail("eglCreateContext"))
+        }
+    }
+
+    /// An error when the GPU was reset: everything of this context is gone then.
+    pub fn alive(&self) -> Result<()> {
+        // SAFETY: loaded from this context.
+        match self.lost.map_or(0, |f| unsafe { f() }) {
+            0 => Ok(()),
+            s => Err(Error::new("E_DEVICE_LOST", format!("the GPU was reset ({s:#x})")).retryable()),
         }
     }
 

@@ -35,6 +35,15 @@ enum Data {
     Pinned(HostBuffer),
 }
 
+impl Data {
+    fn device_bytes(&self) -> u64 {
+        match self {
+            Data::Device(b) => b.bytes,
+            _ => 0,
+        }
+    }
+}
+
 /// A decoded frame; its memory goes back to the lane when dropped.
 pub struct Frame {
     pub width: u32,
@@ -81,25 +90,34 @@ struct Stock {
     wake: Condvar,
     limit: usize,
     limit_rgba: usize,
-    cancel: Arc<AtomicBool>,
+    /// Every lane may hold this many, whatever the others hold.
+    least: usize,
+    /// GPU memory of all lanes together, and its limit.
+    held: Arc<AtomicU64>,
+    quota: u64,
 }
 
 impl Stock {
-    fn take(&self, shape: Shape, make: impl FnOnce() -> Result<Data>) -> Result<Data> {
+    /// `bytes`: GPU memory of one frame (0 = it lies in main memory).
+    fn take(&self, shape: Shape, bytes: u64, cancel: &AtomicBool, make: impl FnOnce() -> Result<Data>) -> Result<Data> {
         let mut s = lock(&self.state);
         loop {
-            if self.cancel.load(SeqCst) {
+            if cancel.load(SeqCst) {
                 return Err(cancelled());
             }
             if let Some(i) = s.free.iter().rposition(|f| f.0 == shape) {
                 return Ok(s.free.swap_remove(i).1);
             }
-            if s.made < if matches!(shape.2, Layout::Rgba | Layout::Rgba16) { self.limit_rgba } else { self.limit } {
+            let limit = if matches!(shape.2, Layout::Rgba | Layout::Rgba16) { self.limit_rgba } else { self.limit };
+            if s.made < self.least.min(limit) || s.made < limit && self.held.load(SeqCst) + bytes <= self.quota {
                 s.made += 1;
+                self.held.fetch_add(bytes, SeqCst);
                 break;
             }
             if let Some(old) = s.free.pop() {
                 // Another size: replaced.
+                self.held.fetch_sub(old.1.device_bytes(), SeqCst);
+                self.held.fetch_add(bytes, SeqCst);
                 drop(old);
                 break;
             }
@@ -133,6 +151,10 @@ impl<T: ?Sized> Later<T> {
         lock(&self.value).get_or_insert(v);
         self.wake.notify_all();
     }
+    /// It came out badly.
+    pub fn failed(&self) -> bool {
+        lock(&self.value).as_ref().is_some_and(Result::is_err)
+    }
     pub fn wait(&self) -> Result<Arc<T>> {
         let mut v = lock(&self.value);
         loop {
@@ -163,6 +185,8 @@ struct RunState {
 }
 struct Run {
     media: Media,
+    /// The job it belongs to was stopped.
+    cancel: Arc<AtomicBool>,
     state: Mutex<RunState>,
     wake: Condvar,
 }
@@ -175,10 +199,10 @@ enum Next {
 }
 
 impl Run {
-    fn next(&self, cancel: &AtomicBool, drained: bool) -> Result<Next> {
+    fn next(&self, drained: bool) -> Result<Next> {
         let mut s = lock(&self.state);
         loop {
-            if cancel.load(SeqCst) {
+            if self.cancel.load(SeqCst) {
                 return Err(cancelled());
             }
             if let Some(n) = s.needs.pop_front() {
@@ -220,13 +244,18 @@ pub struct Config {
     /// Decoded frames each lane may hold: 4:2:0 pictures, and RGBA ones from ffmpeg.
     pub stock: usize,
     pub stock_rgba: usize,
+    pub stock_least: usize,
+    /// GPU memory for the decoded frames of all lanes; beyond it a lane gets `stock_least` frames.
+    pub memory: u64,
 }
 
 struct Shared {
     cuda: Option<(Arc<Cuda>, Arc<Nvdec>)>,
     gpu: Queue,
     cpu: Queue,
-    cancel: Arc<AtomicBool>,
+    /// The pool ends.
+    over: Arc<AtomicBool>,
+    held: Arc<AtomicU64>,
     open: Mutex<usize>,
     closed: Condvar,
     cfg: Config,
@@ -251,6 +280,7 @@ pub struct Pool {
     active: Vec<Active>,
     lanes: Vec<JoinHandle<()>>,
     made: (usize, usize),
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Copy, serde::Serialize)]
@@ -263,9 +293,19 @@ pub struct Stats {
 }
 
 impl Pool {
-    pub fn new(cuda: Option<(Arc<Cuda>, Arc<Nvdec>)>, cfg: Config, cancel: Arc<AtomicBool>) -> Self {
-        let shared = Shared { cuda, gpu: Queue::default(), cpu: Queue::default(), cancel, open: Mutex::new(0), closed: Condvar::new(), cfg, decoded: AtomicU64::new(0), wanted: AtomicU64::new(0), runs: AtomicU64::new(0) };
-        Self { shared: Arc::new(shared), media: vec![], active: vec![], lanes: vec![], made: (0, 0) }
+    pub fn new(cuda: Option<(Arc<Cuda>, Arc<Nvdec>)>, cfg: Config) -> Self {
+        let shared = Shared { cuda, gpu: Queue::default(), cpu: Queue::default(), over: Arc::default(), held: Arc::default(), open: Mutex::new(0), closed: Condvar::new(), cfg, decoded: AtomicU64::new(0), wanted: AtomicU64::new(0), runs: AtomicU64::new(0) };
+        Self { shared: Arc::new(shared), media: vec![], active: vec![], lanes: vec![], made: (0, 0), cancel: Arc::default() }
+    }
+
+    /// Starts another job: its files are added anew, the decoders stay. `cancel` stops it at any time.
+    pub fn begin(&mut self, cancel: Arc<AtomicBool>) {
+        self.end();
+        self.media.clear();
+        self.cancel = cancel;
+        for n in [&self.shared.decoded, &self.shared.wanted, &self.shared.runs] {
+            n.store(0, SeqCst);
+        }
     }
 
     /// Adds a file; returns its number for `need`.
@@ -313,7 +353,7 @@ impl Pool {
         }
         self.make_room(time, inputs)?;
         let slot = Arc::new(Slot::default());
-        let run = Arc::new(Run { media: media.clone(), state: Mutex::new(RunState { needs: VecDeque::from([(frame, slot.clone())]), closed: false, kick: false }), wake: Condvar::new() });
+        let run = Arc::new(Run { media: media.clone(), cancel: self.cancel.clone(), state: Mutex::new(RunState { needs: VecDeque::from([(frame, slot.clone())]), closed: false, kick: false }), wake: Condvar::new() });
         *lock(&self.shared.open) += 1;
         self.start(run.clone())?;
         self.active.push(Active { source, run, first: frame, last: frame, slot: slot.clone(), used: time });
@@ -345,7 +385,7 @@ impl Pool {
         self.kick();
         let mut open = lock(&self.shared.open);
         while *open >= cap {
-            if self.shared.cancel.load(SeqCst) {
+            if self.cancel.load(SeqCst) {
                 return Err(cancelled());
             }
             open = self.shared.closed.wait(open).unwrap_or_else(PoisonError::into_inner);
@@ -385,7 +425,7 @@ impl Pool {
             return Ok(());
         }
         let sh = s.clone();
-        let stock = Arc::new(Stock { state: Mutex::default(), wake: Condvar::new(), limit: s.cfg.stock, limit_rgba: s.cfg.stock_rgba, cancel: s.cancel.clone() });
+        let stock = Arc::new(Stock { state: Mutex::default(), wake: Condvar::new(), limit: s.cfg.stock, limit_rgba: s.cfg.stock_rgba, least: s.cfg.stock_least, held: s.held.clone(), quota: s.cfg.memory });
         self.lanes.push(std::thread::Builder::new().name(if gpu { "decode-gpu" } else { "decode-cpu" }.into()).spawn(move || lane(&sh, gpu, &stock))?);
         if gpu { self.made.0 += 1 } else { self.made.1 += 1 }
         Ok(())
@@ -397,7 +437,6 @@ impl Pool {
     }
 
     pub fn wake_all(&self) {
-        // Wakes every waiting thread after `cancel` was set.
         self.shared.gpu.wake.notify_all();
         self.shared.cpu.wake.notify_all();
         self.shared.closed.notify_all();
@@ -413,7 +452,8 @@ fn close(run: &Run) {
 impl Drop for Pool {
     fn drop(&mut self) {
         self.end();
-        self.shared.cancel.store(true, SeqCst);
+        self.cancel.store(true, SeqCst);
+        self.shared.over.store(true, SeqCst);
         // A lane may be about to wait: repeat until all have seen the flag.
         while self.lanes.iter().any(|l| !l.is_finished()) {
             self.wake_all();
@@ -428,6 +468,7 @@ impl Drop for Pool {
 struct LaneSink {
     cuda: Arc<Cuda>,
     stock: Arc<Stock>,
+    cancel: Arc<AtomicBool>,
     expected: VecDeque<Need>,
 }
 
@@ -444,7 +485,7 @@ impl Sink for LaneSink {
     fn picture(&mut self, p: &Picture, stream: &Stream) -> Result<()> {
         let layout = if p.deep { Layout::P016 } else { Layout::Nv12 };
         let (width, rows) = (p.width as usize * if p.deep { 2 } else { 1 }, p.height as usize * 3 / 2);
-        let data = self.stock.take((p.width, p.height, layout), || self.cuda.alloc_pitch(width, rows).map(Data::Device))?;
+        let data = self.stock.take((p.width, p.height, layout), (width * rows) as u64, &self.cancel, || self.cuda.alloc_pitch(width, rows).map(Data::Device))?;
         if let Data::Device(b) = &data {
             self.cuda.copy(&dev_to_dev(p.ptr, p.pitch, b.ptr, b.pitch, width, rows), Some(stream))?;
             // The renderer reads the buffer from another stream.
@@ -473,7 +514,7 @@ fn lane(s: &Arc<Shared>, gpu: bool, stock: &Arc<Stock>) {
                 if let Some(r) = runs.pop_front() {
                     break Some(r);
                 }
-                if s.cancel.load(SeqCst) {
+                if s.over.load(SeqCst) {
                     break None;
                 }
                 runs = q.wake.wait(runs).unwrap_or_else(PoisonError::into_inner);
@@ -514,10 +555,11 @@ fn lane(s: &Arc<Shared>, gpu: bool, stock: &Arc<Stock>) {
 fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut Option<(crate::demux::Codec, Decoder<LaneSink>)>) -> Result<()> {
     let Some((cuda, nvdec)) = &s.cuda else { return Err(Error::new("E_INTERNAL", "no GPU")) };
     if dec.as_ref().is_none_or(|d| d.0 != v.codec) {
-        let sink = LaneSink { cuda: cuda.clone(), stock: stock.clone(), expected: VecDeque::new() };
+        let sink = LaneSink { cuda: cuda.clone(), stock: stock.clone(), cancel: run.cancel.clone(), expected: VecDeque::new() };
         *dec = Some((v.codec, Decoder::new(nvdec, v.codec, sink)?));
     }
     let Some((_, d)) = dec else { return Err(Error::new("E_INTERNAL", "no decoder")) };
+    d.sink().cancel = run.cancel.clone();
     // Next sample to feed; None = the decoder must start at a key frame.
     let mut at: Option<u32> = None;
     // Display number of the key frame it started at: leading pictures before it cannot be decoded.
@@ -525,7 +567,7 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
     let mut buf = Vec::new();
     loop {
         let drained = d.sink().expected.is_empty();
-        let need = match run.next(&s.cancel, drained)? {
+        let need = match run.next(drained)? {
             Next::Need(n) => n,
             Next::Drain | Next::Closed if at.is_some() => {
                 d.flush()?;
@@ -555,7 +597,7 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
             }
         };
         while p <= last {
-            if s.cancel.load(SeqCst) {
+            if run.cancel.load(SeqCst) {
                 return Err(cancelled());
             }
             if v.samples[p as usize].key {
@@ -575,8 +617,8 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
     }
 }
 
-fn host_frame(s: &Shared, stock: &Arc<Stock>, size: (u32, u32), layout: Layout, bytes: usize, fill: impl FnOnce(&mut [u8]) -> Result<bool>) -> Result<Option<Arc<Frame>>> {
-    let data = stock.take((size.0, size.1, layout), || match &s.cuda {
+fn host_frame(s: &Shared, cancel: &AtomicBool, stock: &Arc<Stock>, size: (u32, u32), layout: Layout, bytes: usize, fill: impl FnOnce(&mut [u8]) -> Result<bool>) -> Result<Option<Arc<Frame>>> {
+    let data = stock.take((size.0, size.1, layout), 0, cancel, || match &s.cuda {
         Some((c, _)) => c.alloc_host(bytes).map(Data::Pinned),
         None => Ok(Data::Host(vec![0; bytes])),
     })?;
@@ -607,7 +649,7 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
     loop {
         let first = match waiting.take().or_else(|| carried.pop_front()) {
             Some(n) => n,
-            None => match run.next(&s.cancel, true)? {
+            None => match run.next(true)? {
                 Next::Need(n) => n,
                 Next::Closed => return Ok(()),
                 Next::Drain => continue,
@@ -641,7 +683,7 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
         std::thread::scope(|sc| -> Result<()> {
             let reader = sc.spawn(|| -> Result<()> {
                 loop {
-                    let f = host_frame(s, stock, size, Layout::Nv12, bytes, |b| match output.read_exact(b) {
+                    let f = host_frame(s, &run.cancel, stock, size, Layout::Nv12, bytes, |b| match output.read_exact(b) {
                         Ok(()) => Ok(true),
                         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
                         Err(e) => Err(e.into()),
@@ -665,7 +707,7 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
                 input.write_all(&data)?;
                 let mut p = last + 1;
                 loop {
-                    let need = match carried.pop_front().map_or_else(|| run.next(&s.cancel, lock(&fed).expected.is_empty()), |n| Ok(Next::Need(n)))? {
+                    let need = match carried.pop_front().map_or_else(|| run.next(lock(&fed).expected.is_empty()), |n| Ok(Next::Need(n)))? {
                         Next::Need(n) => n,
                         Next::Drain | Next::Closed => return Ok(None),
                     };
@@ -718,7 +760,7 @@ fn file_run(s: &Shared, src: &ff::FileSource, run: &Run, stock: &Arc<Stock>) -> 
     let layout = if src.deep { Layout::Rgba16 } else { Layout::Rgba };
     let mut open: Option<(ff::FileReader, u32)> = None;
     loop {
-        let need = match run.next(&s.cancel, true)? {
+        let need = match run.next(true)? {
             Next::Need(n) => n,
             Next::Closed => return Ok(()),
             Next::Drain => continue,
@@ -728,7 +770,7 @@ fn file_run(s: &Shared, src: &ff::FileSource, run: &Run, stock: &Arc<Stock>) -> 
         }
         let Some((reader, at)) = &mut open else { continue };
         loop {
-            let f = host_frame(s, stock, src.size, layout, src.frame_bytes(), |b| reader.read(b));
+            let f = host_frame(s, &run.cancel, stock, src.size, layout, src.frame_bytes(), |b| reader.read(b));
             s.decoded.fetch_add(1, SeqCst);
             match f {
                 Ok(Some(f)) => {

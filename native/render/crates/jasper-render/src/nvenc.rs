@@ -378,8 +378,9 @@ impl Encoder {
         &self.s.stream
     }
 
-    /// Encodes the picture written into `slot`. `ts` must be unique among the pictures in flight.
-    pub fn submit(&mut self, slot: usize, ts: u64) -> Result<()> {
+    /// Encodes the picture written into `slot`. `ts` must be unique among the pictures in flight. `key`: nothing after it
+    /// refers to anything before it.
+    pub fn submit(&mut self, slot: usize, ts: u64, key: bool) -> Result<()> {
         let s = &self.s;
         let out = {
             let mut sh = lock(&s.shared);
@@ -412,6 +413,9 @@ impl Encoder {
         pic.inputDuration = 1;
         pic.outputBitstream = s.outputs[out];
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+        if key {
+            pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR as u32;
+        }
         // SAFETY: as in `nv!`; the status "need more input" is not an error.
         let r = match s.nv.f.nvEncEncodePicture { Some(f) => unsafe { f(s.enc, &mut *pic) }, None => 22 };
         if r != 0 && r != NV_ENC_ERR_NEED_MORE_INPUT as u32 {

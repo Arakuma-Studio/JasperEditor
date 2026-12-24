@@ -89,7 +89,7 @@ impl Cuda {
         let (mut ptr, mut pitch) = (0, 0);
         // SAFETY: valid out pointers.
         self.check(unsafe { (self.lib.mem_alloc_pitch)(&mut ptr, &mut pitch, width_bytes, rows, 16) }, "cuMemAllocPitch")?;
-        Ok(Buffer { cuda: self.clone(), ptr, pitch })
+        Ok(Buffer { cuda: self.clone(), ptr, pitch, bytes: (width_bytes * rows) as u64 })
     }
 
     /// Main memory the GPU can read by itself: copies from it do not occupy the calling thread.
@@ -165,6 +165,7 @@ pub struct Buffer {
     cuda: Arc<Cuda>,
     pub ptr: CUdeviceptr,
     pub pitch: usize,
+    pub bytes: u64,
 }
 
 impl Drop for Buffer {
