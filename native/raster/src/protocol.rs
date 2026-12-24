@@ -24,6 +24,8 @@ use std::{
 
 /// Longest JSON of one message.
 const MAX_JSON: usize = 64 * 1024 * 1024;
+/// Skia's own limit (2 MB) holds a few large letters per thread: they would be made again for every picture.
+const GLYPH_CACHE: usize = 64 * 1024 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -155,6 +157,9 @@ fn run(job: &Job) -> Result<(Value, Vec<u8>), Refusal> {
             let store = job.batch.cache.as_deref().zip(name.as_deref());
             let pixels = |p: Vec<u8>| if job.batch.pixels { p } else { vec![] };
             if let Some((dir, key)) = store {
+                if let Some((width, height)) = (!job.batch.pixels).then(|| cache::stored(dir, key)).flatten() {
+                    return Ok((json!({"width": width, "height": height, "source": "disk"}), vec![]));
+                }
                 if let Some(s) = cache::read(dir, key) {
                     return Ok((json!({"width": s.width, "height": s.height, "source": "disk"}), pixels(s.pixels)));
                 }
@@ -175,6 +180,7 @@ fn run(job: &Job) -> Result<(Value, Vec<u8>), Refusal> {
 }
 
 pub fn serve(threads: usize) -> io::Result<()> {
+    skia_safe::graphics::set_font_cache_limit(GLYPH_CACHE);
     let shared = Arc::new(Shared { queue: Mutex::default(), ready: Condvar::new(), out: Mutex::new(io::stdout()) });
     std::panic::set_hook(Box::new(|p| eprintln!("jasper-raster: {p}")));
     shared.send(&json!({"hello": "jasper-raster", "version": env!("CARGO_PKG_VERSION"), "rasterVersion": RASTER_VERSION}), &[]);

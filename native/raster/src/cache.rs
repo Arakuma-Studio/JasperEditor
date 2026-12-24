@@ -7,7 +7,7 @@ use crate::fonts;
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime},
@@ -50,28 +50,54 @@ pub fn read(dir: &Path, key: &str) -> Option<Stored> {
     let file = path(dir, key);
     let bytes = fs::read(&file).ok()?;
     let out = parse(&bytes);
-    let used = || fs::metadata(&file).and_then(|m| m.modified()).ok()?.elapsed().ok();
     if out.is_none() {
         let _ = fs::remove_file(&file);
-    } else if used().is_some_and(|age| age > RENEW) {
-        let _ = fs::File::options().write(true).open(&file).and_then(|f| f.set_modified(SystemTime::now()));
+    } else {
+        renew(&file);
     }
     out
 }
 
+/// The size of a stored picture by its header alone, to know that it need not be drawn. None also when only the whole
+/// file can tell (fonts of this computer). Damage further in shows when the picture is read, and it is drawn then.
+pub fn stored(dir: &Path, key: &str) -> Option<(u32, u32)> {
+    if !valid_key(key) {
+        return None;
+    }
+    let file = path(dir, key);
+    let mut head = [0; HEAD];
+    fs::File::open(&file).ok()?.read_exact(&mut head).ok()?;
+    let (width, height, flags) = header(&head)?;
+    (flags & SYSTEM_FONTS == 0).then(|| {
+        renew(&file);
+        (width, height)
+    })
+}
+
+fn renew(file: &Path) {
+    let age = || fs::metadata(file).and_then(|m| m.modified()).ok()?.elapsed().ok();
+    if age().is_some_and(|age| age > RENEW) {
+        let _ = fs::File::options().write(true).open(file).and_then(|f| f.set_modified(SystemTime::now()));
+    }
+}
+
+/// Width, height and flags.
+fn header(head: &[u8]) -> Option<(u32, u32, u32)> {
+    let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
+    let (width, height, flags) = (word(4), word(8), word(12));
+    let size = width as u64 * height as u64;
+    (&head[..4] == MAGIC && flags <= SYSTEM_FONTS && size > 0 && size <= crate::scene::MAX_PIXELS).then_some((width, height, flags))
+}
+
 fn parse(bytes: &[u8]) -> Option<Stored> {
     let head = bytes.get(..HEAD)?;
-    let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().unwrap());
-    let (width, height) = (word(4), word(8));
-    let size = width as u64 * height as u64;
-    if &head[..4] != MAGIC || word(12) > SYSTEM_FONTS || size == 0 || size > crate::scene::MAX_PIXELS {
+    let (width, height, flags) = header(head)?;
+    if checksum(flags, &bytes[HEAD..]) != head[16..] {
         return None;
     }
-    if checksum(word(12), &bytes[HEAD..]) != head[16..] {
-        return None;
-    }
-    let pixels = lz4_flex::block::decompress(&bytes[HEAD..], size as usize * 4).ok()?;
-    (pixels.len() as u64 == size * 4).then_some(Stored { width, height, pixels })
+    let size = width as usize * height as usize * 4;
+    let pixels = lz4_flex::block::decompress(&bytes[HEAD..], size).ok()?;
+    (pixels.len() == size).then_some(Stored { width, height, pixels })
 }
 
 /// `system`: a font of this computer was used.
@@ -115,6 +141,7 @@ mod tests {
         let px: Vec<u8> = (0..4 * 30 * 20u32).map(|i| (i / 7) as u8).collect();
         write(&dir, "abcdefgh12", 30, 20, &px, false).unwrap();
         assert_eq!(read(&dir, "abcdefgh12").unwrap().pixels, px);
+        assert_eq!(stored(&dir, "abcdefgh12"), Some((30, 20)));
         let p = path(&dir, "abcdefgh12");
         let good = fs::read(&p).unwrap();
         for cut in [0, 3, HEAD, good.len() - 1] {

@@ -103,7 +103,7 @@ export class RasterService {
 		if (found.path === null) throw new RasterUnavailable(found.reason);
 		this.process = new RasterProcess({
 			binary: found.path,
-			threads: this.o.threads ?? Math.min(8, Math.max(1, availableParallelism() - 1)),
+			threads: this.o.threads ?? Math.min(12, Math.max(1, availableParallelism() - 1)),
 			...(this.o.log ? { log: this.o.log } : {}),
 		});
 		return this.process;
@@ -338,17 +338,19 @@ export class RasterService {
 		}
 		let drawn = 0;
 		const list = [...items.values()];
-		if (this.o.cacheDir)
-			for (let i = 0; i < list.length; i += BATCH) {
-				o.signal?.throwIfAborted();
-				await this.raster.draw(
-					list.slice(i, i + BATCH),
-					(_, r) => {
-						if ('source' in r && r.source === 'drawn') drawn++;
-					},
-					{ fonts: planner.fonts, cache: this.o.cacheDir, pixels: false, ...o },
-				);
-			}
+		const cache = this.o.cacheDir;
+		if (cache)
+			await Promise.all(
+				Array.from({ length: Math.ceil(list.length / BATCH) }, (_, i) =>
+					this.raster.draw(
+						list.slice(i * BATCH, (i + 1) * BATCH),
+						(_, r) => {
+							if ('source' in r && r.source === 'drawn') drawn++;
+						},
+						{ fonts: planner.fonts, cache, pixels: false, ...o },
+					),
+				),
+			);
 		return { pictures: list.length, drawn, refused: planner.refused };
 	}
 

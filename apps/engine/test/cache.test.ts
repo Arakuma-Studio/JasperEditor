@@ -96,7 +96,6 @@ function seed(appdir: string) {
 		lut: put(p('cache', 'luts', `${'c'.repeat(64)}.cube`), 2000),
 		warp: put(p('cache', 'warp', `${'d'.repeat(40)}.mov`), 3000),
 		layer: put(p('cache', 'layers', 'e'.repeat(40), 'still.png')),
-		picture: put(p('cache', 'raster', 'ab', `ab${'7'.repeat(30)}.jrp`), 1500),
 		mg: put(p('mg', 'f'.repeat(40), 'master.mov'), 4000),
 		poster2: put(p('mg', 'posters', '1'.repeat(64), 'Intro@0.png')),
 		exportOut: put(p('renders', 'job_0000000000000001', 'output.mp4'), 6000),
@@ -170,9 +169,11 @@ describe('cache registry and cleaning (CA-011…CA-018)', () => {
 
 	it('reports usage per kind: in use, referenced by saved projects, unused (CA-013)', async () => {
 		fresh();
+		const picture = put(join(app.appdir, 'cache', 'raster', 'ab', `ab${'7'.repeat(30)}.jrp`), 1500);
 		const d = docWithMedia();
 		const pid = saveProject(app.appdir, d);
 		const u = await usage();
+		rmSync(picture);
 		const kind = (k: string) => u.kinds.find((x) => x.kind === k)!;
 		expect(kind('media-cache')).toMatchObject({
 			entries: 3,
