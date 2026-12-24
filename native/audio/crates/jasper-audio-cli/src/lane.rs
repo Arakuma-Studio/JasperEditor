@@ -7,6 +7,37 @@ impl Lane {
         self.keys.is_empty()
     }
 
+    /// The lane as it runs between the times `from` and `to`, its keys counted from `zero`.
+    pub fn cut(&self, zero: f64, from: f64, to: f64) -> Lane {
+        let k = &self.keys;
+        let still = |v: f64| Lane {
+            value: v,
+            keys: Vec::new(),
+        };
+        let (Some(first), Some(last)) = (k.first(), k.last()) else {
+            return still(self.value);
+        };
+        if to <= first.t {
+            return still(first.v);
+        }
+        if from >= last.t {
+            return still(last.v);
+        }
+        let a = k.partition_point(|p| p.t <= from).saturating_sub(1);
+        let z = (k.partition_point(|p| p.t < to) + 1).clamp(a + 1, k.len());
+        if k[a..z].iter().all(|p| p.v == k[a].v) {
+            return still(k[a].v);
+        }
+        let moved = |p: &Key| Key {
+            t: p.t - zero,
+            ..p.clone()
+        };
+        Lane {
+            value: k[a].v,
+            keys: k[a..z].iter().map(moved).collect(),
+        }
+    }
+
     pub fn at(&self, t: f64) -> f64 {
         let k = &self.keys;
         let (Some(first), Some(last)) = (k.first(), k.last()) else {

@@ -8,6 +8,7 @@ mod job;
 mod lane;
 mod mix;
 mod pack;
+mod plan;
 mod proc;
 mod programme;
 #[cfg(test)]
@@ -167,7 +168,7 @@ impl Session {
             }
             Op::Reduction { pass } => {
                 let s = self.pass(&pass)?;
-                Ok(json!({"hops": self.p.reduction(&s)}))
+                Ok(json!({"hops": self.p.reduction(&s)?}))
             }
             Op::Wav { pass, out } => {
                 let s = self.signal(pass.as_ref())?;

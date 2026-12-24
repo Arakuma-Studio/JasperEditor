@@ -141,7 +141,7 @@ describe.skipIf(!binary)('native audio engine', () => {
 	const render = async (
 		b: DocBuilder,
 		engine: 'native' | 'js',
-		o: Partial<MixdownOptions>,
+		{ ranges, ...o }: Partial<MixdownOptions> & { ranges?: { start: number; end: number }[] },
 		cacheDir = '',
 	) => {
 		const { ffmpeg: ff, registry } = coreServices(app);
@@ -155,6 +155,7 @@ describe.skipIf(!binary)('native audio engine', () => {
 			snapshot: world.snapshot,
 			media: world.media,
 			range: { start: 0, end },
+			...(ranges ? { pieces: ranges.map((range) => ({ snapshot: world.snapshot, range })) } : {}),
 			outputLayout: 'stereo',
 			scratchDir,
 			...o,
@@ -169,11 +170,21 @@ describe.skipIf(!binary)('native audio engine', () => {
 		return w;
 	};
 
-	it('mixes the same samples, in stereo and in 5.1', async () => {
+	it('mixes the same samples, in stereo, as joined ranges and in 5.1', async () => {
 		const b = await busyDoc();
-		for (const surround of [false, true]) {
+		// (the JavaScript mixer starts a clip's effects and time stretch where a range does, the native one where the clip does)
+		const ranges = [
+			{ start: 70, end: 200 },
+			{ start: 96, end: 127 },
+			{ start: 210, end: 230 },
+		];
+		for (const how of ['stereo', 'ranges', '5.1']) {
+			const surround = how === '5.1';
 			if (surround) b.tx([{ type: 'mixer.updateStrip', stripId: 'Mix', patch: { channelFormat: '5.1' } }]);
-			const o = { outputLayout: surround ? '5.1' : 'stereo' } as const;
+			const o = {
+				outputLayout: surround ? '5.1' : 'stereo',
+				...(how === 'ranges' ? { ranges } : {}),
+			} as const;
 			const js = await render(b, 'js', o);
 			const native = await render(b, 'native', o);
 			expect(native.engine).toMatchObject({ clips: [{ reason: 'effect jasper.audio.chorus-flanger' }] });
@@ -221,6 +232,11 @@ describe.skipIf(!binary)('native audio engine', () => {
 		expect(delivery.params.gainDb).toBe(before.params.gainDb);
 		expect(after.path).toBeNull();
 		expect(Math.abs(measureLoudness(after.encoded!.file).integrated + 24)).toBeLessThan(0.2);
+		// a cut early in the programme moves the rest: it keeps its sound, and the delivery its gain
+		b.tx([{ type: 'range.extract', from: 50, to: 51 }]);
+		const rippled = await render(b, 'native', o, cache);
+		expect(rippled.normalized!.delivery).toMatchObject({ passes: 1, encodePasses: 1, truePeakMet: true });
+		expect(Math.abs(measureLoudness(rippled.encoded!.file).integrated + 24)).toBeLessThan(0.2);
 		// without a delivery target the mix itself is encoded
 		const mixed = await render(b, 'native', { deliver, encodedOnly: true }, cache);
 		expect(mixed.path).toBeNull();

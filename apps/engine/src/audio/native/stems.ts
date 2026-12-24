@@ -35,10 +35,8 @@ export async function renderNativeStems(o: NativeStemsOptions): Promise<number> 
 	const { job, stems, clips, channels } = await nativeJob({
 		ff: o.ff,
 		cacheDir: audio.cacheDir,
-		snapshot: o.snapshot,
+		parts: [{ snapshot: o.snapshot, start: o.startSample, length: o.samples }],
 		media: o.media,
-		startSample: o.startSample,
-		length: o.samples,
 		soxr: o.soxr,
 		outputLayout: o.outputLayout,
 		onlyClips: all ? undefined : some,

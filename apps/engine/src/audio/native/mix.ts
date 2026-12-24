@@ -21,7 +21,8 @@ import {
 } from '../deliver.ts';
 import type { EncodedMix, MixdownOptions, MixPass1 } from '../mixdown.ts';
 import { pcmReady, writePcm } from '../pcm-files.ts';
-import { type ClipStem, NativeUnsupported, nativeJob, stemSnapshot } from './job.ts';
+import { piecesOf } from '../pieces.ts';
+import { type ClipStem, type NativePart, NativeUnsupported, nativeJob, stemSnapshot } from './job.ts';
 import { NativeAudioSession } from './session.ts';
 
 /** Which engine rendered a mix: the clips the JavaScript mixer rendered for the native one, or why it did it all. */
@@ -60,19 +61,23 @@ export type NativeMix = {
 /** Results of finished renders still being written, by file: the next render of the programme waits for them. */
 const saving = new Map<string, Promise<void>>();
 
-/** The render's start and length in samples. */
-function rangeOf(o: MixdownOptions): { sr: number; start: number; length: number } {
+/** What the render plays, in samples: its ranges and its length. */
+function partsOf(o: MixdownOptions): { sr: number; parts: NativePart[]; length: number } {
 	const sr = o.snapshot.audioMix?.sampleRate ?? 48_000;
-	const fps = o.snapshot.settings.fps;
-	const start = frameToSample(o.range.start, fps, sr);
-	return { sr, start, length: o.length ?? frameToSample(o.range.end, fps, sr) - start };
+	const { pieces, outSample, total } = piecesOf(o, sr);
+	const parts = pieces.map(({ snapshot, range }, i) => {
+		const from = Math.min(total, outSample[i]!);
+		// (the last piece runs to the end)
+		const to = i === pieces.length - 1 ? total : Math.min(total, outSample[i + 1]!);
+		return { snapshot, start: frameToSample(range.start, snapshot.settings.fps, sr), length: to - from };
+	});
+	return { sr, parts, length: total };
 }
 
 /** Why this render does not try the native engine, or null. */
 function unsuited(o: MixdownOptions): string | null {
 	if (!o.ff.bins.audio?.binary) return 'jasper-audio is not installed';
-	if (o.pieces && o.pieces.length > 1) return 'several ranges joined';
-	const { sr, length } = rangeOf(o);
+	const { sr, length } = partsOf(o);
 	if (length <= 0) return 'an empty range';
 	if (o.measureOnly && !o.normalize && length < MIN_ANALYSIS_SECONDS * sr) return 'a short measurement';
 	return null;
@@ -85,7 +90,7 @@ export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promi
 	const no = unsuited(o);
 	const audio = o.ff.bins.audio;
 	if (no || !audio?.binary) return { native: false, reason: no ?? '' };
-	const { start, length } = rangeOf(o);
+	const { parts, length } = partsOf(o);
 	const soxr = await hasSoxr(o.ff);
 	const inputs = o.clipLevels === 'source' || o.tap === 'track-inputs';
 	let job: Awaited<ReturnType<typeof nativeJob>>;
@@ -93,10 +98,8 @@ export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promi
 		job = await nativeJob({
 			ff: o.ff,
 			cacheDir: audio.cacheDir,
-			snapshot: o.snapshot,
+			parts,
 			media: o.media,
-			startSample: start,
-			length,
 			soxr,
 			outputLayout: o.outputLayout,
 			mixdown: o.mixdown,

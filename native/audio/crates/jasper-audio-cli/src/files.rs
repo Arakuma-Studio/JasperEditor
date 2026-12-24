@@ -5,9 +5,10 @@ use crate::fx;
 use crate::job::{Audio, Job, MAX_FX_SAMPLES, Make, PcmFile};
 use crate::proc::Ffmpeg;
 use jasper_audio_dsp::par;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
 use std::io::Write;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -114,47 +115,89 @@ fn read(f: &PcmFile, at: u64, n: usize) -> Result<Vec<Vec<f32>>, String> {
     Ok(crate::proc::planar(&b[..got], f.channels))
 }
 
+/// The files a stretch of a clip reads and where in them it starts: all its samples are made from.
+#[derive(serde::Serialize)]
+pub struct Reads<'a> {
+    #[serde(skip)]
+    files: &'a [PcmFile],
+    /// (a file's path names its content)
+    paths: Vec<&'a str>,
+    per: u64,
+    /// The first sample of the stretch, from the start of the first file.
+    from: i64,
+    map: &'a [i32],
+}
+
 impl Audio {
-    /// Writes samples `[at, at + n)` of the clip's span into `out[channel]`. Where two files meet, the samples the first
+    /// The files that samples `[at, at + n)` of the span read.
+    pub fn files(&self, at: i64, n: i64) -> Range<usize> {
+        let (per, chunk) = (self.per as i64, self.chunk as i64);
+        let k = |p: i64| (p.div_euclid(per) - chunk).clamp(0, self.count as i64) as usize;
+        // (just after the start of a file, the one before is read too)
+        let from = self.from + at - at.clamp(0, GUARD);
+        let last = k(self.from + at + n - 1).saturating_add(1).min(self.count);
+        let last = if self.from + at + n <= chunk * per {
+            0
+        } else {
+            last
+        };
+        self.file + k(from).min(last)..self.file + last
+    }
+
+    /// Samples `[at, at + n)` of the span, to be read.
+    pub fn reads<'a>(&'a self, files: &'a [PcmFile], at: i64, n: i64) -> Reads<'a> {
+        let range = self.files(at, n);
+        let first = self.chunk as i64 + (range.start - self.file) as i64;
+        let files = &files[range];
+        Reads {
+            files,
+            paths: files.iter().map(|f| &f.path[..]).collect(),
+            per: self.per,
+            from: self.from + at - first * self.per as i64,
+            map: &self.map,
+        }
+    }
+}
+
+impl Reads<'_> {
+    /// No file holds any of it.
+    pub fn is_silent(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    /// Writes the samples `[at, at + n)` of the stretch into `out[channel]`. Where two files meet, the samples the first
     /// one holds past its end fade into the second's (they differ where a codec synthesises noise).
-    pub fn read(
-        &self,
-        files: &[PcmFile],
-        at: i64,
-        out: &mut Vec<Vec<f32>>,
-        n: usize,
-    ) -> Result<(), String> {
+    pub fn read(&self, at: usize, out: &mut Vec<Vec<f32>>, n: usize) -> Result<(), String> {
         out.resize_with(self.map.len(), Vec::new);
         for o in out.iter_mut() {
             o.clear();
             o.resize(n, 0.0);
         }
         let per = self.per as i64;
-        let first = self.chunk as i64 * per;
         let mut i = 0;
         while i < n {
-            let p = self.from + at + i as i64;
-            if p < first {
-                i += (first - p).min((n - i) as i64) as usize;
+            let p = self.from + (at + i) as i64;
+            if p < 0 {
+                i += (-p).min((n - i) as i64) as usize;
                 continue;
             }
-            let k = (p / per - self.chunk as i64) as usize;
-            if k >= self.count {
+            let k = (p / per) as usize;
+            if k >= self.files.len() {
                 break;
             }
             let inside = p % per;
             let run = ((per - inside) as usize).min(n - i);
-            let x = read(&files[self.file + k], inside as u64, run)?;
-            for (o, c) in out.iter_mut().zip(&self.map) {
+            let x = read(&self.files[k], inside as u64, run)?;
+            for (o, c) in out.iter_mut().zip(self.map) {
                 if let Some(x) = usize::try_from(*c).ok().and_then(|c| x.get(c)) {
                     o[i..i + x.len()].copy_from_slice(x);
                 }
             }
-            // (a span that starts inside the guard has no file before it to leave)
-            if k > 0 && inside < GUARD && at + (i as i64) > inside {
+            // (a span that starts inside the guard has no file before it here to leave)
+            if k > 0 && inside < GUARD {
                 let g = ((GUARD - inside) as usize).min(run);
-                let before = read(&files[self.file + k - 1], (per + inside) as u64, g)?;
-                for (o, c) in out.iter_mut().zip(&self.map) {
+                let before = read(&self.files[k - 1], (per + inside) as u64, g)?;
+                for (o, c) in out.iter_mut().zip(self.map) {
                     let Some(x) = usize::try_from(*c).ok().and_then(|c| before.get(c)) else {
                         continue;
                     };
@@ -170,14 +213,6 @@ impl Audio {
             i += run;
         }
         Ok(())
-    }
-
-    /// The files a stretch of the span reads.
-    pub fn files(&self, at: i64, n: i64) -> std::ops::Range<usize> {
-        let per = self.per as i64;
-        let k = |p: i64| (p.max(0) / per - self.chunk as i64).clamp(0, self.count as i64) as usize;
-        let last = k(self.from + at + n - 1).saturating_add(1).min(self.count);
-        self.file + k(self.from + at).min(last)..self.file + last
     }
 }
 
@@ -217,7 +252,8 @@ fn make(job: &Job, ff: &Ffmpeg, f: &PcmFile) -> Result<(), String> {
         }),
         Make::Fx { audio, chain } => {
             let mut x = Vec::new();
-            audio.read(&job.files, 0, &mut x, f.frames as usize)?;
+            let n = f.frames as usize;
+            audio.reads(&job.files, 0, n as i64).read(0, &mut x, n)?;
             fx::run(chain, &mut x);
             replace(&f.path, |w| {
                 for from in (0..f.frames as usize).step_by(1 << 16) {
@@ -241,6 +277,12 @@ pub fn ensure(job: &Job, ff: &Ffmpeg, wanted: BTreeSet<usize>) -> Result<usize, 
     .into_iter()
     .flatten()
     .collect();
+    // (two parts of a programme may name the same file)
+    let mut names = HashSet::new();
+    let missing: Vec<usize> = missing
+        .into_iter()
+        .filter(|i| names.insert(&job.files[*i].path))
+        .collect();
     let is_fx = |i: &usize| matches!(job.files[*i].make, Make::Fx { .. });
     let (fx, decodes): (Vec<usize>, Vec<usize>) = missing.into_iter().partition(is_fx);
     let mut started = 0;

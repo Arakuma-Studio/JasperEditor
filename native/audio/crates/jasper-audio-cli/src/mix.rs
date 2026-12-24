@@ -1,10 +1,10 @@
 //! The mix (twin of `OfflineMixer`, packages/project/src/audio/mixer.ts, for mixes without strip inserts): clips into
 //! their tracks, tracks and submixes into later buses and the Mix, f32 at every bus as the twin stores them. Nothing
-//! here remembers the samples before, so any stretch can be rendered on its own.
-use crate::job::{Clip, Curve, Fade, InputMap, Job, Lane, Strip};
+//! here remembers the samples before or knows where in the programme it is, so any stretch can be rendered on its own.
+use crate::job::{Curve, Fade, InputMap, Job, Lane, Strip};
+use crate::plan::{FLICKS_PER_SECOND, Section, View, fade_position};
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI};
 
-const FLICKS_PER_SECOND: f64 = 705_600_000.0;
 /// Samples mixed at a time (they stay in the processor's cache).
 const STEP: usize = 8192;
 
@@ -142,39 +142,20 @@ struct Mixer<'a> {
     spf: f64,
 }
 
-/// Content time of the clip at sequence frame `frame`, inside the clip.
-fn content(c: &Clip, frame: f64) -> f64 {
-    let local = (c.duration - 1e-9).min((frame - c.start).max(0.0));
-    let rate = c.flicks_per_frame.abs();
-    if c.flicks_per_frame < 0.0 {
-        c.source_in + (c.duration - 1.0 - local) * rate
-    } else {
-        c.source_in + local * rate
-    }
-}
-
-fn nest_gain(runs: &[[f64; 3]], frame: f64) -> f64 {
-    let i = runs.partition_point(|r| r[1] <= frame);
-    runs.get(i).or(runs.last()).map_or(0.0, |r| r[2])
-}
-
 impl Mixer<'_> {
-    /// The clip's gain at samples `a …` (sequence time).
-    fn gains(&self, c: &Clip, a: i64, out: &mut [f64]) {
-        let frame = |i: usize| (a + i as i64) as f64 / self.spf;
-        let flat = db_to_gain(c.gain_db + c.volume_db.value);
+    /// The clip's gain at the samples `a …` of its view.
+    fn gains(&self, c: &View, a: usize, out: &mut [f64]) {
+        let frame = |i: usize| c.phase + (a + i) as f64 / self.spf;
+        let flat = db_to_gain(c.db);
         for (i, g) in out.iter_mut().enumerate() {
-            *g = if c.volume_db.is_constant() && c.nest.is_empty() {
+            *g = if c.volume.is_none() && c.nest.is_empty() {
                 flat
             } else {
-                let f = frame(i);
-                let mut db = if c.volume_db.is_constant() {
-                    c.gain_db + c.volume_db.value
-                } else {
-                    c.gain_db + c.volume_db.at(content(c, f))
-                };
-                if !c.nest.is_empty() {
-                    db += nest_gain(&c.nest, (f + 1e-6).floor());
+                let mut db = c.db + c.volume.as_ref().map_or(0.0, |v| v.at(a + i));
+                if let Some(last) = c.nest.last() {
+                    let f = (frame(i) + 1e-6).floor();
+                    let run = c.nest.partition_point(|r| r.0 <= f);
+                    db += c.nest.get(run).unwrap_or(last).1;
                 }
                 db_to_gain(db)
             };
@@ -186,11 +167,7 @@ impl Mixer<'_> {
             let fr = frame(i);
             let mut k = 1f64;
             for f in &c.fades {
-                let p = if f.frames > 0.0 {
-                    ((fr - f.start) / f.frames).clamp(0.0, 1.0)
-                } else {
-                    1.0
-                };
+                let p = fade_position(f, fr);
                 let x = if f.rises { p } else { 1.0 - p };
                 k *= if x == 1.0 { 1.0 } else { fade_curve(f, x) };
             }
@@ -200,21 +177,21 @@ impl Mixer<'_> {
 
     fn clip(
         &self,
-        c: &Clip,
-        p0: i64,
+        c: &View,
+        p0: usize,
         n: usize,
         bus: &mut Bus,
         buf: &mut Bus,
         g: &mut Vec<f64>,
     ) -> Result<(), String> {
-        let (a, z) = (p0.max(c.s0), (p0 + n as i64).min(c.s1));
-        let k = (z - a) as usize;
-        c.audio.read(&self.job.files, a - c.s0, buf, k)?;
+        let (a, z) = (p0.max(c.at), (p0 + n).min(c.at + c.n));
+        let (k, from) = (z - a, a - c.at);
+        c.audio.read(from, buf, k)?;
         g.clear();
         g.resize(k, 0.0);
-        self.gains(c, a, g);
+        self.gains(c, from, g);
         let (w, tw) = (buf.len(), bus.len());
-        let at = (a - p0) as usize;
+        let at = a - p0;
         let pan = |p: f64| {
             let x = (p / 100.0).clamp(-1.0, 1.0);
             if w == 1 && c.constant_power {
@@ -225,15 +202,15 @@ impl Mixer<'_> {
                 [1.0, 1.0]
             }
         };
-        let fixed = pan(c.pan.value);
+        let fixed = pan(c.pan);
         for (o, dst) in bus.iter_mut().enumerate() {
             let mut row = [0f64; 6];
             for (i, r) in row.iter_mut().enumerate().take(w) {
                 *r = convert(w, tw, o, i, &self.job.clip_fold);
             }
             let dst = &mut dst[at..at + k];
-            let moving = tw == 2 && !c.pan.is_constant();
-            if !moving && w <= 2 && row[..w].iter().filter(|r| **r != 0.0).count() == 1 {
+            let moving = c.panning.as_ref().filter(|_| tw == 2);
+            if moving.is_none() && w <= 2 && row[..w].iter().filter(|r| **r != 0.0).count() == 1 {
                 // one source channel at unity: the common case, without the matrix
                 let i = usize::from(row[0] == 0.0);
                 if row[i] == 1.0 {
@@ -252,8 +229,8 @@ impl Mixer<'_> {
                 }
                 let side = if tw != 2 {
                     1.0
-                } else if moving {
-                    pan(c.pan.at(content(c, (a + i as i64) as f64 / self.spf)))[o]
+                } else if let Some(m) = moving {
+                    pan(m.at(from + i))[o]
                 } else {
                     fixed[o]
                 };
@@ -273,14 +250,14 @@ impl Mixer<'_> {
         s: &Strip,
         src: &Bus,
         dst: &mut Bus,
-        p0: i64,
+        p0: usize,
         n: usize,
         send: Option<(f64, &[f64])>,
     ) {
         let (w, ow) = (s.width, dst.len());
         let mut out: Bus = vec![vec![0f32; n]; ow];
         let level = |i: usize| send.map_or(1.0, |x| x.1[i]);
-        let time = |i: usize| (p0 + i as i64) as f64 * self.fps;
+        let time = |i: usize| (p0 + i) as f64 * self.fps;
         let row_into = |g: f64, x: &[f32], d: &mut [f32]| {
             if g == 0.0 {
                 return;
@@ -363,17 +340,17 @@ impl Mixer<'_> {
         }
     }
 
-    fn levels(&self, l: &Lane, p0: i64, n: usize) -> Vec<f64> {
+    fn levels(&self, l: &Lane, p0: usize, n: usize) -> Vec<f64> {
         if l.is_constant() {
             return vec![db_to_gain(l.value); n];
         }
         (0..n)
-            .map(|i| db_to_gain(l.at((p0 + i as i64) as f64 * self.fps)))
+            .map(|i| db_to_gain(l.at((p0 + i) as f64 * self.fps)))
             .collect()
     }
 
-    fn strip(&self, i: usize, buses: &mut [Option<Bus>], p0: i64, n: usize) {
-        let s = &self.job.strips[i];
+    fn strip(&self, strips: &[Strip], i: usize, buses: &mut [Option<Bus>], p0: usize, n: usize) {
+        let s = &strips[i];
         let Some(mut x) = buses[i].take() else { return };
         if s.silent {
             return;
@@ -393,7 +370,7 @@ impl Mixer<'_> {
             }
         }
         let mut to = |target: usize, x: &Bus, send: Option<(f64, &[f64])>| {
-            let w = self.job.strips[target].width;
+            let w = strips[target].width;
             let dst = buses[target].get_or_insert_with(|| vec![vec![0f32; n]; w]);
             self.route(s, x, dst, p0, n, send);
         };
@@ -411,7 +388,7 @@ impl Mixer<'_> {
                 let g = if steady {
                     g
                 } else {
-                    let t = (p0 + i as i64) as f64 * self.fps;
+                    let t = (p0 + i) as f64 * self.fps;
                     db_to_gain(s.volume_db.at(t)) * muted(s.mute.at(t))
                 };
                 for c in x.iter_mut() {
@@ -427,36 +404,41 @@ impl Mixer<'_> {
     }
 }
 
-/// Mixes the output samples `[at, at + n)` (from the start of the job's range) of the clips `clips` (indices, in the
-/// job's order).
-pub fn mix(job: &Job, clips: &[usize], at: u64, n: usize) -> Result<Vec<Vec<f32>>, String> {
+/// Mixes the sections of a stretch of `n` samples.
+pub fn mix(job: &Job, sections: &[Section], n: usize) -> Result<Vec<Vec<f32>>, String> {
+    let mut out = vec![vec![0f32; n]; job.channels()];
+    for s in sections {
+        section(job, s, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn section(job: &Job, s: &Section, out: &mut [Vec<f32>]) -> Result<(), String> {
     let m = Mixer {
         job,
         fps: FLICKS_PER_SECOND / job.sample_rate as f64,
         spf: job.samples_per_frame(),
     };
-    let mut out = vec![vec![0f32; n]; job.channels()];
     let (mut buf, mut g) = (Vec::new(), Vec::new());
-    for from in (0..n).step_by(STEP) {
-        let k = STEP.min(n - from);
-        let p0 = job.start + at as i64 + from as i64;
-        let mut buses: Vec<Option<Bus>> = job.strips.iter().map(|_| None).collect();
-        for c in clips.iter().map(|i| &job.clips[*i]) {
-            if c.s0 >= p0 + k as i64 || c.s1 <= p0 {
+    for p0 in (0..s.n).step_by(STEP) {
+        let k = STEP.min(s.n - p0);
+        let mut buses: Vec<Option<Bus>> = s.strips.iter().map(|_| None).collect();
+        for c in &s.clips {
+            if c.at >= p0 + k || c.at + c.n <= p0 {
                 continue;
             }
-            let w = job.strips[c.strip].width;
+            let w = s.strips[c.strip].width;
             let bus = buses[c.strip].get_or_insert_with(|| vec![vec![0f32; k]; w]);
             m.clip(c, p0, k, bus, &mut buf, &mut g)?;
         }
-        for i in 0..job.strips.len() {
-            m.strip(i, &mut buses, p0, k);
+        for i in 0..s.strips.len() {
+            m.strip(&s.strips, i, &mut buses, p0, k);
         }
         let Some(Some(master)) = buses.last() else {
             continue;
         };
         for (o, row) in out.iter_mut().zip(&job.out) {
-            let o = &mut o[from..from + k];
+            let o = &mut o[s.at + p0..s.at + p0 + k];
             for (g, x) in row.iter().zip(master) {
                 if *g != 0.0 {
                     for (d, x) in o.iter_mut().zip(x) {
@@ -466,5 +448,18 @@ pub fn mix(job: &Job, clips: &[usize], at: u64, n: usize) -> Result<Vec<Vec<f32>
             }
         }
     }
-    Ok(out)
+    // the fades of the joins (`joinFadeGain`, mixdown.ts)
+    let mut fade = |i: usize, k: usize, of: usize| {
+        let x = ((k as f64 / of as f64 * PI) / 2.0).sin();
+        for o in out.iter_mut() {
+            o[s.at + i] = (o[s.at + i] as f64 * x) as f32;
+        }
+    };
+    if let Some((done, of)) = s.rises {
+        (0..of.saturating_sub(done).min(s.n)).for_each(|i| fade(i, done + i, of));
+    }
+    if let Some((left, of)) = s.falls {
+        (left.saturating_sub(of).min(s.n)..s.n).for_each(|i| fade(i, left - i, of));
+    }
+    Ok(())
 }

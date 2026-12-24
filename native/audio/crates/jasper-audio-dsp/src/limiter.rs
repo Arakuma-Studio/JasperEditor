@@ -1,4 +1,4 @@
-//! Look-ahead true-peak limiter (twin of `packages/audio-dsp/src/limiter.ts`), in two forms that give the same bits:
+//! Look-ahead true-peak limiter (twin of `packages/audio-dsp/src/limiter.ts`), in two forms:
 //! `Limiter` steps sample by sample (the reference of the tests); `Chain` runs blocks of a programme on every core.
 //!
 //! What is sequential in the limiter, and how `Chain::run` cuts it:
@@ -8,16 +8,18 @@
 //!   a run started from the wrong value meets the true one. Each block starts `WARMUP` samples early from 1; the
 //!   value it reaches is compared with the one the block before ended with and, when they differ, the block is run
 //!   again from that value until both meet, until every block starts from the end of the one before;
-//! - moving average: a running sum the twin recomputes every 65,536 samples, so blocks on that grid start exactly.
+//! - moving average: a running sum, which every block adds up anew (the twin does every 65,536 samples: the sums differ
+//!   by their rounding, 1e-13).
 //!
 //! What a block hands to the next is the release's last values (`Limited::state`): a block's output is a function of
-//! that state and of the programme under it, so blocks can be kept and only the changed ones run again.
+//! that state and of the programme under it, wherever the block lies, so blocks can be kept and only the changed ones
+//! run again.
 use crate::oversample::{Bank, TAPS, abs_max, peaks, true_peak_factor};
 use crate::{par, simd_dispatch};
 
 const DET_DELAY: usize = TAPS / 2;
 const GUARD: usize = 8;
-/// The twin's `RESUM_INTERVAL`: the block grid.
+/// The twin's `RESUM_INTERVAL`, and the usual length of a block.
 pub const BLOCK: usize = 1 << 16;
 const WARMUP: usize = 12_000;
 const HOP: usize = 64;
@@ -203,12 +205,12 @@ impl Held {
 /// Reads samples `[from, to)` of a channel of the programme (silence outside it) into a buffer it clears first.
 pub type Source<'a> = &'a (dyn Fn(usize, i64, i64, &mut Vec<f32>) + Sync);
 
-/// One block of the limited programme: the samples `[index * BLOCK - latency, … + BLOCK)`.
+/// One block of the limited programme: the samples of its steps, `latency` before them.
 pub struct Limited {
     pub planar: Vec<Vec<f32>>,
-    /// The release values the next block starts from (`Chain::rest` before the first one).
+    /// The last release values, oldest first, that the next block starts from (`Chain::rest` before the first one).
     pub state: Vec<f64>,
-    /// The gain at the end of every 10 ms of steps that ends in the block.
+    /// The gain at the end of every `Chain::every` steps of the programme that end in the block.
     pub gains: Vec<f64>,
 }
 
@@ -219,29 +221,25 @@ pub struct Chain {
     bank: Bank,
     gain: f64,
     /// Steps between the gains it reports.
-    pub hop: usize,
+    pub every: usize,
 }
 
 impl Chain {
-    pub fn new(sr: f64, gain: f64, p: Params) -> Chain {
+    pub fn new(sr: f64, gain: f64, p: Params, every: usize) -> Chain {
         Chain {
             s: Setup::new(sr, p),
             bank: Bank::new(true_peak_factor(sr)),
             gain,
-            hop: js_round(sr / 100.0).max(1.0) as usize,
+            every: every.max(1),
         }
     }
     /// The output of step `t` is the sample `t - latency`.
     pub fn latency(&self) -> usize {
         self.s.latency
     }
-    /// Blocks of a programme of `len` samples.
-    pub fn blocks(&self, len: u64) -> u64 {
-        (len + self.s.latency as u64).div_ceil(BLOCK as u64)
-    }
-    /// Samples before a block that its gains read.
+    /// Samples before a block that it reads.
     pub fn history(&self) -> usize {
-        self.s.window - 1 + TAPS - 1
+        self.s.latency.max(self.s.window - 1 + TAPS - 1)
     }
     /// The state before the first block.
     pub fn rest(&self) -> Vec<f64> {
@@ -249,17 +247,16 @@ impl Chain {
     }
 
     /// Required gain of a block's steps and its sliding minimum.
-    fn held(&self, channels: usize, block: u64, src: Source) -> Held {
+    fn held(&self, channels: usize, t0: i64, len: usize, src: Source) -> Held {
         let s = &self.s;
-        let t0 = (block * BLOCK as u64) as i64;
-        let from = t0 - (s.window as i64 - 1).min(t0);
-        let base = from - (TAPS as i64 - 1);
-        let n = (t0 - from) as usize + BLOCK;
+        let skip = s.window - 1;
+        let base = t0 - skip as i64 - (TAPS as i64 - 1);
+        let n = skip + len;
         let mut r = vec![1f64; n];
         let mut any = false;
         let (mut x32, mut x, mut pk) = (Vec::new(), Vec::new(), vec![0f64; HOP]);
         for c in 0..channels {
-            src(c, base, t0 + BLOCK as i64, &mut x32);
+            src(c, base, t0 + len as i64, &mut x32);
             for v in &mut x32 {
                 *v = (*v as f64 * self.gain) as f32;
             }
@@ -291,8 +288,7 @@ impl Chain {
             return Held::One;
         }
         let mut w = MinWindow::new(s.window);
-        let skip = (t0 - from) as usize;
-        let mut m = Vec::with_capacity(BLOCK);
+        let mut m = Vec::with_capacity(len);
         for (i, v) in r.iter().enumerate() {
             let y = w.push(i as u64, *v);
             if i >= skip {
@@ -306,43 +302,39 @@ impl Chain {
         }
     }
 
-    /// Limits the blocks `first .. first + count`; `state` is the one the block before `first` ended with.
+    /// Limits consecutive blocks: block `i` is the steps `[starts[i], starts[i + 1])`. `state` is the one the block
+    /// before the first ended with.
     pub fn run(
         &self,
         channels: usize,
-        first: u64,
-        count: usize,
+        starts: &[usize],
         state: &[f64],
         src: Source,
     ) -> Vec<Limited> {
         let s = &self.s;
         let a = s.attack;
-        let held = &par::map(count, |i| self.held(channels, first + i as u64, src));
-        let start = first * BLOCK as u64;
-        // (ring position of step t: t % a)
-        let entry = if start == 0 {
-            1.0
-        } else {
-            state
-                .get(((start - 1) % a as u64) as usize)
-                .copied()
-                .unwrap_or(1.0)
-        };
+        let count = starts.len().saturating_sub(1);
+        let len = |b: usize| starts[b + 1] - starts[b];
+        let held = &par::map(count, |b| {
+            self.held(channels, starts[b] as i64, len(b), src)
+        });
+        let entry = state.last().copied().unwrap_or(1.0);
         // release: speculative per block, then checked against the block before
         let mut rel: Vec<Vec<f64>> = par::map(count, |b| {
             let mut v = 1f64;
             if b == 0 {
                 v = entry;
             } else {
-                for t in BLOCK - WARMUP..BLOCK {
+                let before = len(b - 1);
+                for t in before.saturating_sub(WARMUP)..before {
                     v = release(v, held[b - 1].at(t), s.rel);
                 }
             }
-            let mut out = Vec::with_capacity(BLOCK + 1);
+            let mut out = Vec::with_capacity(len(b) + 1);
             out.push(v); // the state the block started from
             match &held[b] {
                 Held::One => {
-                    while out.len() <= BLOCK {
+                    while out.len() <= len(b) {
                         let n = release(v, 1.0, s.rel);
                         if n == v {
                             break; // at the fixed point: it stays
@@ -350,7 +342,7 @@ impl Chain {
                         v = n;
                         out.push(v);
                     }
-                    out.resize(BLOCK + 1, v);
+                    out.resize(len(b) + 1, v);
                 }
                 Held::Some(m) => {
                     for x in m {
@@ -365,7 +357,7 @@ impl Chain {
         // next block's start wrong, so this repeats until every start is the end before it: the sequential run.
         loop {
             let wrong: Vec<(usize, f64)> = (1..count)
-                .map(|b| (b, rel[b - 1][BLOCK]))
+                .map(|b| (b, rel[b - 1][len(b - 1)]))
                 .filter(|(b, v)| rel[*b][0] != *v)
                 .collect();
             if wrong.is_empty() {
@@ -391,47 +383,51 @@ impl Chain {
         // moving average and output
         let rel = &rel;
         par::map(count, |b| {
-            let t0 = start + (b * BLOCK) as u64;
-            let mut ring = if b == 0 {
-                let mut r = state.to_vec();
-                r.resize(a, 1.0);
+            let (t0, n) = (starts[b], len(b));
+            // the last `a` values before the block, oldest first, then its own
+            let mut line = if b == 0 {
+                let mut r = vec![1.0; a.saturating_sub(state.len())];
+                r.extend_from_slice(&state[state.len().saturating_sub(a)..]);
                 r
             } else {
-                let mut r = vec![1f64; a];
-                for back in 1..=a {
-                    r[((t0 - back as u64) % a as u64) as usize] = rel[b - 1][BLOCK + 1 - back];
+                // (a block shorter than that starts from the ones before it, too)
+                let mut r = Vec::with_capacity(a + n);
+                for i in (0..b).rev() {
+                    let own = &rel[i][1..];
+                    r.extend(own.iter().rev().take(a - r.len()));
+                    if r.len() == a {
+                        break;
+                    }
                 }
+                r.extend(state.iter().rev().take(a - r.len()));
+                r.resize(a, 1.0);
+                r.reverse();
                 r
             };
-            let mut sum = ring.iter().fold(0.0, |s, v| s + v);
-            let mut pos = (t0 % a as u64) as usize;
-            let mut g = Vec::with_capacity(BLOCK);
-            for (i, v) in rel[b][1..].iter().enumerate() {
-                sum += *v - ring[pos];
-                ring[pos] = *v;
-                pos = if pos + 1 == a { 0 } else { pos + 1 };
-                if i + 1 == BLOCK {
-                    sum = ring.iter().fold(0.0, |s, v| s + v);
-                }
-                g.push(sum);
-            }
+            line.extend_from_slice(&rel[b][1..]);
+            let mut sum = line[..a].iter().fold(0.0, |s, v| s + v);
+            let mut g: Vec<f64> = (0..n)
+                .map(|i| {
+                    sum += line[a + i] - line[i];
+                    sum
+                })
+                .collect();
             average(&mut g, a as f64);
             let from = t0 as i64 - s.latency as i64;
             let mut x = Vec::new();
             let planar = (0..channels)
                 .map(|c| {
-                    src(c, from, from + BLOCK as i64, &mut x);
-                    let mut o = vec![0f32; BLOCK];
+                    src(c, from, from + n as i64, &mut x);
+                    let mut o = vec![0f32; n];
                     apply(&mut o, &x, &g, self.gain, s.ceiling);
                     o
                 })
                 .collect();
-            let hop = self.hop;
-            let first = hop - 1 - (t0 % hop as u64) as usize;
+            let first = self.every - 1 - t0 % self.every;
             Limited {
                 planar,
-                state: ring,
-                gains: g.iter().skip(first).step_by(hop).copied().collect(),
+                state: line.split_off(n),
+                gains: g.iter().skip(first).step_by(self.every).copied().collect(),
             }
         })
     }
@@ -475,7 +471,7 @@ mod tests {
             .collect()
     }
 
-    /// The block limiter gives the bits of the streaming one across blocks, idle stretches and the end.
+    /// The block limiter gives the samples of the streaming one, whatever the blocks, across idle stretches and the end.
     #[test]
     fn blocks_equal_streaming() {
         for (sr, n, ceiling_db, gain) in [
@@ -489,7 +485,7 @@ mod tests {
                 release_ms: 100.0,
             };
             let (l, r) = (noise(n, 1), noise(n, 2));
-            let chain = Chain::new(sr, gain, p);
+            let chain = Chain::new(sr, gain, p, 480);
             let src = |c: usize, from: i64, to: i64, out: &mut Vec<f32>| {
                 let x = [&l, &r][c];
                 out.clear();
@@ -501,12 +497,17 @@ mod tests {
                         .unwrap_or(0.0)
                 }));
             };
-            // in groups of three blocks, each from the state the group before ended with
+            // in groups of blocks, each from the state the group before ended with
             let mut out = [Vec::new(), Vec::new()];
-            let (mut state, blocks) = (chain.rest(), chain.blocks(n as u64));
-            for first in (0..blocks).step_by(3) {
-                let count = (blocks - first).min(3) as usize;
-                for b in chain.run(2, first, count, &state, &src) {
+            let (mut state, end) = (chain.rest(), n + chain.latency());
+            let mut starts = vec![0];
+            while *starts.last().unwrap() < end {
+                let len = [BLOCK, 9000, 100, 7, BLOCK + 5000, 8192][starts.len() % 6];
+                starts.push((starts[starts.len() - 1] + len).min(end));
+            }
+            for group in (0..starts.len() - 1).step_by(3) {
+                let part = &starts[group..(group + 4).min(starts.len())];
+                for b in chain.run(2, part, &state, &src) {
                     for (o, p) in out.iter_mut().zip(&b.planar) {
                         o.extend_from_slice(p);
                     }
@@ -526,8 +527,11 @@ mod tests {
             let (x, y) = a.split_at_mut(1);
             lim.process(&mut [&mut x[0], &mut y[0]]);
             for c in 0..2 {
-                assert!(
-                    out[c][lat..lat + n] == a[c][lat..],
+                let far = |(x, y): (&f32, &f32)| (x - y).abs() > 1.2e-7;
+                let bad = out[c][lat..].iter().zip(&a[c][lat..]).position(far);
+                assert_eq!(
+                    (bad, out[c].len()),
+                    (None, n + lat),
                     "channel {c} at {sr} Hz"
                 );
             }
