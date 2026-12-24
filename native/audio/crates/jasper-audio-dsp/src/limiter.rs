@@ -7,8 +7,8 @@
 //! - held gain `m[t]`: the minimum of the last `window` values of `r`, stateless;
 //! - release `rel[t]`: recursive. It is `m[t]` whenever `m` falls under it, and otherwise a contraction towards `m`, so
 //!   a run started from the wrong value meets the true one. Each block starts `WARMUP` samples early from 1; the
-//!   value it reaches is compared with the one the block before really ended with and, when they differ, the block is
-//!   run again from the true value until both meet;
+//!   value it reaches is compared with the one the block before ended with and, when they differ, the block is run
+//!   again from that value until both meet, until every block starts from the end of the one before;
 //! - moving average: a running sum the twin recomputes every 65,536 samples, so blocks on that grid start exactly.
 use crate::oversample::{Bank, TAPS, abs_max, peaks, true_peak_factor, window};
 use crate::{par, simd_dispatch};
@@ -283,20 +283,31 @@ pub fn limit(sr: f64, input: &[&[f32]], gain: f64, p: Params) -> Limited {
 		}
 		out
 	});
+	// Every block whose start was wrong runs again from the end of the block before; an end that changes makes the next
+	// block's start wrong, so this repeats until every start is the end before it: then the whole run is the true one.
 	let mut repaired = 0;
-	for b in 1..blocks {
-		let mut v = *rel[b - 1].last().unwrap();
-		if v == rel[b][0] {
-			continue;
+	loop {
+		let wrong: Vec<(usize, f64)> =
+			(1..blocks).map(|b| (b, *rel[b - 1].last().unwrap())).filter(|(b, v)| rel[*b][0] != *v).collect();
+		if wrong.is_empty() {
+			break;
 		}
-		repaired += 1;
-		rel[b][0] = v;
-		for i in 1..rel[b].len() {
-			v = release(v, held[b].at(i - 1), s.rel);
-			if v == rel[b][i] {
-				break;
+		repaired += wrong.len();
+		let jobs: Vec<_> = wrong.iter().map(|(b, v)| std::sync::Mutex::new((*b, *v, std::mem::take(&mut rel[*b])))).collect();
+		par::map(jobs.len(), |i| {
+			let (b, v, r) = &mut *jobs[i].lock().unwrap();
+			r[0] = *v;
+			for i in 1..r.len() {
+				*v = release(*v, held[*b].at(i - 1), s.rel);
+				if *v == r[i] {
+					break;
+				}
+				r[i] = *v;
 			}
-			rel[b][i] = v;
+		});
+		for j in jobs {
+			let (b, _, r) = j.into_inner().unwrap();
+			rel[b] = r;
 		}
 	}
 
