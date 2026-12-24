@@ -181,9 +181,8 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 		picture(clip) {
 			const page = pageOf(clip, fps);
 			if (!page) return raster.picture(clip);
-			if (req.scale !== 1) return { refused: 'web pages are captured at their full size' };
 			const { width, height } = page;
-			return { producer: 'html', payload: page, rect: [0, 0, width, height], animated: true };
+			return { producer: 'html', payload: page, rect: [0, 0, width, height], animated: true, scale: 1 };
 		},
 		key: (r) =>
 			r.producer === 'html'

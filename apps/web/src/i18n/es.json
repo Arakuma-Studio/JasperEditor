@@ -3779,6 +3779,7 @@
   "Go to the next / previous item of the proposal under review: its ghost is selected and the playhead moves to its anchor": "Ve al elemento siguiente / anterior de la propuesta en revisión: se selecciona su fantasma y el cabezal se mueve a su ancla",
   "Golden": "Dorado",
   "Golden Hour": "Hora dorada",
+  "GPU renderer": "Renderizador GPU",
   "GPU-accelerated": "Acelerado por GPU",
   "GPU-accelerated shader effect (exports through Remotion unless native)": "Efecto de sombreador acelerado por GPU (se exporta mediante Remotion salvo que sea nativo)",
   "GPU-accelerated transition (exports through Remotion)": "Transición acelerada por GPU (se exporta mediante Remotion)",

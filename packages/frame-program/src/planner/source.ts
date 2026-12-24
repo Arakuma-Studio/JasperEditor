@@ -183,12 +183,13 @@ function baked(scene: SourceScene, clip: RenderVisualClip): ClipSource {
 	const bakes = new Bakes(env.emit, env.bakes, clip, p, env.scale, (local) =>
 		clipPictureTime(clip, clip.start + local, doc.settings.fps),
 	);
+	const scale = p.scale ?? env.scale;
 	const size = {
-		width: Math.max(1, Math.ceil(p.rect[2] * env.scale)),
-		height: Math.max(1, Math.ceil(p.rect[3] * env.scale)),
+		width: Math.max(1, Math.ceil(p.rect[2] * scale)),
+		height: Math.max(1, Math.ceil(p.rect[3] * scale)),
 	};
 	// The picture has whole pixels: it covers a little more than the rectangle asked at a reduced scale.
-	const rect: Rect = [p.rect[0], p.rect[1], size.width / env.scale, size.height / env.scale];
+	const rect: Rect = [p.rect[0], p.rect[1], size.width / scale, size.height / scale];
 	return {
 		opaque: false,
 		...(p.box ? { box: { width: p.box[0], height: p.box[1] } } : {}),

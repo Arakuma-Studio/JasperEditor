@@ -383,6 +383,7 @@ export function exportEnvelope(doc: ProjectDocument, revision: number, platform 
 const PATH_NAMES: Record<string, string> = {
 	audio: 'Audio mixdown (no picture)',
 	copy: 'Smart render (lossless copy)',
+	gpu: 'GPU renderer',
 	native: 'Native (ffmpeg)',
 	hybrid: 'Hybrid (native + graphics)',
 	remotion: 'Remotion',
