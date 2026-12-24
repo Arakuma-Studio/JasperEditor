@@ -122,6 +122,21 @@ class Hash {
 	}
 }
 
+const CLAMPED = new Map<string, string>();
+/** A program for a float target that stores what an 8-bit one would, without the rounding: 0…1. */
+function clamped(fragment: string): string {
+	let s = CLAMPED.get(fragment);
+	if (!s) {
+		const out = /\bout\s+(?:(?:highp|mediump|lowp)\s+)?vec4\s+(\w+)\s*;/.exec(fragment)?.[1];
+		if (!out) throw new Error('frame program: a program without a vec4 output');
+		s = `${fragment.replace(/\bvoid\s+main\s*\(\s*(?:void\s*)?\)/, 'void fp_main()')}
+void main() { fp_main(); ${out} = clamp(${out}, 0.0, 1.0); }
+`;
+		CLAMPED.set(fragment, s);
+	}
+	return s;
+}
+
 const FILTERS: Record<Filter, number> = { linear: 0, nearest: 1 };
 const FORMATS: Record<TextureFormat, number> = { rgba8: 0, rgba16f: 1, rgba32f: 2 };
 const BLENDS: Record<PassShape['blend'], number> = { replace: 0, over: 1, add: 2, max: 3, min: 4 };
@@ -142,6 +157,9 @@ export class Emitter {
 	private made = new Map<number, number>();
 	private frame = 0;
 	private lastKey = -1;
+
+	/** `deep`: more than 8 bits between passes. */
+	constructor(readonly deep = false) {}
 
 	begin(frame: number): void {
 		this.frame = frame;
@@ -270,6 +288,25 @@ export class Emitter {
 		return this.use(source);
 	}
 
+	/** An opaque or premultiplied RGBA8 picture named by `key`; `keep` = more than one frame shows it. */
+	picture(key: string, { width, height }: Size, keep: boolean, make: () => Uint8ClampedArray): ResourceRef {
+		const id = `picture:${key}`;
+		let source = this.sourceIds.get(id);
+		// The bytes of a picture that is not kept are gone after its frame.
+		if (source === undefined || (!keep && this.texels.get(id)?.frame !== this.frame)) {
+			const px = make();
+			const bytes = new Uint8Array(px.buffer, px.byteOffset, px.byteLength);
+			const data = this.tables.data.push({ bytes, ...(keep ? {} : { transient: true }) }) - 1;
+			const twin = source;
+			source =
+				this.tables.sources.push({ kind: 'texels', format: 'rgba8', width, height, opaque: false, data }) - 1;
+			if (twin !== undefined) this.twins.set(source, this.twins.get(twin) ?? twin);
+			this.sourceIds.set(id, source);
+			this.texels.set(id, { source, frame: this.frame, kept: keep });
+		}
+		return this.use(source);
+	}
+
 	/** A `size`³ RGB table, named by its content. */
 	lut(key: string, size: number, make: () => Float32Array): ResourceRef {
 		return this.use(
@@ -309,8 +346,9 @@ export class Emitter {
 	}
 
 	pass(s: PassSpec): ResourceRef {
-		const p = this.program(s.fragment, s.vertex?.source);
-		const format = s.format ?? 'rgba8';
+		const shallow = (s.format ?? 'rgba8') === 'rgba8';
+		const p = this.program(this.deep && shallow ? clamped(s.fragment) : s.fragment, s.vertex?.source);
+		const format = shallow ? (this.deep ? 'rgba16f' : 'rgba8') : s.format!;
 		const blend = s.blend ?? 'replace';
 		const { width, height } = s.size;
 		const region = s.region ?? [0, 0, width, height];

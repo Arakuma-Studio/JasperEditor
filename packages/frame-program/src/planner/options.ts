@@ -16,6 +16,11 @@ export type PlanAssets = {
 export type PlanOptions = {
 	/** Output pixels per sequence pixel, 0…1 (default 1). */
 	scale?: number;
+	/**
+	 * Bits per channel between passes: 8 (default), or 16 for outputs with more than 8 (half floats; videos with more
+	 * than 8 bits keep them).
+	 */
+	depth?: 8 | 16;
 	/** Sequence frames [start, end) (default: the snapshot's range). */
 	start?: number;
 	end?: number;

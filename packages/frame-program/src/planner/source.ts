@@ -2,7 +2,9 @@
 // the rectangle of the layer it fills.
 import {
 	activeRemap,
+	canonicalJson,
 	clipPictureTime,
+	FLICKS_PER_SECOND,
 	FLOW_BLOCK,
 	FLOW_RADIUS,
 	type FramePick,
@@ -13,6 +15,8 @@ import {
 	pyramidLevels,
 	type RenderVisualClip,
 	remapSourceAt,
+	renderBars,
+	renderCountingLeader,
 } from '@jasper/project';
 import { EMPTY, type ResourceRef } from '../contract.ts';
 import { retimeSizes } from '../layers/timing.ts';
@@ -29,7 +33,7 @@ import { INGEST_FS } from '../shaders/layer.ts';
 import { Bakes } from './bakes.ts';
 import { type ChainScene, imageSource } from './chain.ts';
 import type { Rect, Size } from './emit.ts';
-import { VideoFile, videoSourceDef } from './media.ts';
+import { type VideoFile, videoFile } from './media.ts';
 import { uniform } from './plan-passes.ts';
 
 export type SourcePicture = {
@@ -88,9 +92,8 @@ export function clipSource(scene: SourceScene, clip: RenderVisualClip): ClipSour
 		if (clip.kind === 'animated-image') {
 			const facts = env.facts(s.mediaId, doc.settings.fps, m.height ?? 1080);
 			if (!facts.frames) return refused('animated image', 'its frames are not known');
-			const def = videoSourceDef(s.mediaId, m, facts);
-			if ('refused' in def) return refused('media', def.refused);
-			const file = new VideoFile(env.emit, s.mediaId, def, facts, !!clip.loop);
+			const file = videoFile(env.emit, s.mediaId, m, facts, !!clip.loop);
+			const { def } = file;
 			return {
 				opaque: def.opaque,
 				at: (local) => ({
@@ -113,6 +116,7 @@ export function clipSource(scene: SourceScene, clip: RenderVisualClip): ClipSour
 			at: () => ({ ...picture, ref: solid(scene, s.color) }),
 		};
 	}
+	if ('generator' in s) return generator(scene, clip, s.generator, box);
 	if ('nest' in s) {
 		const F = flicksPerFrame(s.nest.snapshot.settings.fps);
 		return {
@@ -141,7 +145,7 @@ export function clipSource(scene: SourceScene, clip: RenderVisualClip): ClipSour
 			color: facts.color,
 			alpha: 'straight',
 			rotation: 0,
-			store: 'rgba8',
+			store: env.emit.deep && facts.color.bitDepth > 8 ? 'rgba16f' : 'rgba8',
 		}));
 		const F = flicksPerFrame(doc.settings.fps);
 		return {
@@ -176,19 +180,62 @@ export function solid(scene: ChainScene, c: readonly [number, number, number, nu
 	);
 }
 
+/** Bars and Tone and the counting leader: their pixels come from the pure rasterisers the export has always used. */
+function generator(
+	scene: SourceScene,
+	clip: RenderVisualClip,
+	g: Extract<RenderVisualClip['source'], { generator: unknown }>['generator'],
+	rect: Rect,
+): ClipSource {
+	const { env, fps } = scene;
+	const width = Math.max(1, Math.round(rect[2] * env.scale));
+	const height = Math.max(1, Math.round(rect[3] * env.scale));
+	const picture = { size: { width, height }, rect, opaque: true };
+	const id = canonicalJson([g, width, height]);
+	return {
+		opaque: true,
+		at: (local) => {
+			if (g.kind === 'bars')
+				return { ...picture, ref: env.emit.picture(id, picture.size, true, () => renderBars(width, height)) };
+			const n = Math.round((mediaFlicks(clip, local, scene) * fps) / FLICKS_PER_SECOND);
+			const draw = () => renderCountingLeader(width, height, n / fps, g.style, 1 / fps);
+			return { ...picture, ref: env.emit.picture(`${id}:${n}`, picture.size, false, draw) };
+		},
+	};
+}
+
+/** The largest side of a picture asked larger than its layer. */
+const MAX_BAKE_SIDE = 8192;
+
+/**
+ * Pixels per layer pixel that show a layer sharp: the largest Motion scale over the clip. An effect chain draws in layer
+ * pixels, and a scale set by an expression is not known ahead: 1.
+ */
+function density(clip: RenderVisualClip, rect: Rect): number {
+	const tr = clip.transform;
+	if (!tr || clip.threeD || clip.masks?.length || clip.effects.some((e) => e.enabled)) return 1;
+	let k = 0;
+	for (const a of tr.uniformScale ? [tr.scale] : [tr.scale, tr.scaleWidth]) {
+		if (!a || (a.expression && a.expression.enabled !== false)) return 1;
+		for (const v of a.keyframes.length ? a.keyframes : [a]) k = Math.max(k, Math.abs(v.value) / 100);
+	}
+	return Math.min(k || 1, MAX_BAKE_SIDE / Math.max(rect[2], rect[3], 1));
+}
+
 function baked(scene: SourceScene, clip: RenderVisualClip): ClipSource {
 	const { env, doc } = scene;
 	const p = env.bakes.picture(clip);
 	if ('refused' in p) return refused(clip.kind, p.refused);
-	const bakes = new Bakes(env.emit, env.bakes, clip, p, env.scale, (local) =>
+	const scale = env.scale * density(clip, p.rect);
+	const bakes = new Bakes(env.emit, env.bakes, clip, p, scale, (local) =>
 		clipPictureTime(clip, clip.start + local, doc.settings.fps),
 	);
 	const size = {
-		width: Math.max(1, Math.ceil(p.rect[2] * env.scale)),
-		height: Math.max(1, Math.ceil(p.rect[3] * env.scale)),
+		width: Math.max(1, Math.ceil(p.rect[2] * scale)),
+		height: Math.max(1, Math.ceil(p.rect[3] * scale)),
 	};
-	// The picture has whole pixels: it covers a little more than the rectangle asked at a reduced scale.
-	const rect: Rect = [p.rect[0], p.rect[1], size.width / env.scale, size.height / env.scale];
+	// The picture has whole pixels: it covers a little more than the rectangle asked at another scale.
+	const rect: Rect = [p.rect[0], p.rect[1], size.width / scale, size.height / scale];
 	return {
 		opaque: false,
 		...(p.box ? { box: { width: p.box[0], height: p.box[1] } } : {}),
@@ -207,9 +254,8 @@ function video(
 	const { env, doc } = scene;
 	const rate = clip.retime?.mediaRate ?? m.frameRate ?? doc.settings.fps;
 	const facts = env.facts(mediaId, rate, m.height ?? 1080);
-	const def = videoSourceDef(mediaId, m, facts);
-	if ('refused' in def) return refused('media', def.refused);
-	const file = new VideoFile(env.emit, mediaId, def, facts, false);
+	const file = videoFile(env.emit, mediaId, m, facts, false);
+	const { def } = file;
 	const mode = clip.retime?.interpolation ?? 'frame-sampling';
 	const opaque = def.opaque;
 	return {

@@ -22,7 +22,7 @@ void main() {
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }
 `;
-type Tex = { t: WebGLTexture; fbo?: WebGLFramebuffer; w: number; h: number };
+type Tex = { t: WebGLTexture; fbo?: WebGLFramebuffer; w: number; h: number; fmt?: number };
 /** Premultiplied RGBA8 pictures, base64, by `<source index>` or `<source index>:<index of the use>`. */
 export type Pictures = Record<string, { width: number; height: number; rgba: string }>;
 
@@ -194,10 +194,10 @@ class Executor {
 		const arrays = shape.samplers.map((s, i) => {
 			if (s.dim !== 'array') return null;
 			const layers = inputs[i]!.map((r) => (r === EMPTY ? null : get(r)));
-			const { w, h } = layers.find((x) => x) ?? { w: 1, h: 1 };
+			const { w, h, fmt } = layers.find((x) => x) ?? { w: 1, h: 1, fmt: undefined };
 			const a = gl.createTexture()!;
 			gl.bindTexture(gl.TEXTURE_2D_ARRAY, a);
-			gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, w, h, Math.max(1, layers.length));
+			gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, fmt ?? gl.RGBA8, w, h, Math.max(1, layers.length));
 			const fbo = gl.createFramebuffer();
 			gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
 			layers.forEach((x, z) => {
@@ -274,7 +274,11 @@ class Executor {
 			const fbo = gl.createFramebuffer();
 			gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
 			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, o.t, 0);
-			gl.readPixels(0, 0, o.w, o.h, gl.RGBA, gl.UNSIGNED_BYTE, out);
+			if (o.fmt === gl.RGBA16F) {
+				const px = new Float32Array(o.w * o.h * 4);
+				gl.readPixels(0, 0, o.w, o.h, gl.RGBA, gl.FLOAT, px);
+				for (let i = 0; i < px.length; i++) out[i] = Math.round(px[i]! * 255);
+			} else gl.readPixels(0, 0, o.w, o.h, gl.RGBA, gl.UNSIGNED_BYTE, out);
 			if (o.w === 1) for (let i = 4; i < out.length; i++) out[i] = out[i % 4]!;
 			gl.deleteFramebuffer(fbo);
 		}

@@ -53,7 +53,7 @@ export type SamplerDef = {
 	mips?: boolean;
 	/**
 	 * `array` only: how many inputs it takes (0…8). An `EMPTY` layer is transparent. All other layers of one
-	 * array have the same size (none: 1 × 1) and are `rgba8`; executors copy them into one array texture.
+	 * array have the same size and format (none: 1 × 1); executors copy them into one array texture.
 	 */
 	layers?: number;
 };
@@ -111,7 +111,10 @@ export type SourceDef = { width: number; height: number; opaque: boolean } & (
 			deinterlace?: 'top' | 'bottom';
 			store: 'rgba8' | 'rgba16f';
 	  }
-	/** A still: upright (EXIF), converted to sRGB if it carries a profile, premultiplied with rounding to nearest. */
+	/**
+	 * A still: upright (EXIF), converted to sRGB if it carries a profile, premultiplied with rounding to nearest. The
+	 * host hands over the picture as the media's alpha interpretation reads it (the `display` variant).
+	 */
 	| { kind: 'image'; mediaId: string }
 	/**
 	 * A picture (or `frames` pictures) a producer rasterises: text, captions, shapes, vector, Lottie, HTML. Already
@@ -121,7 +124,10 @@ export type SourceDef = { width: number; height: number; opaque: boolean } & (
 	| { kind: 'baked'; bake: number; key: string; frames: number }
 	/** One premultiplied RGBA colour, 0…1. */
 	| { kind: 'solid'; color: [number, number, number, number] }
-	/** Numbers a program reads with `texelFetch`; `data` = index of a `DataBlock`, rows from the top. */
+	/**
+	 * Numbers a program reads with `texelFetch`, or (`rgba8`) a premultiplied picture made while planning; `data` = index
+	 * of a `DataBlock`, rows from the top.
+	 */
 	| { kind: 'texels'; format: 'rgba32f' | 'rgba8'; data: number }
 	/** `size`³ RGB float32 table (red fastest); read with `texelFetch` or `linear` as the sampler says. */
 	| { kind: 'lut3d'; size: number; data: number }
@@ -160,6 +166,8 @@ export type RangeHeader = {
 	scale: number;
 	sequence: { id: string; width: number; height: number };
 	fps: { num: number; den: number };
+	/** 16 = `output` is `rgba16f`, for an encoder with more than 8 bits. Absent = 8. */
+	depth?: 16;
 	/** Sequence frames [start, end) this range describes, in order, none missing. */
 	start: number;
 	end: number;

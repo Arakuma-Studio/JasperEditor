@@ -113,3 +113,15 @@ uniform vec2 u_offset;
 uniform vec2 u_size;
 void main() { fragColor = texture(u_in, (gl_FragCoord.xy - u_offset) / u_size); }
 `;
+
+/** A picture premultiplied over the colour `u_matte` (After Effects' "matted with color"), premultiplied over black. */
+export const UNMATTE_FS = `${PRE}uniform sampler2D u_in;
+uniform vec3 u_matte;
+uniform int u_invert;
+void main() {
+  vec4 c = texelFetch(u_in, ivec2(gl_FragCoord.xy), 0);
+  vec3 s = clamp((c.rgb - (1.0 - c.a) * u_matte) / max(c.a, 1.0 / 255.0), 0.0, 1.0);
+  float a = u_invert == 1 ? 1.0 - c.a : c.a;
+  fragColor = vec4(s * a, a);
+}
+`;

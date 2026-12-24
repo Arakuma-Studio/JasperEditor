@@ -30,7 +30,7 @@ export type PreparedRange = {
  * other input. Not reentrant: one prepared range per thread.
  */
 export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRange {
-	const emit = new Emitter();
+	const emit = new Emitter(opts.depth === 16);
 	const scale = opts.scale !== undefined && opts.scale > 0 ? Math.min(1, opts.scale) : 1;
 	const known = new Map<string, VideoFacts>();
 	const facts = (
@@ -65,6 +65,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		scale,
 		sequence: { id: doc.sequenceId, width, height },
 		fps,
+		...(emit.deep ? { depth: 16 as const } : {}),
 		start: opts.start ?? doc.range.start,
 		end: opts.end ?? doc.range.end,
 	};

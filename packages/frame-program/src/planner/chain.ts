@@ -70,7 +70,7 @@ import {
 	pixelRect,
 	touched,
 } from './geometry.ts';
-import { VideoFile, videoSourceDef } from './media.ts';
+import { type VideoFile, videoFile } from './media.ts';
 import type { PlanEnv } from './options.ts';
 import { blurredArea, inkOf, type Move, moved, moveOf, type Placed, settle } from './placed.ts';
 import { runPlan, type Texture, uniform } from './plan-passes.ts';
@@ -118,7 +118,7 @@ export class EffectChain {
 	private readonly feathered: ReadonlySet<string>;
 	private readonly instanceKeys = new Map<string, string>();
 	private readonly seeds = new Map<string, number>();
-	private readonly videos = new Map<string, VideoFile | null>();
+	private readonly videos = new Map<string, VideoFile>();
 	private params: {
 		frame: number;
 		props: ResolvedLayerProps;
@@ -617,27 +617,23 @@ export class EffectChain {
 					height: m.height ?? 1,
 				};
 			else if (m.kind === 'video') {
-				const v = this.video(t.mediaId, m);
-				if (v)
-					out[t.uniform] = {
-						ref: v.at((Math.max(0, f.shown) * FLICKS_PER_SECOND) / scene.fps),
-						width: m.width ?? 1,
-						height: m.height ?? 1,
-					};
+				out[t.uniform] = {
+					ref: this.video(t.mediaId, m).at((Math.max(0, f.shown) * FLICKS_PER_SECOND) / scene.fps),
+					width: m.width ?? 1,
+					height: m.height ?? 1,
+				};
 			} else refuse(`media ${t.mediaId} is not a picture`);
 		}
 		return out;
 	}
 
-	private video(mediaId: string, m: MediaHandle): VideoFile | null {
+	private video(mediaId: string, m: MediaHandle): VideoFile {
 		let v = this.videos.get(mediaId);
 		if (v === undefined) {
 			const { env, doc } = this.scene;
 			const facts = env.facts(mediaId, m.frameRate ?? doc.settings.fps, m.height ?? 1080);
-			const def = videoSourceDef(mediaId, m, facts);
-			v = 'refused' in def ? null : new VideoFile(env.emit, mediaId, def, facts, false);
-			if ('refused' in def) env.emit.refuse(this.clip.clipId, 'effect media', def.refused);
-			else this.videos.set(mediaId, v);
+			v = videoFile(env.emit, mediaId, m, facts, false);
+			this.videos.set(mediaId, v);
 		}
 		return v;
 	}
