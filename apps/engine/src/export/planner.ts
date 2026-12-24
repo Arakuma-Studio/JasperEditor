@@ -786,6 +786,7 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 				purpose: 'export',
 				codec: video0?.codec ?? 'h264',
 				...(video0?.encoder ? { encoder: video0.encoder } : {}),
+				...(video0 ? { size: { width: video0.width, height: video0.height } } : {}),
 				...want,
 			})
 		: { ...LEGACY_X264_CHOICE, ...fitOutputFormat('h264', 'export', true, want) };

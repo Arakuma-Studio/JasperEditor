@@ -139,7 +139,10 @@ export type EncoderRequest = {
 	container?: EncoderChoice['container'];
 	/** The audio codec an export asked for: written when the container carries it (`CONTAINER_AUDIO_CODECS`). */
 	audio?: ExportAudioCodec;
+	/** The picture's size: chips take none as small as an analysis (NVENC H.264: 145 x 49 pixels at least). */
+	size?: { width: number; height: number };
 };
+const HARDWARE_MIN_SIDE = 160;
 
 export type ExportAudioCodec = 'aac' | 'opus' | 'pcm';
 
@@ -408,6 +411,11 @@ function makeChoice(
  * Returns null when nothing can encode video.
  */
 export function selectVideoEncoder(inv: EncoderInventory, req: EncoderRequest): EncoderChoice | null {
+	if (req.size && Math.min(req.size.width, req.size.height) < HARDWARE_MIN_SIDE) {
+		const { size: _, ...any } = req;
+		const software = selectVideoEncoder({ ...inv, hardware: [] }, any);
+		return software?.codec === (req.codec ?? 'h264') ? software : selectVideoEncoder(inv, any);
+	}
 	const byCodec = usableByCodec(inv);
 	const want: VideoCodec = req.codec ?? 'h264';
 	let note: string | undefined;
