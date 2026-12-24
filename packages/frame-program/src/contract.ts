@@ -14,7 +14,8 @@
 // 5. Vertex attributes are only used by the meshes of a draw list. A pass without `vertex` is one triangle that covers the target:
 //    `p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); v_uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);`
 // 6. GLSL is ES 3.00. Needed extensions: EXT_color_buffer_float, EXT_float_blend. The planner never uses a name a
-//    native driver reserves (`scripts/catalogue-programs.ts` lists every program for a driver to compile).
+//    native driver reserves (`scripts/catalogue-programs.ts` lists every program for a driver to compile), and every
+//    fragment shader says `highp` for floats, ints and samplers: Mesa really computes the default of ints in 16 bits.
 // 7. All sizes, regions and paddings are whole pixels.
 
 export const FRAME_PROGRAM_VERSION = 1;
@@ -91,7 +92,7 @@ export type PassShape = {
 	/**
 	 * Version 2: the shape of a draw of a list. Its `format` is that of the list. `depth` `test` keeps fragments that are
 	 * not behind what is stored (LEQUAL), `write` also stores theirs; `none` ignores the depth buffer. `offset` is
-	 * glPolygonOffset(factor, units).
+	 * glPolygonOffset(factor, units). Its samplers are 2D or 3D, never `array`.
 	 */
 	draw?: { depth: 'none' | 'test' | 'write'; offset?: [factor: number, units: number] };
 	/** What asked for the pass, for errors and profiles: `<effect id>#<pass>`, `composite`, … */

@@ -124,6 +124,8 @@ const FS = {
 /** Texels to linear light: as an sRGB texture format would read them (models), or the floats they are. */
 const TEXELS_FS = `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 uniform sampler2D u_in;
 uniform bool u_srgb;
 out vec4 o;

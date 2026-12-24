@@ -186,6 +186,8 @@ vec4 surface(vec2 uv, float kind) {
 
 export const SHADOW_FS = `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
@@ -205,6 +207,7 @@ void main() {
  */
 export const mainFs = (output: 'both' | 'scene' | 'glass'): string => `#version 300 es
 precision highp float;
+precision highp int;
 precision highp sampler2D;
 in vec3 v_world;
 in vec3 v_normal;
@@ -591,6 +594,8 @@ void main() {
 /** The backdrop (premultiplied, top row first) or the environment as the background. */
 export const backFs = (top: boolean): string => `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_back;
 uniform int u_mode; // 0 backdrop, 1 environment
@@ -625,6 +630,8 @@ void main() {
 /** View depth of the nearest surface (alpha ≥ 0.5), for the depth of field. */
 export const DEPTH_FS = `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec3 v_world;
 in vec3 v_normal;
 in vec2 v_uv;
@@ -641,6 +648,8 @@ void main() {
 
 export const DOF_FS = `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_color;
 uniform sampler2D u_depth;
