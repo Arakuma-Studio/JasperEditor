@@ -18,6 +18,8 @@ export const CACHE_KINDS = [
 	'roto',
 
 	'previews',
+
+	'audio-pcm',
 ] as const;
 export const CacheKindSchema = z.enum(CACHE_KINDS);
 export type CacheKind = z.infer<typeof CacheKindSchema>;
@@ -111,6 +113,8 @@ export const CacheKindUsageSchema = z.object({
 	unusedBytes: z.number().int().min(0),
 	/** Effective limits (settings or defaults); null = none. */
 	maxBytes: z.number().int().positive().nullable(),
+	/** The kind's default size limit (shown as placeholder). */
+	defaultMaxBytes: z.number().int().positive().nullable(),
 	maxAgeDays: z.number().positive().nullable(),
 	/** The kind's default age limit (shown as placeholder). */
 	defaultMaxAgeDays: z.number().positive().nullable(),

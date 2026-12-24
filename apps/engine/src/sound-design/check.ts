@@ -111,6 +111,7 @@ import {
 	soundTimingOf,
 	trackLabel,
 	variationForFill,
+	verifyDocument,
 } from '@jasper/project';
 import type { AgentService } from '../agent/service.ts';
 import type { DeliveryCodec } from '../audio/deliver.ts';
@@ -593,6 +594,9 @@ export async function checkSequence(
 				source: 'Custom target',
 			}
 		: deliveryPreset(opts.preset);
+	// (every fix is tried on a copy: from a base known to be in order, a transaction only looks at what it changes)
+	dryRun(doc, seq.id, [], env.registries);
+	verifyDocument(doc, { effects: env.registries.effects });
 	const settings = soundDesignSettingsOf(seq);
 	const rate = seq.settings.frameRate as Rational;
 	const fpsNum = rate.num / rate.den;

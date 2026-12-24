@@ -83,7 +83,7 @@ function fromForm(f: Form, prev: CacheSettings): { settings: CacheSettings } | {
 		const entry: NonNullable<CacheSettings['kinds'][CacheKind]> = {};
 		if (v.maxGb.trim()) {
 			const gb = pos(v.maxGb);
-			if (gb === null) return { error: 'Size limits are GB values above 0 (empty = no limit)' };
+			if (gb === null) return { error: 'Size limits are GB values above 0 (empty = default)' };
 			entry.maxBytes = Math.round(gb * GB);
 		}
 		const days = v.days.trim().toLowerCase();
@@ -181,7 +181,7 @@ function KindRow(props: {
 					aria-label={`${k.label}: size limit in GB`}
 					className="h-5 w-16 text-right"
 					inputMode="decimal"
-					placeholder="none"
+					placeholder={k.defaultMaxBytes === null ? 'none' : num(k.defaultMaxBytes / GB)}
 					value={props.form.maxGb}
 					disabled={props.disabled}
 					onChange={(e) => props.onChange({ ...props.form, maxGb: e.target.value })}

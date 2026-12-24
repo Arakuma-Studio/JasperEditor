@@ -2,8 +2,8 @@
 // rendered by the JavaScript mixer first, and is the delivery's engine. No binary, a mix it cannot do or a failure: the
 // JavaScript engine renders, and `NativeUse` says why.
 import { createReadStream, createWriteStream } from 'node:fs';
-import { mkdir, open, rename, rm, stat } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { mkdir, rm } from 'node:fs/promises';
+import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { frameToSample } from '@jasper/project';
 import type { MixPass1Request } from '../../sound-design/measure-core.ts';
@@ -20,6 +20,7 @@ import {
 	verifyEncodeArgs,
 } from '../deliver.ts';
 import type { MixdownOptions, MixPass1 } from '../mixdown.ts';
+import { pcmReady, writePcm } from '../pcm-files.ts';
 import { type ClipStem, NativeUnsupported, nativeJob, stemSnapshot } from './job.ts';
 import { NativeAudioSession } from './session.ts';
 
@@ -64,7 +65,7 @@ function rangeOf(o: MixdownOptions): { sr: number; start: number; length: number
 
 /** Why this render does not try the native engine, or null. */
 function unsuited(o: MixdownOptions): string | null {
-	if (!o.ff.bins.audio) return 'jasper-audio is not installed';
+	if (!o.ff.bins.audio?.binary) return 'jasper-audio is not installed';
 	if (o.pieces && o.pieces.length > 1) return 'several ranges joined';
 	const { sr, length } = rangeOf(o);
 	if (length <= 0) return 'an empty range';
@@ -78,7 +79,7 @@ export type MixClip = (req: MixPass1Request) => Promise<Pass1>;
 export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promise<NativeMix | NativeUse> {
 	const no = unsuited(o);
 	const audio = o.ff.bins.audio;
-	if (no || !audio) return { native: false, reason: no ?? '' };
+	if (no || !audio?.binary) return { native: false, reason: no ?? '' };
 	const { start, length } = rangeOf(o);
 	const soxr = await hasSoxr(o.ff);
 	const inputs = o.clipLevels === 'source' || o.tap === 'track-inputs';
@@ -177,34 +178,6 @@ function inPieces(c: DeliveryCodec, mixRate: number, channels: number): boolean 
 	return c.codec === 'aac' && m4a && plain && channels <= 2 && mixRate <= 48_000;
 }
 
-/** The footer of a decoded file (`files.rs`): its magic and its number of samples. */
-const FOOTER_BYTES = 16;
-export function pcmFooter(frames: number): Buffer {
-	const b = Buffer.alloc(FOOTER_BYTES);
-	b.write('JPCM1', 0, 'ascii');
-	b.writeBigUInt64LE(BigInt(frames), 8);
-	return b;
-}
-
-/** Whether `path` is a whole decoded file; one that is counts as used now (the cache removes the oldest first). */
-export async function pcmReady(path: string): Promise<boolean> {
-	try {
-		const f = await open(path, 'r');
-		try {
-			const { size } = await f.stat();
-			const b = Buffer.alloc(FOOTER_BYTES);
-			await f.read(b, 0, FOOTER_BYTES, Math.max(0, size - FOOTER_BYTES));
-			if (b.toString('latin1', 0, 5) !== 'JPCM1') return false;
-			await f.utimes(new Date(), new Date());
-			return true;
-		} finally {
-			await f.close();
-		}
-	} catch {
-		return false;
-	}
-}
-
 /** Renders the clips the engine cannot play into the files its job names. */
 export async function renderClips(
 	o: Pick<MixdownOptions, 'snapshot' | 'media' | 'scratchDir'>,
@@ -240,15 +213,9 @@ async function renderClip(
 			tap: 'track-inputs' as const,
 			scratchDir: dir,
 		});
-		await mkdir(dirname(s.path), { recursive: true });
-		const tmp = `${s.path}.${process.pid}-${Date.now()}.partial`;
-		await pipeline(createReadStream(alone.path, { start: alone.headerBytes }), createWriteStream(tmp));
-		const { size } = await stat(tmp);
-		if (size !== s.frames * s.channels * 4) throw new Error('a clip rendered to another length');
-		const f = await open(tmp, 'a');
-		await f.write(pcmFooter(s.frames));
-		await f.close();
-		await rename(tmp, s.path);
+		await writePcm(s.path, s.channels, s.frames, (tmp) =>
+			pipeline(createReadStream(alone.path, { start: alone.headerBytes }), createWriteStream(tmp)),
+		);
 	} finally {
 		await rm(dir, { recursive: true, force: true });
 	}

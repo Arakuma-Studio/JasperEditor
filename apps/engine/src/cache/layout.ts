@@ -20,11 +20,13 @@
 //   bundles      remotion/bundle/<hash>/, cache/jasper-proc-bundle/           remotion/<hash> | jasper-proc
 //   roto         cache/roto/sets/<key32>/ (computed object mattes),           <key32> | pool
 //                cache/roto/pool/ (reusable segmentations and frames)
+//   audio-pcm    cache/audio-pcm/<key40>/<k>.f32  (decoded audio of a source)  <key40>
 //   previews     cache/previews/<format16>/<hash32>.{mp4,webm,wav}           <format16>/<hash32>.<ext>
 import type { Dirent } from 'node:fs';
 import { lstat, readdir, readFile } from 'node:fs/promises';
 import { isAbsolute, join, relative, sep } from 'node:path';
 import type { CacheKind } from '@jasper/api';
+import { PCM_CACHE_BYTES } from '../audio/pcm-files.ts';
 
 type KindDef = {
 	kind: CacheKind;
@@ -32,6 +34,8 @@ type KindDef = {
 	description: string;
 	/** Default age limit in days; undefined = the global `maxAgeDays`. */
 	defaultMaxAgeDays?: number | null;
+	/** Default size limit; undefined = only the total one. */
+	defaultMaxBytes?: number;
 };
 
 export const KIND_DEFS: readonly KindDef[] = [
@@ -99,6 +103,12 @@ export const KIND_DEFS: readonly KindDef[] = [
 		description:
 			'Rendered preview files of sequence segments (Sequence ▸ Render…); projects keep the files of their current edits',
 		defaultMaxAgeDays: 30,
+	},
+	{
+		kind: 'audio-pcm',
+		label: 'Decoded audio',
+		description: 'Uncompressed audio of imported media, so exports and Sound Check start at once',
+		defaultMaxBytes: PCM_CACHE_BYTES,
 	},
 	{
 		kind: 'bundles',
@@ -212,7 +222,7 @@ export function entryOfPath(appdir: string, abs: string, stillHint?: boolean): E
 			const m = /^([0-9a-f]{40})\.mkv$/.exec(c) ?? /^(frametimes-[0-9a-f]{32})\.json$/.exec(c);
 			return m ? entryRef('retime', m[1]!) : null;
 		}
-		if (b === 'layers' && c) return KEY40.test(c) ? entryRef('layers', c) : null;
+		if ((b === 'layers' || b === 'audio-pcm') && c) return KEY40.test(c) ? entryRef(b, c) : null;
 		if (b === 'jasper-proc-bundle') return entryRef('bundles', 'jasper-proc');
 		if (b === 'previews' && c && PREVIEW_FORMAT.test(c)) {
 			const f = s[3];
@@ -314,6 +324,14 @@ export async function scanAppdir(appdir: string): Promise<ScanResult> {
 				if (KEY40.test(f.name) && f.isDirectory())
 					entries.push(await withMeta(await entryFrom(entryRef('layers', f.name), [fp])));
 				else if (isTempName(f.name)) orphans.push(await orphanFrom(fp));
+			}
+		} else if (d.name === 'audio-pcm') {
+			for (const f of await list(p)) {
+				const fp = join(p, f.name);
+				if (!KEY40.test(f.name) || !f.isDirectory()) continue;
+				for (const g of await list(fp))
+					if (isTempName(g.name)) orphans.push(await orphanFrom(join(fp, g.name)));
+				entries.push(await entryFrom(entryRef('audio-pcm', f.name), [fp]));
 			}
 		} else if (d.name === 'roto' && d.isDirectory()) {
 			// parity (roto): one entry per computed set, and the frame pool as one entry.

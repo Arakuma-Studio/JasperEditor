@@ -3,7 +3,6 @@
 // rendered alone by the JavaScript mixer (`stems`, a file the job reads); a mix it cannot do at all throws
 // `NativeUnsupported` and goes through the JavaScript mixer whole.
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
 import { conversionMatrix, type Layout, layoutFromChannels, type Mixdown } from '@jasper/audio-dsp';
 import { type AudioKernel, effectKernel } from '@jasper/audio-fx';
 import {
@@ -25,6 +24,7 @@ import type { Ffmpeg } from '../../tools/ffmpeg.ts';
 import { ENGINE_VERSION } from '../../version.ts';
 import { clipDecodeArgs, needsSampleExactDecode } from '../decode.ts';
 import type { MixSource } from '../mixdown.ts';
+import { pcmPath } from '../pcm-files.ts';
 import {
 	CHUNK_GUARD,
 	CHUNK_SECONDS,
@@ -216,7 +216,7 @@ export async function nativeJob(o: NativeJobOptions): Promise<NativeJob> {
 		single.set(f.path, files.length);
 		return files.push(f) - 1;
 	};
-	const at = (key: string, k: number) => join(o.cacheDir, key, `${k}.f32`);
+	const at = (key: string, k: number) => pcmPath(o.cacheDir, key, k);
 
 	// the chunks of every shared source, as one run of files per source
 	type Placed = { source: PcmSource; from: number; map: number[] };

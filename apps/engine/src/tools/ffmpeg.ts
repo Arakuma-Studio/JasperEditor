@@ -24,8 +24,11 @@ import {
 type BinaryPaths = {
 	ffmpeg: string | null;
 	ffprobe: string | null;
-	/** The native audio engine and the folder of its decoded audio (audio/native); absent = the JavaScript mixer. */
-	audio?: { binary: string; cacheDir: string } | null;
+	/**
+	 * The folder of decoded audio (audio/pcm-files.ts) and the native audio engine (audio/native; null: the JavaScript
+	 * mixer). Absent: decoded audio is not kept on disk.
+	 */
+	audio?: { binary: string | null; cacheDir: string } | null;
 };
 
 /** Where the ffmpeg binary came from (D-13 resolution order). */

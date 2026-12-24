@@ -49,12 +49,25 @@ while the document's revision does not.
   codecs, 5.1 and resampled deliveries go through one ffmpeg.
 - **Untrusted input.** The job is checked before anything runs (`Job::check`): sizes, indices, finite numbers, strip
   order. `hostile_jobs` mutates thousands of jobs; each is refused or renders.
-- **Waveforms stay in ffmpeg and the worker.** A waveform is one ffmpeg run at 8 kHz; reducing 8 000 samples a second to
-  peaks is a negligible part of it, so a native reducer would not make an import faster.
+- **Waveforms stay in ffmpeg and the worker.** 20 minutes of stereo AAC: ffmpeg alone 1.4 s, the whole waveform 2.0 s
+  (best of three, shared 16-core host at load 16). A native reducer could save a part of the last 0.6 s, once per import.
+
+## Decoded audio on disk
+
+`<cache>/audio-pcm/<key>/<k>.f32` (`audio/pcm-files.ts`, `files.rs`): 30 s of interleaved float samples each, named by
+the source's path, size, time, stream and rate, with a footer that tells a file cut short. Both engines read and write
+them; without the binary the JavaScript mixer uses them too.
+
+- Limit 8 GB (`PCM_CACHE_BYTES`, the kind's own default in the cache settings), least recently used first.
+- An import fills them after the waveform (`fillPcm`): at most 1 GB per file, only with 10 GB of disk left, and not once
+  the folder holds twice its limit. The first export then decodes nothing.
+- A clip with effects is kept as rendered, named by what it plays and the numbers of its effects.
 
 ## Sound Check
 
 `sound-design/check.ts` renders the mix it judges with `renderMixdown`, like the export, and measures each stem on a
 measurement worker (`stem-meters.ts`: curves, clicks, presence, edges, profile and true peak in one read). With the
 binary the stems come from one `jasper-audio` session per worker (`audio/native/stems.ts`), without it from the
-JavaScript mixer. The report is the same either way.
+JavaScript mixer. The report is the same either way. Trial fixes are checked against a
+document verified once at the start (`verifyDocument`), not in full each time, and the samples around an edit are read
+from the decoded files.

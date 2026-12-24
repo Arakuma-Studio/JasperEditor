@@ -104,11 +104,7 @@ export function registerCacheTools(ctx: ToolContext): void {
 				'Removes cache files and answers what was freed. mode "unused": files no saved or open project references (safe). mode "all": also files saved projects reference — never files in use (running exports, open projects); they are regenerated when needed, which can take long, so "all" needs the user\'s approval in an open JasperEditor window. kinds limits the cleaning (default: every kind).',
 			input: {
 				mode: z.enum(['unused', 'all']).describe('"unused" (default choice) or "all"'),
-				kinds: z
-					.array(z.enum(CACHE_KINDS))
-					.min(1)
-					.optional()
-					.describe(`Only these kinds: ${CACHE_KINDS.join(', ')}`),
+				kinds: z.array(z.enum(CACHE_KINDS)).min(1).optional().describe('Only these kinds'),
 			},
 			annotations: DESTRUCTIVE_IDEMPOTENT,
 		},

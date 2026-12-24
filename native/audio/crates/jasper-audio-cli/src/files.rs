@@ -1,6 +1,6 @@
 //! Decoded audio on disk: interleaved f32le samples and a 16-byte footer (`JPCM1`, the number of samples), so a file cut
 //! short by a crash is known and made again. Written under a temporary name and renamed.
-//! `apps/engine/src/audio/source-pcm.ts` reads and writes the same files.
+//! `apps/engine/src/audio/pcm-files.ts` reads and writes the same files.
 use crate::fx;
 use crate::job::{Audio, Job, MAX_FX_SAMPLES, Make, PcmFile};
 use crate::proc::Ffmpeg;
@@ -184,8 +184,15 @@ impl Audio {
 /// Samples of the next file at the end of each one (`CHUNK_GUARD` of source-pcm.ts).
 const GUARD: i64 = 256;
 
+/// Whether the file is there and whole; it then counts as used now (the cache removes the oldest first).
 fn complete(f: &PcmFile) -> bool {
-    File::open(&f.path).is_ok_and(|x| frames_of(&x, f.channels).is_some())
+    File::open(&f.path).is_ok_and(|x| {
+        let whole = frames_of(&x, f.channels).is_some();
+        if whole {
+            x.set_modified(std::time::SystemTime::now()).ok();
+        }
+        whole
+    })
 }
 
 fn make(job: &Job, ff: &Ffmpeg, f: &PcmFile) -> Result<(), String> {
