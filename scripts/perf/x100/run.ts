@@ -20,7 +20,7 @@
 // render browser opened, by a still of another document). The system's file cache is not dropped. warm and edit run on
 // what cold left. A run past `--limit` seconds is cancelled and reported as timed out, never as a time, and the runs
 // that need its caches are skipped.
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { cpus, tmpdir, totalmem } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { EngineJob, ExportSettings } from '../../../packages/api/src/index.ts';
@@ -236,7 +236,7 @@ async function mixScenario(env: Env) {
 	}
 }
 
-async function soundCheckScenario(env: Env, name: string, range?: { startFrame: number; endFrame: number }) {
+async function soundCheckScenario(env: Env, name: string, range?: { start: number; end: number }) {
 	let ready = true;
 	for (const cache of ['cold', 'warm'] as const) {
 		if (!ready) {
@@ -328,7 +328,7 @@ async function derivativesScenario(env: Env) {
 	const media = [...uses].sort((a, b) => b[1] - a[1])[0]?.[0];
 	const key = media && doc.media[media]?.locators.find((l) => l.key)?.key;
 	if (!key) throw new Error('No video in the sequence');
-	for (const kind of ['poster', 'keyframes', 'peaks', 'sprite', 'proxy'])
+	for (const kind of ['poster', 'keyframes', 'peaks', 'sprite', 'proxy-720'])
 		await measure(env, `derivatives:${kind}`, 'cold', async () => {
 			const { jobs } = await env.engine.api<{ jobs: EngineJob[] }>('POST', `/api/media/${key}/derivatives`, {
 				kinds: [kind],
@@ -486,7 +486,7 @@ async function main() {
 			else if (name === 'sound-check') {
 				const { num, den } = seq.settings.frameRate;
 				const end = Math.min(sequenceFrames(seq), Math.round((60 * num) / den));
-				await soundCheckScenario(env, name, { startFrame: 0, endFrame: end });
+				await soundCheckScenario(env, name, { start: 0, end });
 			} else if (name === 'sound-check-full') await soundCheckScenario(env, name);
 			else await derivativesScenario(env);
 		} catch (e) {
@@ -519,7 +519,11 @@ async function check(
 		const still = ranges.find((r) => `still:${r.name}` === row.scenario);
 		const all = row.scenario === 'frames';
 		if (!range && !still && !all) continue;
-		const sheet = join(out, `worst-${row.scenario.replace(':', '-')}-${row.cache}.png`);
+		const name = row.scenario.replace(':', '-');
+		const sheet = join(out, `worst-${name}-${row.cache}.png`);
+		// What the code the references come from gave for the same scenario: an encoded frame, or a layer drawn by another
+		// path, is not within the parity limits there either. Such a frame passes while it is no worse.
+		const known = join(golden, 'known', `${still ? 'range-frames' : name}.json`);
 		const r = await compareFrames({
 			ref: join(golden, all ? 'frames' : 'range-frames'),
 			cand: still ? join(row.output, frameFile(middleReference(still))) : row.output,
@@ -528,18 +532,24 @@ async function check(
 			worst: 10,
 			partial: !all,
 			sheet,
+			...(existsSync(known) ? { baseline: known } : {}),
 		});
+		writeFileSync(join(out, `compare-${name}-${row.cache}.json`), JSON.stringify(r));
 		const min = Math.min(...r.rows.map((x) => x.m.ssim));
 		if (!r.pass) process.exitCode = 1;
+		const alreadyKnown = r.rows.filter((x) => x.known).length;
 		row.check = {
 			pass: r.pass,
 			compared: r.compared,
 			minSsim: min,
-			failures: r.rows.filter((x) => x.failures.length).map((x) => `${x.frame}: ${x.failures.join('; ')}`),
+			known: alreadyKnown,
+			failures: r.rows
+				.filter((x) => x.failures.length && !x.known)
+				.map((x) => `${x.frame}: ${x.failures.join('; ')}`),
 		};
 		save();
 		console.log(
-			`check ${row.scenario} ${row.cache}: ${r.pass ? 'PASS' : 'FAIL'}, ${r.compared} frames, SSIM ≥ ${min.toFixed(4)}`,
+			`check ${row.scenario} ${row.cache}: ${r.pass ? 'PASS' : 'FAIL'}, ${r.compared} frames (${alreadyKnown} no worse than known), SSIM ≥ ${min.toFixed(4)}`,
 		);
 	}
 }
