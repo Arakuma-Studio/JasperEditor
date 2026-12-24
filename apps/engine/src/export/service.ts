@@ -94,6 +94,7 @@ import {
 	LOCAL_PROTOCOLS,
 	REMOTE_REFERENCE_BLOCKED,
 } from '../tools/protocols.ts';
+import { ExportAhead, type KeyedChunk } from './ahead.ts';
 import { runBlendPipeline } from './blend/run.ts';
 import {
 	embedArgs,
@@ -108,7 +109,6 @@ import { type DeliveryDeps, type DeliveryFrames, runAlphaDelivery } from './deli
 import { runGamutCheck } from './delivery/gamut.ts';
 import { runPsdExport } from './delivery/psd-job.ts';
 import { planPsd } from './delivery/psd-plan.ts';
-import { ExportAhead, type KeyedChunk } from './ahead.ts';
 import { adoptDocument, DocumentStore, loadedDocument } from './documents.ts';
 import {
 	cudaErrorOf,
@@ -5171,11 +5171,7 @@ const slowerPath = <A extends (typeof PATH_ORDER)[number]>(a: A, b: (typeof PATH
 
 /** Whether the chunks of an export on the GPU path go to the segment cache. */
 const keepsGpuChunks = (p: PlannedExport, policy: SegmentCachePolicy): boolean =>
-	p.plan.path === 'gpu' &&
-	!p.smart &&
-	!p.joined &&
-	!p.deliverable &&
-	p.output.durationSec >= policy.fromSec;
+	p.plan.path === 'gpu' && !p.smart && !p.joined && !p.deliverable && p.output.durationSec >= policy.fromSec;
 
 /** Pieces of an export whose chunks are not kept. */
 const DEFAULT_CUTS = { minSec: 2, maxSec: 10 };
