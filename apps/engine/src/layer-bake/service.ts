@@ -32,7 +32,8 @@ import {
 	resolveLayerProps,
 	transitionSpec,
 } from '@jasper/project';
-import { colorRunFilters, fadeFilters, SWS_FLAGS } from '../export/native.ts';
+import { SWS_FLAGS } from '../export/frame-filters.ts';
+import { colorRunFilters, fadeFilters } from '../export/native.ts';
 import type { NativeExtension } from '../export/native-ext.ts';
 import { mediaKeyOf, type PlannedExport } from '../export/planner.ts';
 import { encodePngAsync } from '../export/synthetic.ts';

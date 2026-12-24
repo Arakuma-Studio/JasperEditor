@@ -112,6 +112,7 @@ import { runGamutCheck } from './delivery/gamut.ts';
 import { runPsdExport } from './delivery/psd-job.ts';
 import { planPsd } from './delivery/psd-plan.ts';
 import { adoptDocument, DocumentStore, loadedDocument } from './documents.ts';
+import { BT709_FRAME_TAGS, SWS_FLAGS } from './frame-filters.ts';
 import {
 	cudaErrorOf,
 	decodeErrorOf,
@@ -134,14 +135,7 @@ import {
 	memoryRoom,
 	overlaysFrom,
 } from './memory.ts';
-import {
-	BT709_FRAME_TAGS,
-	buildNativeGraph,
-	coverCandidate,
-	mixAudioFilters,
-	motionCovers,
-	SWS_FLAGS,
-} from './native.ts';
+import { buildNativeGraph, coverCandidate, mixAudioFilters, motionCovers } from './native.ts';
 import {
 	type DeferredLayer,
 	failureText,

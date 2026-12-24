@@ -1,8 +1,8 @@
 // Which exports and stills the GPU renderer may draw: what depends on the output alone. What single clips need is
 // known when their frames are planned (plan.ts).
 import type { RenderSnapshot } from '@jasper/project';
-import { videoEncodeArgs } from '../../tools/encoders.ts';
-import { BT709_FRAME_TAGS, SWS_FLAGS } from '../native.ts';
+import { NVENC_PRESETS, videoEncodeArgs } from '../../tools/encoders.ts';
+import { BT709_FRAME_TAGS, SWS_FLAGS } from '../frame-filters.ts';
 import type { OutputSpec } from '../planner.ts';
 import { joinsByCopy } from '../segments.ts';
 
@@ -13,20 +13,30 @@ export type GpuState =
 export type PictureSizes = { maxWidth: number; maxHeight: number; minWidth: number; minHeight: number };
 
 export type GpuEncoder =
-	| { codec: 'h264' | 'hevc'; preset: number; cq: number; gop: number; bFrames?: number }
+	| { codec: 'h264' | 'hevc'; preset: number; cq: number; gop: number; bFrames?: number; bRef?: boolean }
 	| { ffmpeg: string[]; extension: string };
-
-const PRESET = { fast: 2, balanced: 4, best: 6 } as const;
 
 /** The encoder settings of an output: NVENC in the process with those `videoEncodeArgs` gives FFmpeg, or FFmpeg. */
 export function gpuEncoder(o: OutputSpec): GpuEncoder {
 	const enc = o.encoder!;
 	const gop = o.gop ?? Math.max(1, Math.round((2 * o.fps.num) / o.fps.den));
-	const noB = o.noBFrames ? { bFrames: 0 } : {};
+	const bFrames = o.noBFrames ? { bFrames: 0 } : { bFrames: 3, bRef: true };
 	if (enc.encoder === 'h264_nvenc')
-		return { codec: 'h264', preset: PRESET[o.speed], cq: Math.max(1, o.crf), gop, ...noB };
+		return {
+			codec: 'h264',
+			preset: NVENC_PRESETS.h264_nvenc[o.speed],
+			cq: Math.max(1, o.crf),
+			gop,
+			...bFrames,
+		};
 	if (enc.encoder === 'hevc_nvenc')
-		return { codec: 'hevc', preset: PRESET[o.speed], cq: Math.max(1, o.crf + 3), gop, ...noB };
+		return {
+			codec: 'hevc',
+			preset: NVENC_PRESETS.hevc_nvenc[o.speed],
+			cq: Math.max(1, o.crf + 3),
+			gop,
+			...(o.noBFrames ? { bFrames: 0 } : {}),
+		};
 	const args = videoEncodeArgs(enc, {
 		crf: o.crf,
 		speed: o.speed,
