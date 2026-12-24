@@ -1,7 +1,7 @@
 //! NVENC: NV12 pictures in GPU memory in, H.264/HEVC access units out in decode order. `Encoder` is the submitting
 //! side; a thread of its own waits for the bitstreams and hands them to a callback.
 use crate::color::OutputColor;
-use crate::cuda::{Buffer, Cuda, Stream};
+use crate::cuda::{Buffer, Cuda, Stream, host_to_dev};
 use crate::demux::Codec;
 use crate::dylib;
 use crate::error::{Error, Result};
@@ -57,7 +57,7 @@ pub struct Settings {
     /// Constant QP instead of the constant-quality rate control.
     pub qp: Option<u32>,
     /// Changes to the preset: spatial adaptive quantisation (strength 0 = off to 15), temporal, frames of look-ahead
-    /// (0 = off), and B-frames other pictures may refer to.
+    /// (0 = off), and B-frames other pictures may refer to. With look-ahead a file depends a little on the one before it.
     pub aq: Option<u32>,
     pub temporal_aq: Option<bool>,
     pub lookahead: Option<u32>,
@@ -126,6 +126,8 @@ struct Shared {
     ready: VecDeque<usize>,
     done: bool,
     error: Option<Error>,
+    /// Nobody wants the packets.
+    mute: bool,
 }
 
 struct Session {
@@ -155,6 +157,9 @@ pub struct Encoder {
     /// Pictures a picture may wait for in decode order (0 without B-frames).
     pub reorder: u32,
     submitted: u32,
+    /// What the session was made with, and the configuration it points to.
+    again: Box<NV_ENC_RECONFIGURE_PARAMS>,
+    _config: Box<NV_ENC_PRESET_CONFIG>,
     /// What the preset chose, for reports.
     pub about: String,
 }
@@ -278,7 +283,7 @@ impl Encoder {
             inputs: vec![],
             outputs: vec![],
             held: 0,
-            shared: Mutex::new(Shared { free_in: vec![], free_out: VecDeque::new(), pending: VecDeque::new(), ready: VecDeque::new(), done: false, error: None }),
+            shared: Mutex::new(Shared { free_in: vec![], free_out: VecDeque::new(), pending: VecDeque::new(), ready: VecDeque::new(), done: false, error: None, mute: false }),
             wake: Condvar::new(),
             stream,
             raw_stream: Box::new(null_mut()),
@@ -373,7 +378,11 @@ impl Encoder {
         }
         let reorder = u32::from(cfg.frameIntervalP > 1) * if cfg.frameIntervalP > 2 && codec_b_ref(cfg, codec) { 2 } else { 1 };
         let about = format!("lookahead {} ({}), gop P distance {}, b-ref {}, aq {}/{}", cfg.rcParams.enableLookahead(), cfg.rcParams.lookaheadDepth, cfg.frameIntervalP, codec_b_ref(cfg, codec), cfg.rcParams.enableAQ(), cfg.rcParams.enableTemporalAQ());
-        let mut init: Box<NV_ENC_INITIALIZE_PARAMS> = Box::new(zeroed());
+        let mut again: Box<NV_ENC_RECONFIGURE_PARAMS> = Box::default();
+        again.version = ver(1) | HIGH;
+        again.set_resetEncoder(1);
+        again.set_forceIDR(1);
+        let init = &mut again.reInitEncodeParams;
         init.version = ver(6) | HIGH;
         init.encodeGUID = guid;
         init.presetGUID = preset;
@@ -384,7 +393,7 @@ impl Encoder {
         init.enablePTD = 1;
         init.encodeConfig = cfg;
         init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
-        nv!(nv, enc, nvEncInitializeEncoder(&mut *init))?;
+        nv!(nv, enc, nvEncInitializeEncoder(init))?;
         *s.raw_stream = s.stream.raw;
         let p: NV_ENC_CUSTREAM_PTR = (&raw mut *s.raw_stream).cast();
         nv!(nv, enc, nvEncSetIOCudaStreams(p, p))?;
@@ -427,7 +436,17 @@ impl Encoder {
                 worker.wake.notify_all();
             }
         })?;
-        Ok(Self { s, thread: Some(thread), width, height, headers, reorder, submitted: 0, about })
+        let mut e = Self { s, thread: Some(thread), width, height, headers, reorder, submitted: 0, again, _config: pc, about };
+        // A session that was started again encodes H.264 a little differently from a new one, whatever it encoded before.
+        // One picture makes every file the first kind.
+        let (slot, ptr, pitch) = e.acquire()?;
+        let black = vec![0u8; row * height as usize * 3 / 2];
+        nv.cuda.copy(&host_to_dev(&black, ptr, pitch, row, height as usize * 3 / 2), None)?;
+        lock(&e.s.shared).mute = true;
+        e.submit(slot, 0, true)?;
+        e.restart()?;
+        lock(&e.s.shared).mute = false;
+        Ok(e)
     }
 
     /// A free input picture: the slot, its address and its pitch. Waits for the encoder when all are in use.
@@ -451,9 +470,12 @@ impl Encoder {
         &self.s.stream
     }
 
-    /// Encodes the picture written into `slot`. `ts` must be unique among the pictures in flight. `key`: nothing after it
-    /// refers to anything before it.
-    pub fn submit(&mut self, slot: usize, ts: u64, key: bool) -> Result<()> {
+    /// Encodes the picture written into `slot`. `ts` must be unique among the pictures in flight. `first`: it and what
+    /// follows become what an encoder that starts here would make of them.
+    pub fn submit(&mut self, slot: usize, ts: u64, first: bool) -> Result<()> {
+        if first && self.submitted > 0 {
+            self.restart()?;
+        }
         let s = &self.s;
         let out = {
             let mut sh = lock(&s.shared);
@@ -486,9 +508,6 @@ impl Encoder {
         pic.inputDuration = 1;
         pic.outputBitstream = s.outputs[out];
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
-        if key {
-            pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR as u32;
-        }
         // SAFETY: as in `nv!`; the status "need more input" is not an error.
         let r = match s.nv.f.nvEncEncodePicture { Some(f) => unsafe { f(s.enc, &mut *pic) }, None => 22 };
         if r != 0 && r != NV_ENC_ERR_NEED_MORE_INPUT as u32 {
@@ -518,21 +537,44 @@ impl Encoder {
         }
     }
 
-    /// Ends the stream and takes every packet: the driver crashes when a session with pictures in flight is destroyed.
-    fn stop(&mut self) -> Result<()> {
-        let Some(t) = self.thread.take() else { return Ok(()) };
+    /// Ends the stream and starts one that knows nothing of it.
+    fn restart(&mut self) -> Result<()> {
+        self.end_stream()?;
+        // With pictures in flight the result would be another one each time.
+        self.idle()?;
+        nv!(&self.s.nv, self.s.enc, nvEncReconfigureEncoder(&mut *self.again))?;
+        self.submitted = 0;
+        Ok(())
+    }
+
+    /// Has everything encoded that the engine holds back.
+    fn end_stream(&self) -> Result<()> {
         let mut pic: Box<NV_ENC_PIC_PARAMS> = Box::new(zeroed());
         pic.version = ver(6) | HIGH;
         pic.encodePicFlags = NV_ENC_PIC_FLAG_EOS as u32;
-        let r = if self.submitted > 0 { nv!(&self.s.nv, self.s.enc, nvEncEncodePicture(&mut *pic)) } else { Ok(()) };
-        {
-            let mut sh = lock(&self.s.shared);
-            if r.is_ok() {
-                let Shared { pending, ready, .. } = &mut *sh;
-                ready.append(pending);
-            }
-            sh.done = true;
+        nv!(&self.s.nv, self.s.enc, nvEncEncodePicture(&mut *pic))?;
+        let mut sh = lock(&self.s.shared);
+        let Shared { pending, ready, .. } = &mut *sh;
+        ready.append(pending);
+        drop(sh);
+        self.s.wake.notify_all();
+        Ok(())
+    }
+
+    /// Waits until every packet was taken.
+    fn idle(&self) -> Result<()> {
+        let mut sh = lock(&self.s.shared);
+        while sh.error.is_none() && sh.free_out.len() < self.s.outputs.len() {
+            sh = self.s.wake.wait(sh).unwrap_or_else(PoisonError::into_inner);
         }
+        sh.error.clone().map_or(Ok(()), Err)
+    }
+
+    /// Ends the stream and takes every packet: the driver crashes when a session with pictures in flight is destroyed.
+    fn stop(&mut self) -> Result<()> {
+        let Some(t) = self.thread.take() else { return Ok(()) };
+        let r = if self.submitted > 0 { self.end_stream() } else { Ok(()) };
+        lock(&self.s.shared).done = true;
         self.s.wake.notify_all();
         let _ = t.join();
         r
@@ -580,7 +622,11 @@ impl Session {
             // SAFETY: the driver's buffer is valid until unlocked.
             let data = unsafe { std::slice::from_raw_parts(l.bitstreamBufferPtr.cast::<u8>(), l.bitstreamSizeInBytes as usize) };
             // After an error the rest is only taken out of the encoder.
-            let r = if lock(&self.shared).error.is_none() { on_packet(Packet { data, ts: l.outputTimeStamp, key: l.pictureType == NV_ENC_PIC_TYPE_IDR }) } else { Ok(()) };
+            let wanted = {
+                let sh = lock(&self.shared);
+                sh.error.is_none() && !sh.mute
+            };
+            let r = if wanted { on_packet(Packet { data, ts: l.outputTimeStamp, key: l.pictureType == NV_ENC_PIC_TYPE_IDR }) } else { Ok(()) };
             nv!(&self.nv, self.enc, nvEncUnlockBitstream(l.outputBitstream))?;
             // The picture of this packet is encoded: its input can be reused (others may still be waiting as B-frames).
             let mut freed = None;

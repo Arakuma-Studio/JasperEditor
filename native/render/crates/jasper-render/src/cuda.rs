@@ -278,6 +278,11 @@ pub fn host_to_array(src: &[u8], dst: CUarray, width: usize, rows: usize) -> CUD
     assert!(src.len() >= width * rows);
     CUDA_MEMCPY2D { srcMemoryType: 1, srcHost: src.as_ptr().cast(), srcPitch: width, dstMemoryType: ARRAY, dstArray: dst, WidthInBytes: width, Height: rows, ..Default::default() }
 }
+/// Main memory with tight rows to a device buffer.
+pub fn host_to_dev(src: &[u8], dst: CUdeviceptr, dst_pitch: usize, width: usize, rows: usize) -> CUDA_MEMCPY2D {
+    assert!(src.len() >= width * rows);
+    CUDA_MEMCPY2D { srcMemoryType: 1, srcHost: src.as_ptr().cast(), srcPitch: width, dstMemoryType: DEVICE, dstDevice: dst, dstPitch: dst_pitch, WidthInBytes: width, Height: rows, ..Default::default() }
+}
 /// Mapped texture to a device buffer.
 pub fn array_to_dev(src: CUarray, dst: CUdeviceptr, dst_pitch: usize, width: usize, rows: usize) -> CUDA_MEMCPY2D {
     CUDA_MEMCPY2D { srcMemoryType: ARRAY, srcArray: src, dstMemoryType: DEVICE, dstDevice: dst, dstPitch: dst_pitch, WidthInBytes: width, Height: rows, ..Default::default() }
