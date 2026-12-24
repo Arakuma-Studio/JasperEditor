@@ -388,6 +388,8 @@ describe.runIf(CHROME)('Advanced 3D as a frame program', { timeout: 300_000 }, (
 		const range = plan(doc);
 		expect(range.frames[0]!.unsupported).toEqual([]);
 		expect(range.header.version).toBe(DRAW_LIST_VERSION);
+		// Without it Mesa hashes and importance-samples with 16-bit ints.
+		for (const p of range.tables.programs) expect(p.fragment).toContain('precision highp int;');
 		const card = doc.videoTracks[0]!.clips[0]!.source as { mediaId: string };
 		const got = await draw(range, (id) =>
 			id === card.mediaId || id === 'env' ? goldenCard() : goldenTile(),
@@ -406,17 +408,7 @@ describe.runIf(CHROME)('Advanced 3D as a frame program', { timeout: 300_000 }, (
 		};
 		const px = await page.evaluate((r) => referenceAdvanced(r), reference);
 		const want = { ...got, data: new Uint8Array(Buffer.from(px, 'base64')) };
-		if (process.env.THREE_D_DEBUG) await dump(_, got, want);
 		const d = diffImages(got, want);
 		expect(d.psnr, formatDiff(d)).toBeGreaterThan(c.psnr);
 	});
 });
-
-async function dump(name: string, got: Rgba8, want: Rgba8): Promise<void> {
-	const { encodePng } = await import('@jasper/testkit/png');
-	const { writeFileSync } = await import('node:fs');
-	const both = rgba8(got.width, got.height * 2);
-	both.data.set(got.data);
-	both.data.set(want.data, got.data.length);
-	writeFileSync(`/tmp/ns/3d-${name.replace(/\W+/g, '-').slice(0, 24)}.png`, encodePng(both));
-}
