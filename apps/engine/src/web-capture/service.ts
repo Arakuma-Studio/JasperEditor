@@ -217,6 +217,8 @@ export class WebCaptureService {
 		const stop = new AbortController();
 		const signal = o.signal ? AbortSignal.any([o.signal, stop.signal]) : stop.signal;
 		const frames = new ArrivingFrames();
+		// (one listener for all frames: a race with the signal for each would keep their pixels as long as the job)
+		signal.addEventListener('abort', () => frames.end(cancelled()), { once: true });
 		let captured = 0;
 		let encoded = 0;
 		const report = () => o.onProgress?.(captured, encoded, total);
@@ -279,7 +281,8 @@ export class WebCaptureService {
 		try {
 			await Promise.all(
 				parts.map(async ({ start, count, sink }) => {
-					for await (const frame of this.read(frames, start, count, { width, height }, o.signal)) {
+					for await (const frame of this.read(frames, start, count, { width, height })) {
+						if (o.signal.aborted) throw cancelled();
 						await sink.write(frame);
 						o.onFrame();
 					}
@@ -310,7 +313,6 @@ export class WebCaptureService {
 		start: number,
 		count: number,
 		{ width, height }: { width: number; height: number },
-		signal: AbortSignal,
 	): AsyncGenerator<Uint8Array> {
 		/** The last pictures, by digest. */
 		const pictures = new Map<string, Promise<Uint8Array>>();
@@ -332,9 +334,7 @@ export class WebCaptureService {
 				p.catch(() => undefined);
 				ahead.push(p);
 			}
-			const frame = await Promise.race([ahead.shift()!, aborted(signal)]);
-			if (!frame) throw cancelled();
-			yield frame;
+			yield await ahead.shift()!;
 		}
 	}
 
