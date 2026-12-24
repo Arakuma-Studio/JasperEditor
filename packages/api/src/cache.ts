@@ -43,6 +43,8 @@ export const CacheSettingsSchema = z.object({
 	/** Unused entries older than this are removed; null = never. Kinds may override it (`kinds`). */
 	maxAgeDays: z.number().positive().max(3650).nullable().default(30),
 	kinds: z.partialRecord(CacheKindSchema, CacheKindLimitsSchema).default({}),
+	/** Renders an export or the preview will want are made while the editor is open and nobody waits for anything. */
+	idleRendering: z.boolean().default(true),
 	/**
 	 * Engine logs and the job journal (S04:CA-020; not caches): log files older than `maxAgeDays` go, then the oldest
 	 * while the folder exceeds `maxBytes`. null = no limit.

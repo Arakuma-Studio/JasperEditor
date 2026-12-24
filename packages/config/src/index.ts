@@ -31,6 +31,8 @@ export const ENV = {
 	BROWSER_EXECUTABLE: 'JASPER_BROWSER_EXECUTABLE',
 	/** chrome-headless-shell of the web capture (default: `<appdir>/browsers`, then Remotion's download). */
 	CAPTURE_BROWSER: 'JASPER_CAPTURE_BROWSER',
+	/** `0` = the engine makes nothing in advance while the editor is idle (docs/wp-notes/idle-work.md). */
+	IDLE_RENDER: 'JASPER_IDLE_RENDER',
 	DESKTOP_DEV_URL: 'JASPER_DESKTOP_DEV_URL',
 	/** Dev only: the Vite port whose Host/Origin the dev engine accepts (default DEV_WEB_PORT). */
 	DEV_WEB_PORT: 'JASPER_DEV_WEB_PORT',
