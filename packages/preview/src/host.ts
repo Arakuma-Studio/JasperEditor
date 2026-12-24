@@ -1,5 +1,6 @@
 // The page's end of the preview engine: its canvas and worker, watched. A worker that stops answering or loses the
-// graphics driver is replaced once; after that the page's own layers take over until the project is opened again.
+// graphics driver is replaced; when the new one does not last either, the page's own layers take over until the project is
+// opened again.
 import type { VideoFacts } from '@jasper/frame-program';
 import type { RenderSnapshot } from '@jasper/project';
 import { SnapshotSender } from './delta.ts';
@@ -50,9 +51,11 @@ export type PreviewEngineOptions = {
 
 const PING_MS = 1000;
 /** Silence after which a worker is given up. Slow software drawing answers between frames. */
-const SILENCE_MS = 6000;
+const SILENCE_MS = 10_000;
 const CACHE_BYTES = 640 * 1024 * 1024;
 const RESTARTS = 1;
+/** A worker that ran this long was well: what stopped it (a machine with too much to do) does not count. */
+const STEADY_MS = 60_000;
 const NONE: Record<string, string> = {};
 
 export class PreviewEngine {
@@ -77,6 +80,7 @@ export class PreviewEngine {
 	private heard = 0;
 	private timer: ReturnType<typeof setInterval> | null = null;
 	private restarts = 0;
+	private started = 0;
 	/** The last frame that is really on the canvas. */
 	shown: { frame: number; exact: boolean } | null = null;
 	stats: PreviewStats | null = null;
@@ -133,7 +137,7 @@ export class PreviewEngine {
 			this.fail(String((e as Error)?.message ?? e));
 			return;
 		}
-		this.heard = performance.now();
+		this.heard = this.started = performance.now();
 		this.timer = setInterval(() => this.watch(), PING_MS);
 		if (this.current) this.setDoc(this.current);
 		if (this.transport) this.send(this.transport);
@@ -211,6 +215,7 @@ export class PreviewEngine {
 		this.o.log?.(`preview: ${reason}`);
 		const ran = this.state.status === 'running';
 		this.stop();
+		if (performance.now() - this.started > STEADY_MS) this.restarts = 0;
 		if (!ran || this.restarts >= RESTARTS) {
 			this.fail(reason);
 			return;

@@ -15,7 +15,9 @@ import { PictureClock } from '../src/clock.ts';
 import { choose } from '../src/decode/frames.ts';
 import { SnapshotReceiver, SnapshotSender } from '../src/delta.ts';
 import type { Executor } from '../src/gl/executor.ts';
+import { PreviewEngine } from '../src/host.ts';
 import { Pages } from '../src/pages.ts';
+import type { FromWorker, ToWorker } from '../src/protocol.ts';
 import { Refusals } from '../src/refusals.ts';
 import { patient } from '../src/shelf.ts';
 
@@ -232,4 +234,39 @@ it('a request waits for an engine that restarts instead of giving the picture up
 	expect(waits).toEqual([500, 1000, 2000]);
 	const missing = async () => Response.json({ error: { code: 'BINARY_MISSING' } }, { status: 503 });
 	expect((await patient(missing)('/x')).status).toBe(503);
+});
+
+it('a worker that is lost is replaced, unless the one before it was lost just now', () => {
+	vi.useFakeTimers();
+	const canvas = { transferControlToOffscreen: () => ({}) };
+	vi.stubGlobal('document', { createElement: () => canvas, visibilityState: 'visible' });
+	const workers: Worker[] = [];
+	const worker = () => {
+		const w = {
+			terminate() {},
+			postMessage: (m: ToWorker) => m.type === 'ping' && tell(w, { type: 'pong', id: m.id }),
+		} as unknown as Worker;
+		workers.push(w);
+		return w;
+	};
+	const tell = (w: Worker, data: FromWorker) => w.onmessage?.({ data } as MessageEvent);
+	const runAndLose = (ms: number) => {
+		const w = workers.at(-1)!;
+		tell(w, { type: 'shown', frame: 0, exact: true });
+		vi.advanceTimersByTime(ms);
+		tell(w, { type: 'unavailable', reason: 'the graphics driver was reset' });
+		return engine.getState().status;
+	};
+	const engine = new PreviewEngine({ worker, origin: 'http://x' });
+	try {
+		expect([runAndLose(5000), runAndLose(120_000), runAndLose(5000)]).toEqual([
+			'starting',
+			'starting',
+			'failed',
+		]);
+	} finally {
+		engine.dispose();
+		vi.unstubAllGlobals();
+		vi.useRealTimers();
+	}
 });

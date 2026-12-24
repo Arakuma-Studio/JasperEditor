@@ -14,7 +14,7 @@ refused stretches ◀───────────────────�
 
 | File | Does |
 |---|---|
-| `host.ts` | the page's end: canvas, worker, heartbeat, one restart, then `failed` and the Player draws everything |
+| `host.ts` | the page's end: canvas, worker, heartbeat; a lost worker is replaced, lost again within a minute it is `failed` and the Player draws everything |
 | `delta.ts` | sends only the clips an edit made anew |
 | `player.ts` | plans, wants, shows; reading of pixels; extra views |
 | `clock.ts` | the frame due now, from the Player's uneven reports |
