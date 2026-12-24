@@ -20,6 +20,8 @@ export function runPlan(
 	textures: Readonly<Record<string, Texture | null>>,
 	opts: {
 		samples?: Samples | null;
+		/** Whose tables these are: their keys are unique within it. */
+		owner?: string;
 		/** Of the last pass: the pixels somebody looks at, what lies under it, another size. */
 		region?: Rect;
 		base?: ResourceRef;
@@ -54,7 +56,7 @@ export function runPlan(
 		for (const u of list)
 			if (u.type === 'texels')
 				to[u.name] = {
-					ref: emit.data(`${label}:${u.name}:${u.key}`, u.data ?? new Float32Array(4)),
+					ref: emit.data(`${opts.owner ?? ''}:${label}:${u.name}:${u.key}`, u.data ?? new Float32Array(4)),
 					filter: 'nearest',
 				};
 	};

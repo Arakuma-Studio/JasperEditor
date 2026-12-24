@@ -1,11 +1,17 @@
 // Where a mapped rectangle lands: what a pass must shade and what a layer covers.
-import { invertMat3, type Mat3 } from '@jasper/project';
+import { invertMat3, type Mat3, multiplyMat3 } from '@jasper/project';
 import type { Rect, Size } from './emit.ts';
 
 /** A row-major projective map. */
 export type Map3 = readonly number[];
 
 export const IDENTITY: Map3 = [1, 0, 0, 0, 1, 0, 0, 0, 1];
+
+/** `a` after `b`. */
+export const product = (a: Map3, b: Map3): Map3 =>
+	a === IDENTITY ? b : b === IDENTITY ? a : multiplyMat3(a as Mat3, b as Mat3);
+
+export const inverse = (m: Map3): Map3 | null => invertMat3(m.slice(0, 9) as unknown as Mat3);
 
 const CORNERS = [
 	[0, 0],
@@ -14,8 +20,11 @@ const CORNERS = [
 	[0, 1],
 ] as const;
 
+/** x0, y0, x1, y1. */
+export type Bounds = readonly [number, number, number, number];
+
 /** Bounds of the image of `r` (null: part of it lies behind the viewer, anything may be covered). */
-function mappedBounds(m: Map3, r: Rect): [number, number, number, number] | null {
+export function mappedBounds(m: Map3, r: Rect): Bounds | null {
 	let x0 = Number.POSITIVE_INFINITY;
 	let y0 = Number.POSITIVE_INFINITY;
 	let x1 = Number.NEGATIVE_INFINITY;
@@ -50,10 +59,12 @@ export function touched(m: Map3, r: Rect, size: Size, grow: number): Rect | null
 	return b ? pixelRect(b, size, grow) : [0, 0, size.width, size.height];
 }
 
-/** The same for the inverse of `m`. */
-export function touchedInverse(m: Map3, r: Rect, size: Size, grow: number): Rect | null {
-	const inv = invertMat3(m.slice(0, 9) as unknown as Mat3);
-	return inv ? touched(inv, r, size, grow) : [0, 0, size.width, size.height];
+export function intersect(a: Rect, b: Rect): Rect | null {
+	const x0 = Math.max(a[0], b[0]);
+	const y0 = Math.max(a[1], b[1]);
+	const x1 = Math.min(a[0] + a[2], b[0] + b[2]);
+	const y1 = Math.min(a[1] + a[3], b[1] + b[3]);
+	return x1 > x0 && y1 > y0 ? [x0, y0, x1 - x0, y1 - y0] : null;
 }
 
 /** `m` maps the whole of `inner` into `outer`. */
@@ -67,12 +78,6 @@ export function mapsInside(m: Map3, inner: Rect, outer: Rect): boolean {
 		b[2] <= outer[0] + outer[2] + e &&
 		b[3] <= outer[1] + outer[3] + e
 	);
-}
-
-/** `m` followed by a scale of its result. */
-export function scaled(m: Map3, sx: number, sy: number): Map3 {
-	if (sx === 1 && sy === 1) return m;
-	return [m[0]! * sx, m[1]! * sx, m[2]! * sx, m[3]! * sy, m[4]! * sy, m[5]! * sy, m[6]!, m[7]!, m[8]!];
 }
 
 /** GLSL's column-major order. */

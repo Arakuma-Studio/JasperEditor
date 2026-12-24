@@ -240,7 +240,7 @@ function between(
 	const { emit } = scene.env;
 	const sizes = retimeSizes(m, false);
 	const size = { width: sizes.decode.w, height: sizes.decode.h };
-	const label = `${clip.clipId}/${mode}`;
+	const label = mode;
 	const { w: aw, h: ah } = sizes.analysis;
 	// Too small a picture has no motion to find: the CPU reference gives a zero field, which is a blend.
 	const blend = mode === 'frame-blending' || aw < FLOW_BLOCK || ah < FLOW_BLOCK;

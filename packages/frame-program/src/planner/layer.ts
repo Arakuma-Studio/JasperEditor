@@ -5,8 +5,6 @@ import {
 	defaultEffectRegistry,
 	fadeFactor,
 	layerMapOf,
-	type Mat3,
-	multiplyMat3,
 	type RenderVisualClip,
 	type ResolvedEffect,
 	type ResolvedLayerProps,
@@ -17,11 +15,10 @@ import {
 import { EMPTY, type ResourceRef } from '../contract.ts';
 import { fxRemapFrame } from '../fx/time.ts';
 import { pictureLocalFrame } from '../layers/timing.ts';
-import { INGEST_FS } from '../shaders/layer.ts';
 import { type ChainFrame, type ChainPlan, EffectChain, type SideTransition } from './chain.ts';
 import type { Rect, Size } from './emit.ts';
-import { type Map3, mapsInside, touched } from './geometry.ts';
-import { uniform } from './plan-passes.ts';
+import { type Map3, mappedBounds, mapsInside, product, touched } from './geometry.ts';
+import { type Placed, placedIn, settle, shrinks } from './placed.ts';
 import {
 	type ClipSource,
 	clipSource,
@@ -40,6 +37,8 @@ export type LayerPicture = Size & {
 	canvasToComp: Map3;
 	opacity: number;
 	opaque: boolean;
+	/** The pixels of the picture that may show something; absent = all of them. */
+	ink?: Rect;
 	/** Minified more than twice: sample its mipmaps. */
 	mips?: boolean;
 };
@@ -129,51 +128,48 @@ export class LayerPlanner {
 		const plan = effects.length || props.masks.length ? this.chain.plan(f, effects, props.masks) : null;
 		if (!plan) {
 			const src = this.source.at(shown);
-			return src && this.place(this.graded(src, props), layerToComp, opacity);
+			const inv = sideCompToCanvas(layerToComp, { padding: { left: 0, top: 0 }, pxScale: 1 });
+			if (!src || !inv) return null;
+			const { ref, size, rect, opaque } = this.graded(src, props);
+			return this.placed(placedIn(ref, size, rect, opaque), inv, layerToComp, opacity);
 		}
 		const L = plan.layout;
 		const compToCanvas = sideCompToCanvas(layerToComp, L);
 		if (!compToCanvas) return null;
 		const s = L.pxScale;
-		const canvasToComp = multiplyMat3(layerToComp.slice(0, 9) as unknown as Mat3, [
-			1 / s,
-			0,
-			-L.padding.left,
-			0,
-			1 / s,
-			-L.padding.top,
-			0,
-			0,
-			1,
-		]);
+		const canvasToComp = product(layerToComp, [1 / s, 0, -L.padding.left, 0, 1 / s, -L.padding.top, 0, 0, 1]);
 		const size = { width: L.width, height: L.height };
 		const full = { width: settings.width, height: settings.height };
 		// What of the canvas the frame shows, with the neighbours a filter reads.
 		const visible = touched(compToCanvas, [0, 0, full.width, full.height], size, 2);
 		if (!visible || !touched(canvasToComp, [0, 0, size.width, size.height], full, 1)) return null;
-		const mips = shrinks(canvasToComp, scale);
-		const wanted = mips || clip.threeD ? undefined : visible;
+		const all = !!clip.threeD;
 		const src = this.source.at(shown);
 		if (!src) return null;
-		const region = EffectChain.inputRegion(plan, wanted);
-		const out = this.chain.run(f, plan, this.ingest(src, plan, region), wanted, (at) => {
+		const view = {
+			region: all || shrinks(canvasToComp, scale) ? undefined : visible,
+			area: all ? null : mappedBounds(compToCanvas, [0, 0, full.width, full.height]),
+		};
+		const out = this.chain.run(f, plan, inCanvas(src, plan), view, (at) => {
 			const p = this.source.at(pictureLocalFrame(clip, at, settings.fps));
-			return p ? this.ingest(p, plan, undefined, true).ref : EMPTY;
+			return p ? settle(emit, 'picture', inCanvas(p, plan), size).ref : EMPTY;
 		});
+		return this.placed(out, compToCanvas, canvasToComp, opacity);
+	}
+
+	private placed(p: Placed, compToCanvas: Map3, canvasToComp: Map3, opacity: number): LayerPicture | null {
+		if (p.ref === EMPTY || p.opacity <= 0) return null;
+		const back = product(canvasToComp, p.inv);
 		return {
-			...size,
-			ref: out.ref,
-			compToCanvas,
-			canvasToComp,
-			opacity,
-			opaque:
-				src.opaque &&
-				this.plain &&
-				!L.padding.left &&
-				!L.padding.top &&
-				!L.padding.right &&
-				!L.padding.bottom,
-			...(mips ? { mips } : {}),
+			ref: p.ref,
+			width: p.width,
+			height: p.height,
+			compToCanvas: product(p.map, compToCanvas),
+			canvasToComp: back,
+			opacity: opacity * p.opacity,
+			opaque: p.opaque,
+			...(p.ink ? { ink: p.ink } : {}),
+			...(shrinks(back, this.scene.env.scale) ? { mips: true } : {}),
 		};
 	}
 
@@ -201,91 +197,11 @@ export class LayerPlanner {
 		applyLut(lut, c);
 		return { ...src, ref: solid(this.scene, [c[0], c[1], c[2], color[3]]) };
 	}
-
-	/** A source without effects, placed as it is. */
-	private place(src: SourcePicture, layerToComp: Mat3, opacity: number): LayerPicture | null {
-		const [x, y, w, h] = src.rect;
-		// One colour has no texels to place: its picture is as large as the layer.
-		const { width, height } =
-			src.size.width === 1 && src.size.height === 1 ? { width: w, height: h } : src.size;
-		const sx = width / w;
-		const sy = height / h;
-		const inv = sideCompToCanvas(layerToComp, { padding: { left: 0, top: 0 }, pxScale: 1 });
-		if (!inv) return null;
-		const compToCanvas = multiplyMat3([sx, 0, -x * sx, 0, sy, -y * sy, 0, 0, 1], inv as unknown as Mat3);
-		const canvasToComp = multiplyMat3(layerToComp.slice(0, 9) as unknown as Mat3, [
-			1 / sx,
-			0,
-			x,
-			0,
-			1 / sy,
-			y,
-			0,
-			0,
-			1,
-		]);
-		return {
-			ref: src.ref,
-			width,
-			height,
-			compToCanvas,
-			canvasToComp,
-			opacity,
-			opaque: src.opaque,
-			...(shrinks(canvasToComp, this.scene.env.scale) ? { mips: true } : {}),
-		};
-	}
-
-	/** The source in the canvas of the chain; itself when their pixels are the same. */
-	private ingest(
-		src: SourcePicture,
-		{ layout: L }: ChainPlan,
-		region: Rect | undefined,
-		copy = false,
-	): { ref: ResourceRef; mips?: boolean } {
-		const k = L.pxScale;
-		const [x, y, w, h] = src.rect;
-		const rect: Rect = [L.box.x + x * k, L.box.y + y * k, w * k, h * k];
-		const { width, height } = src.size;
-		if (
-			!copy &&
-			rect[0] === 0 &&
-			rect[1] === 0 &&
-			rect[2] === L.width &&
-			rect[3] === L.height &&
-			((width === L.width && height === L.height) || (width === 1 && height === 1))
-		)
-			return { ref: src.ref };
-		const size = { width: L.width, height: L.height };
-		const own = touched([1, 0, 0, 0, 1, 0, 0, 0, 1], rect, size, 0);
-		const r = own && region ? intersect(own, region) : own;
-		if (!r) return { ref: EMPTY };
-		const mips = width > 2 * rect[2] || height > 2 * rect[3];
-		return {
-			ref: this.scene.env.emit.pass({
-				label: `${this.clip.clipId}/picture`,
-				fragment: INGEST_FS,
-				size,
-				region: r,
-				inputs: { u_in: { ref: src.ref, ...(mips ? { mips } : {}) } },
-				uniforms: [[uniform('u_size', size.width, size.height), uniform('u_rect', ...rect)]],
-			}),
-		};
-	}
 }
 
-export function intersect(a: Rect, b: Rect): Rect | null {
-	const x0 = Math.max(a[0], b[0]);
-	const y0 = Math.max(a[1], b[1]);
-	const x1 = Math.min(a[0] + a[2], b[0] + b[2]);
-	const y1 = Math.min(a[1] + a[3], b[1] + b[3]);
-	return x1 > x0 && y1 > y0 ? [x0, y0, x1 - x0, y1 - y0] : null;
-}
-
-/** The map (picture px → sequence px) shows the picture at less than half its pixels. */
-function shrinks(m: Map3, scale: number): boolean {
-	const w = Math.abs(m[8]!) || 1;
-	const x = Math.hypot(m[0]!, m[3]!);
-	const y = Math.hypot(m[1]!, m[4]!);
-	return (Math.min(x, y) * scale) / w < 0.5;
+/** The source in the canvas of the chain. */
+function inCanvas(src: SourcePicture, { layout: L }: ChainPlan): Placed {
+	const k = L.pxScale;
+	const [x, y, w, h] = src.rect;
+	return placedIn(src.ref, src.size, [L.box.x + x * k, L.box.y + y * k, w * k, h * k], src.opaque);
 }

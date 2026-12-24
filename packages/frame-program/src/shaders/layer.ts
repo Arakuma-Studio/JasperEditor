@@ -1,4 +1,4 @@
-// The planner's own programs: placing a picture, cutting, flipping and mixing layers. Coordinates are target pixels from
+// The planner's own programs: placing a picture, cutting and mixing layers. Coordinates are target pixels from
 // the top-left corner; every picture is premultiplied.
 const PRE = `#version 300 es
 precision highp float;
@@ -52,17 +52,6 @@ void main() {
   vec2 p = v_uv * u_size;
   vec2 a = clamp(p - u_edges.xy + 0.5, 0.0, 1.0) * clamp(u_edges.zw - p + 0.5, 0.0, 1.0);
   fragColor = texture(u_in, v_uv) * (a.x * a.y);
-}
-`;
-
-/** Mirrors the layer box (`u_rect`) horizontally and / or vertically. */
-export const FLIP_FS = `${PRE}uniform sampler2D u_in;
-uniform vec2 u_size;
-uniform vec4 u_rect;
-uniform vec2 u_flip;
-void main() {
-  vec2 p = v_uv * u_size;
-  fragColor = texture(u_in, mix(p, 2.0 * u_rect.xy + u_rect.zw - p, u_flip) / u_size);
 }
 `;
 

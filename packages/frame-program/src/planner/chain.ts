@@ -57,11 +57,21 @@ import {
 	planLayerFx,
 } from '../fx/plan.ts';
 import { fxClipInfoOf } from '../fx/time.ts';
-import { CROP_FS, FLIP_FS } from '../shaders/layer.ts';
+import { CROP_FS } from '../shaders/layer.ts';
 import { PREMULTIPLIED_LUT_FS } from '../shaders/lut.ts';
-import type { Input, Rect } from './emit.ts';
+import type { Input, Rect, Size } from './emit.ts';
+import {
+	type Bounds,
+	intersect,
+	type Map3,
+	mappedBounds,
+	mapsInside,
+	pixelRect,
+	touched,
+} from './geometry.ts';
 import { VideoFile, videoSourceDef } from './media.ts';
 import type { PlanEnv } from './options.ts';
+import { blurredArea, inkOf, type Move, moved, moveOf, type Placed, settle } from './placed.ts';
 import { runPlan, type Texture, uniform } from './plan-passes.ts';
 
 /** Lattice of the LUTs of colour runs and LUT params. */
@@ -224,115 +234,145 @@ export class EffectChain {
 	}
 
 	/**
-	 * Runs the steps on `input`, a picture of the canvas. `visible`: the canvas pixels of the result somebody looks at.
-	 * `ingest(local)` = the layer's picture at another clip-local frame, in this canvas.
+	 * Runs the steps on `start`, a picture somewhere in the canvas. The result may still be waiting to be drawn, moved
+	 * and faded. `ingest(local)` = the layer's picture at another clip-local frame, in this canvas.
 	 */
 	run(
 		f: ChainFrame,
 		{ plan, layout, still }: ChainPlan,
-		input: Input,
-		visible: Rect | undefined,
+		start: Placed,
+		view: View,
 		ingest: ((local: number) => ResourceRef) | null,
-	): Input {
+	): Placed {
 		const { emit } = this.scene.env;
 		const { clip } = this;
 		for (const fx of plan.cssEffects) emit.refuse(clip.clipId, fx.effectId, 'has no shader');
 		const size = { width: layout.width, height: layout.height };
-		const need = neededRegions(plan.steps, visible).steps;
+		const { box, pxScale } = layout;
+		const steps = plan.steps.map((s) => this.ready(f, s, layout, still));
+		const { need, input } = neededRegions(steps, view, size);
 		const u_size = uniform('u_size', size.width, size.height);
-		const builtins = fxBuiltinUniforms({
-			canvas: size,
-			box: layout.box,
-			pxScale: layout.pxScale,
-			frame: f.local,
-			fps: this.scene.fps,
-			duration: clip.duration,
-			transition: f.transition,
-			layerToComp: f.layerToComp,
-			compSize: this.scene.doc.settings,
-		});
+		let builtins: FxUniform[] | null = null;
 		const time = this.timed ? this.stackTime(f) : null;
-		let cur = input;
+		let cur = start;
 		let unit: Input | null = null;
 		plan.steps.forEach((s, i) => {
-			const region = need[i];
-			const label = `${clip.clipId}/${s.kind === 'mask' ? 'masks' : s.kind === 'lut' ? s.effects[0]!.id : s.fx.id}`;
-			const from = cur;
-			const simple = (fragment: string, uniforms: FxUniform[], more: Record<string, Input> = {}) => {
-				cur = {
-					ref: emit.pass({
-						label: `${label}#0`,
-						fragment,
-						size,
-						inputs: { u_in: from, ...more },
-						uniforms: [[u_size, ...uniforms]],
-						...(region ? { region } : {}),
-					}),
-				};
+			const { move, gp } = steps[i]!;
+			if (move) {
+				const next = moved(cur, move.m, move.back, move.opacity);
+				// The canvas ends where nothing is or nobody looks.
+				const free =
+					need[i]!.inside || mapsInside(next.inv, inkOf(next), [-0.5, -0.5, size.width + 1, size.height + 1]);
+				cur = free ? next : settle(emit, 'picture', next, size, need[i]!.region);
+				return;
+			}
+			cur = settle(emit, 'picture', cur, size, i ? need[i - 1]!.region : input);
+			if (cur.ref === EMPTY && s.kind !== 'gpu') return;
+			const ink = inkOf(cur);
+			const region = need[i]!.region;
+			const from: Input = { ref: cur.ref };
+			const done = (ref: ResourceRef, o: { ink?: Rect; opaque?: boolean } = {}) => {
+				const { ink: _, ...rest } = cur;
+				cur = { ...rest, ref, opaque: !!o.opaque, ...(o.ink ? { ink: o.ink } : {}) };
+			};
+			const simple = (
+				label: string,
+				fragment: string,
+				uniforms: FxUniform[],
+				o: { area?: Rect; opaque?: boolean; more?: Record<string, Input> } = {},
+			) => {
+				const area = o.area ? intersect(ink, o.area) : ink;
+				const r = area && (region ? intersect(area, region) : area);
+				if (!area || !r) return done(EMPTY, { ink: [0, 0, 0, 0] });
+				const ref = emit.pass({
+					label,
+					fragment,
+					size,
+					inputs: { u_in: from, ...o.more },
+					uniforms: [[u_size, ...uniforms]],
+					region: r,
+				});
+				done(ref, { ink: area, opaque: !!o.opaque });
 			};
 			if (s.kind === 'mask') {
-				cur = this.maskPass(label, s.masks, layout, cur, null, region);
+				done(this.maskPass(s.masks, layout, from, null, region ? (intersect(ink, region) ?? ink) : ink), {
+					ink,
+				});
 				return;
 			}
 			const masked = s.masks?.length ? s.masks : null;
 			if (masked) unit ??= from;
-			if (s.kind === 'gpu')
-				cur = {
-					ref: this.shader(
-						f,
-						s,
-						layout,
-						still,
-						builtins,
-						time?.get(s.fx.id),
-						cur,
-						masked ? undefined : region,
-						ingest,
-					),
-				};
-			else if (s.kind === 'lut') {
+			if (s.kind === 'gpu' && gp) {
+				const area = masked ? null : blurredArea(s.fx.effectId, gp, cur, box, pxScale, size);
+				const r = area && region ? intersect(area, region) : (area ?? (masked ? undefined : region));
+				if (area && (!r || !(r[2] > 0))) {
+					done(EMPTY, { ink: [0, 0, 0, 0] });
+					return;
+				}
+				builtins ??= fxBuiltinUniforms({
+					canvas: size,
+					box,
+					pxScale,
+					frame: f.local,
+					fps: this.scene.fps,
+					duration: clip.duration,
+					transition: f.transition,
+					layerToComp: f.layerToComp,
+					compSize: this.scene.doc.settings,
+				});
+				const ref = this.shader(f, s, gp, builtins, time?.get(s.fx.id), from, r ?? undefined, ingest);
+				done(ref, area ? { ink: area } : {});
+			} else if (s.kind === 'lut') {
 				const lut = this.runLut(s.effects);
 				if (lut)
 					simple(
+						'colour',
 						PREMULTIPLIED_LUT_FS,
 						[
 							uniform('u_size', LUT_SIZE),
 							uniform('u_dmin', ...lut.domainMin),
 							uniform('u_dmax', ...lut.domainMax),
 						],
-						{ u_src: from, u_lut: { ref: lut.ref, filter: 'nearest' } },
+						{ opaque: cur.opaque, more: { u_src: from, u_lut: { ref: lut.ref, filter: 'nearest' } } },
 					);
 			} else if (s.kind === 'crop') {
 				const [l, t, r, b] = s.insets;
-				const { x, y, w, h } = layout.box;
-				simple(CROP_FS, [uniform('u_edges', x + l * w, y + t * h, x + (1 - r) * w, y + (1 - b) * h)]);
-			} else if (s.kind === 'flip')
-				simple(FLIP_FS, [
-					uniform('u_rect', layout.box.x, layout.box.y, layout.box.w, layout.box.h),
-					uniform('u_flip', s.horizontal ? 1 : 0, s.horizontal ? 0 : 1),
-				]);
-			else emit.refuse(clip.clipId, s.fx.effectId, 'has no shader');
+				const { x, y, w, h } = box;
+				const edges = [x + l * w, y + t * h, x + (1 - r) * w, y + (1 - b) * h];
+				const area = pixelRect(edges, size, 1) ?? ([0, 0, 0, 0] as const);
+				simple('crop', CROP_FS, [uniform('u_edges', ...edges)], { area });
+			} else if (s.kind === 'flip') {
+				const { ref } = settle(emit, 'flip', moved(cur, ...flip(s, box), 1), size, undefined);
+				done(ref);
+			} else emit.refuse(clip.clipId, s.fx.effectId, 'has no shader');
 			if (masked && unit && !s.maskJoin) {
-				cur = this.maskPass(`${label}/masks`, masked, layout, cur, unit, region);
+				done(this.maskPass(masked, layout, { ref: cur.ref }, unit, region));
 				unit = null;
 			}
 		});
 		return cur;
 	}
 
-	/** The canvas pixels of the input that matter for `visible`. */
-	static inputRegion(c: ChainPlan, visible: Rect | undefined): Rect | undefined {
-		return neededRegions(c.plan.steps, visible).input;
+	/** What a step does this frame: a move of the picture, or the passes of its shader. */
+	private ready(f: ChainFrame, s: FxStep, layout: FxCanvasLayout, still: ChainPlan['still']): Ready {
+		const plain = s.kind !== 'mask' && !s.masks?.length;
+		if (s.kind === 'flip' && plain) {
+			const [m, back] = flip(s, layout.box);
+			return { move: { m, back, opacity: 1 } };
+		}
+		if (s.kind !== 'gpu') return { local: s.kind !== 'flip' };
+		const gp = this.effectPlan(f, s, layout, still);
+		const move = plain ? moveOf(s.fx.effectId, gp, layout.box, layout.pxScale) : null;
+		return move ? { move } : { gp };
 	}
 
 	private maskPass(
-		label: string,
 		masks: readonly ResolvedMask[],
 		layout: FxCanvasLayout,
 		src: Input,
 		orig: Input | null,
 		region: Rect | undefined,
-	): Input {
+	): ResourceRef {
 		const { emit } = this.scene.env;
 		const size = { width: layout.width, height: layout.height };
 		const { pack, key } = packedMasks(
@@ -340,30 +380,28 @@ export class EffectChain {
 			size.width,
 			size.height,
 		);
-		if (!pack) return src;
-		return {
-			ref: emit.pass({
-				label: `${label}#0`,
-				fragment: MASK_FS,
-				size,
-				inputs: {
-					u_src: src,
-					...(orig ? { u_orig: orig } : {}),
-					u_maskData: { ref: emit.data(`masks:${key}`, pack.data, MASK_DATA_WIDTH), filter: 'nearest' },
-				},
-				uniforms: [
-					[
-						uniform('u_passMode', orig ? 1 : 0),
-						uniform('u_maskCount', pack.count),
-						uniform('u_grid', ...pack.grid),
-						uniform('u_tile', pack.tile),
-						uniform('u_listBase', pack.listBase),
-						uniform('u_size', size.width, size.height),
-					],
+		if (!pack) return src.ref;
+		return emit.pass({
+			label: 'masks',
+			fragment: MASK_FS,
+			size,
+			inputs: {
+				u_src: src,
+				...(orig ? { u_orig: orig } : {}),
+				u_maskData: { ref: emit.data(`masks:${key}`, pack.data, MASK_DATA_WIDTH), filter: 'nearest' },
+			},
+			uniforms: [
+				[
+					uniform('u_passMode', orig ? 1 : 0),
+					uniform('u_maskCount', pack.count),
+					uniform('u_grid', ...pack.grid),
+					uniform('u_tile', pack.tile),
+					uniform('u_listBase', pack.listBase),
+					uniform('u_size', size.width, size.height),
 				],
-				...(region ? { region } : {}),
-			}),
-		};
+			],
+			...(region ? { region } : {}),
+		});
 	}
 
 	private stackTime(f: ChainFrame): Map<string, FxStepTime> {
@@ -394,68 +432,74 @@ export class EffectChain {
 		return new Map(timed.map((fx, i) => [fx.id, r.steps[i]!]));
 	}
 
-	private shader(
+	private effectPlan(
 		f: ChainFrame,
 		s: Extract<FxStep, { kind: 'gpu' }>,
 		layout: FxCanvasLayout,
 		still: ChainPlan['still'],
+	): FxEffectPlan {
+		const { clip, scene } = this;
+		const { fx } = s;
+		const hit = still?.get(fx.id);
+		if (hit) return hit;
+		let complete = true;
+		const paramsAt = this.paramsAt(f, fx);
+		const masks = this.layerMasks(f.props);
+		const ctx: FxFrameContext = {
+			width: f.props.box.width,
+			height: f.props.box.height,
+			pxScale: layout.pxScale,
+			fps: scene.fps,
+			frame: f.local,
+			patternFrame: f.local + fxFrameOffset(fx.patternOrigin),
+			duration: clip.duration,
+			seed: this.seed(fx),
+			progress: f.transition?.progress ?? fxClipProgress(f.local, clip.duration),
+			clip: this.info,
+			...(paramsAt ? { paramsAt } : {}),
+			instanceKey: this.instanceKey(fx.id),
+			pixels: (param) => {
+				const id = mediaParamId(fx.params[param]);
+				if (!id || scene.doc.media[id]?.kind !== 'image') return null;
+				const px = scene.env.assets.pixels?.(id) ?? null;
+				complete &&= !!px;
+				if (!px) scene.env.emit.refuse(clip.clipId, fx.effectId, `the pixels of ${id} are not loaded`);
+				return px;
+			},
+			structures: {
+				...this.structures(f, fx),
+				...(fx.puppet ? { puppet: fx.puppet } : {}),
+				...(fx.warpAnalysis ? { warpAnalysis: fx.warpAnalysis } : {}),
+				...(masks.length ? { masks } : {}),
+			},
+		};
+		const canvas = { width: layout.width, height: layout.height };
+		const gp = planGpuEffect(s.spec as EffectSpec, { id: fx.id, params: fx.params }, ctx, canvas);
+		if (still && complete && !f.transition && !gp.textures.some((t) => t.matte)) still.set(fx.id, gp);
+		return gp;
+	}
+
+	private shader(
+		f: ChainFrame,
+		s: Extract<FxStep, { kind: 'gpu' }>,
+		gp: FxEffectPlan,
 		builtins: readonly FxUniform[],
 		st: FxStepTime | undefined,
 		input: Input,
 		region: Rect | undefined,
 		ingest: ((local: number) => ResourceRef) | null,
 	): ResourceRef {
-		const { clip, scene } = this;
 		const { fx } = s;
-		const seed = this.seed(fx);
-		const offset = fxFrameOffset(fx.patternOrigin);
-		const canvas = { width: layout.width, height: layout.height };
-		let gp = still?.get(fx.id);
-		let complete = true;
-		if (!gp) {
-			const paramsAt = this.paramsAt(f, fx);
-			const masks = this.layerMasks(f.props);
-			const ctx: FxFrameContext = {
-				width: f.props.box.width,
-				height: f.props.box.height,
-				pxScale: layout.pxScale,
-				fps: scene.fps,
-				frame: f.local,
-				patternFrame: f.local + offset,
-				duration: clip.duration,
-				seed,
-				progress: f.transition?.progress ?? fxClipProgress(f.local, clip.duration),
-				clip: this.info,
-				...(paramsAt ? { paramsAt } : {}),
-				instanceKey: this.instanceKey(fx.id),
-				pixels: (param) => {
-					const id = mediaParamId(fx.params[param]);
-					if (!id || scene.doc.media[id]?.kind !== 'image') return null;
-					const px = scene.env.assets.pixels?.(id) ?? null;
-					complete &&= !!px;
-					if (!px) scene.env.emit.refuse(clip.clipId, fx.effectId, `the pixels of ${id} are not loaded`);
-					return px;
-				},
-				structures: {
-					...this.structures(f, fx),
-					...(fx.puppet ? { puppet: fx.puppet } : {}),
-					...(fx.warpAnalysis ? { warpAnalysis: fx.warpAnalysis } : {}),
-					...(masks.length ? { masks } : {}),
-				},
-			};
-			gp = planGpuEffect(s.spec as EffectSpec, { id: fx.id, params: fx.params }, ctx, canvas);
-			if (still && complete && !f.transition && !gp.textures.some((t) => t.matte)) still.set(fx.id, gp);
-		}
-		const textures = this.textures(f, s, gp);
 		const layers = ingest && st ? st.frames.map((at) => (at === null ? EMPTY : ingest(at))) : [];
 		return runPlan(
-			scene.env.emit,
-			`${clip.clipId}/${fx.id}`,
+			this.scene.env.emit,
+			fx.effectId,
 			gp,
 			input,
-			[...fxOffsetBuiltins(builtins, offset), uniform('u_seed', seed)],
-			textures,
+			[...fxOffsetBuiltins(builtins, fxFrameOffset(fx.patternOrigin)), uniform('u_seed', this.seed(fx))],
+			this.textures(f, s, gp),
 			{
+				owner: `${this.clip.clipId}/${fx.id}`,
 				...(st ? { samples: { layers, offsets: layers.length ? st.offsets : [], valid: st.valid } } : {}),
 				...(region ? { region } : {}),
 			},
@@ -663,18 +707,44 @@ export class EffectChain {
 	}
 }
 
-/** The canvas pixels each step must make and the first one reads; a shader effect may read any pixel. */
+type Ready = {
+	move?: Move;
+	gp?: FxEffectPlan;
+	/** A pixel of its result needs only the same pixel of its input. */
+	local?: boolean;
+};
+
+/** What somebody looks at of a canvas; `area` may reach beyond it, null = everything. */
+export type View = { region: Rect | undefined; area: Bounds | null };
+
+const flip = (s: { horizontal: boolean }, { x, y, w, h }: FxCanvasLayout['box']): [Map3, Map3] => {
+	const m: Map3 = s.horizontal ? [-1, 0, 2 * x + w, 0, 1, 0, 0, 0, 1] : [1, 0, 0, 0, -1, 2 * y + h, 0, 0, 1];
+	return [m, m];
+};
+
+/** The canvas pixels looked at after each step and of the first input; a shader effect may read any pixel. */
 function neededRegions(
-	steps: readonly FxStep[],
-	visible: Rect | undefined,
-): { steps: (Rect | undefined)[]; input: Rect | undefined } {
-	const out: (Rect | undefined)[] = new Array(steps.length);
-	let r = visible;
+	steps: readonly Ready[],
+	view: View,
+	size: Size,
+): { need: { region: Rect | undefined; inside: boolean }[]; input: Rect | undefined } {
+	const need: { region: Rect | undefined; inside: boolean }[] = new Array(steps.length);
+	let { region, area } = view;
 	for (let i = steps.length - 1; i >= 0; i--) {
-		out[i] = r;
-		if (steps[i]!.kind === 'gpu' || steps[i]!.kind === 'flip') r = undefined;
+		need[i] = {
+			region,
+			inside: !!area && area[0] >= 0 && area[1] >= 0 && area[2] <= size.width && area[3] <= size.height,
+		};
+		const { move, local } = steps[i]!;
+		if (move) {
+			region = region && (touched(move.m, region, size, 1) ?? [0, 0, 1, 1]);
+			area = area && mappedBounds(move.m, [area[0], area[1], area[2] - area[0], area[3] - area[1]]);
+		} else if (!local) {
+			region = undefined;
+			area = null;
+		}
 	}
-	return { steps: out, input: r };
+	return { need, input: region };
 }
 
 /** A still as a source. */

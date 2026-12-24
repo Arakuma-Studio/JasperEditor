@@ -96,7 +96,7 @@ export function drawRun3d(
 		refuse(members[0]!, `the pictures of this run do not fit a ${MAX_ATLAS} × ${MAX_ATLAS} texture`);
 		return null;
 	}
-	const label = (what: string, i = 0) => `${members[0]}/3d-${what}#${i}`;
+	const label = (what: string, i = 0) => `3d-${what}#${i}`;
 	const size = { width: pack.width, height: pack.height };
 	let atlas: ResourceRef = -1;
 	planes.forEach((p, i) => {

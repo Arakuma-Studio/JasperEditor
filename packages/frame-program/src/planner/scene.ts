@@ -35,13 +35,14 @@ import { type FlatOp, type FlatTrackInput, flatOpsAt } from '../fx/flat-plan.ts'
 import { packedMasks } from '../fx/masks.ts';
 import { transitionParamsAt, transitionProgressAt } from '../fx/transition.ts';
 import { adjustmentChainEffects, adjustmentCropRegion } from '../layers/adjustment.ts';
-import { ADJUST_MIX_FS, INGEST_FS, MIX_MAX_FEATHERS, PLACE_FS } from '../shaders/layer.ts';
+import { ADJUST_MIX_FS, MIX_MAX_FEATHERS, PLACE_FS } from '../shaders/layer.ts';
 import { EffectChain, imageSource } from './chain.ts';
 import { drawRun3d } from './classic3d.ts';
 import type { Rect, Size } from './emit.ts';
-import { columns, IDENTITY, type Map3, pixelRect, touched } from './geometry.ts';
+import { IDENTITY, type Map3, pixelRect, product, touched } from './geometry.ts';
 import { type LayerPicture, LayerPlanner } from './layer.ts';
 import type { PlanEnv } from './options.ts';
+import { placedIn, placeUniforms, settle, settled } from './placed.ts';
 import { runPlan, type Texture, uniform } from './plan-passes.ts';
 import { type SourcePicture, type SourceScene, solid } from './source.ts';
 
@@ -215,10 +216,7 @@ export class SequencePlanner implements SourceScene {
 			inputs: { u_in: { ref: pic.ref, ...(pic.mips ? { mips: true } : {}) } },
 			uniforms: [
 				[
-					uniform('u_compSize', this.out.width, this.out.height),
-					uniform('u_place', ...columns(outToPicture)),
-					uniform('u_placeSize', pic.width, pic.height),
-					uniform('u_placeOpacity', opacity),
+					...placeUniforms(pic, this.out, outToPicture, opacity),
 					uniform('u_under', ...(o.under ?? [0, 0, 0, 0])),
 				],
 			],
@@ -242,7 +240,7 @@ export class SequencePlanner implements SourceScene {
 				};
 			}
 			const base = this.canvas(s);
-			const ref = this.placed(it.key, { ref: this.fill(c), ...this.out }, IDENTITY, 1, { base, over: true });
+			const ref = this.placed('layer', { ref: this.fill(c), ...this.out }, IDENTITY, 1, { base, over: true });
 			return { ...s, ref };
 		}
 		const pic =
@@ -262,12 +260,12 @@ export class SequencePlanner implements SourceScene {
 		const c = pic.compToCanvas;
 		const fromOut: Map3 =
 			k === 1 ? c : [c[0]! / k, c[1]! / k, c[2]!, c[3]! / k, c[4]! / k, c[5]!, c[6]! / k, c[7]! / k, c[8]!];
-		const region = touched(toOut, [0, 0, pic.width, pic.height], out, 1);
+		const region = touched(toOut, pic.ink ?? [0, 0, pic.width, pic.height], out, 1);
 		if (!region) return s;
 		if (it.mode === 'normal' && !this.linear) {
 			if (s.ref !== null) {
 				const base = this.canvas(s);
-				return { ...s, ref: this.placed(it.key, pic, fromOut, pic.opacity, { base, region, over: true }) };
+				return { ...s, ref: this.placed('layer', pic, fromOut, pic.opacity, { base, region, over: true }) };
 			}
 			const same =
 				pic.width === out.width &&
@@ -277,7 +275,7 @@ export class SequencePlanner implements SourceScene {
 				return { ref: pic.ref, fill: null, opaque: pic.opaque };
 			const full = region[2] === out.width && region[3] === out.height;
 			return {
-				ref: this.placed(it.key, pic, fromOut, pic.opacity, s.fill ? { under: s.fill } : { region }),
+				ref: this.placed('layer', pic, fromOut, pic.opacity, s.fill ? { under: s.fill } : { region }),
 				fill: null,
 				opaque: s.opaque || (pic.opaque && full && pic.opacity >= 1),
 			};
@@ -297,7 +295,7 @@ export class SequencePlanner implements SourceScene {
 		const outside = reachesOutside(it.mode);
 		const ref = runPlan(
 			env.emit,
-			it.key,
+			'blend',
 			plan.plan,
 			{ ref: base, filter: 'nearest' },
 			plan.builtins,
@@ -356,7 +354,8 @@ export class SequencePlanner implements SourceScene {
 		}
 		const area = (p: LayerPicture | null) =>
 			p && p.opacity > 0 ? touched(p.canvasToComp, [0, 0, p.width, p.height], size, 1) : null;
-		const ref = runPlan(env.emit, `transition:${t.id}`, st.plan, { ref: EMPTY }, st.builtins, textures, {
+		const ref = runPlan(env.emit, t.effectId, st.plan, { ref: EMPTY }, st.builtins, textures, {
+			owner: t.id,
 			regions: { from: area(from), to: area(to) },
 		});
 		return {
@@ -421,20 +420,23 @@ export class SequencePlanner implements SourceScene {
 			const L = plan.layout;
 			const pad: [number, number] = [L.box.x, L.box.y];
 			const size = { width: L.width, height: L.height };
-			const padded = size.width !== W || size.height !== H;
 			const visible: Rect = [region[0] + pad[0], region[1] + pad[1], region[2], region[3]];
 			const box: Rect = [pad[0], pad[1], W, H];
-			const input = padded
-				? emit.pass({
-						label: `${clip.clipId}/picture`,
-						fragment: INGEST_FS,
-						size,
-						region: EffectChain.inputRegion(plan, visible) ?? box,
-						inputs: { u_in: { ref: orig } },
-						uniforms: [[uniform('u_size', size.width, size.height), uniform('u_rect', ...box)]],
-					})
-				: orig;
-			adj = { ref: a.chain.run(f, plan, { ref: input }, visible, null).ref, ...size, pad };
+			const run = a.chain.run(
+				f,
+				plan,
+				placedIn(orig, out, box, s.opaque),
+				{ region: visible, area: [visible[0], visible[1], visible[0] + region[2], visible[1] + region[3]] },
+				null,
+			);
+			if (settled(run, size)) adj = { ref: run.ref, ...size, pad };
+			else {
+				// The frame's own canvas: the padding has nothing to give any more.
+				const at: Map3 = [1, 0, pad[0], 0, 1, pad[1], 0, 0, 1];
+				const back: Map3 = [1, 0, -pad[0], 0, 1, -pad[1], 0, 0, 1];
+				const p = { ...run, map: product(run.map, at), inv: product(back, run.inv) };
+				adj = { ref: settle(emit, 'adjusted', p, out, region).ref, ...out, pad: [0, 0] };
+			}
 		}
 		const opaque = s.opaque && !plan?.plan.steps.some((x) => x.kind !== 'lut');
 		const done = (ref: ResourceRef): Stack => ({ ref, fill: null, opaque });
@@ -462,7 +464,7 @@ export class SequencePlanner implements SourceScene {
 			});
 			const ref = runPlan(
 				emit,
-				`${clip.clipId}/blend`,
+				'adjust-blend',
 				c.plan,
 				{ ref: orig, filter: 'nearest' },
 				c.builtins,
@@ -476,7 +478,7 @@ export class SequencePlanner implements SourceScene {
 		if (mix < 1 || !whole || (padded && blend === 'normal')) {
 			const base = isSourceRef(orig) ? EMPTY : orig;
 			res = emit.pass({
-				label: `${clip.clipId}/mix`,
+				label: 'adjust-mix',
 				fragment: ADJUST_MIX_FS,
 				size: out,
 				...(base === EMPTY ? {} : { base, region }),
@@ -508,7 +510,7 @@ export class SequencePlanner implements SourceScene {
 			const { pack, key } = packedMasks({ masks, box, pxScale: scale }, W, H);
 			if (pack)
 				res = emit.pass({
-					label: `${clip.clipId}/masks`,
+					label: 'adjust-masks',
 					fragment: maskFragmentShader(true),
 					size: out,
 					inputs: {
