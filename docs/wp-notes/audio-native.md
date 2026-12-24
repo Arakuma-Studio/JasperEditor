@@ -1,0 +1,60 @@
+# Audio decoding, mixing and delivery speed (audio-native)
+
+## Shared source decoding
+
+`apps/engine/src/audio/source-pcm.ts` decodes a source stream once per 30 s chunk at the mix rate; every clip cut from
+it reads those chunks (`ClipDecoders`, used by `renderPass1` and `renderStems`).
+
+- **Head of a clip.** The mixer used to start one decoder per clip at the cut itself. MP3 and AAC frames overlap the
+  frame before, so the first 25–50 ms after such a start were silence or wrong samples (measured on the two real
+  projects: 28–47 ms, only clips from MP3 and from 44.1 kHz AAC). A chunk is decoded from 1 s before its first sample
+  and cut by sample count, and `clipDecodeArgs` (clips with their own decoder) reads from a whole second at least 1 s
+  before the span. Test: `apps/engine/test/audio-clip-head.test.ts`.
+- **Which clips share.** Rate 1, forwards, not re-interpreted, 1 / 2 / 6 channels, from containers whose timestamps are
+  exact to the sample (mov/mp4, wav, w64, mp3, flac, ogg, aiff, caf). The others keep their own ffmpeg.
+- **Joins of chunks.** A chunk carries 256 samples of the next; where two decodes of one instant differ (AAC with
+  perceptual noise substitution draws random noise) the reader cross-fades over them. Decodes that agree join exactly.
+- **Late audio.** A stream that starts after its file keeps the delay (`first_pts=0`). Before, a clip from the file's
+  start dropped it and played that much early.
+
+## One sound render at a time
+
+Sound Check and listen jobs each render the whole mix (several stems). They run one at a time
+(`SERIAL_JOB_GROUPS`, `jobs/types.ts`), and the same request of the same document revision joins the job that is queued
+or running (`soundJobKey`, `routes/sound-design.ts`). A check of a proposal is never joined: the proposal can change
+while the document's revision does not.
+
+## The native engine
+
+`native/audio` is `jasper-audio`, a separate process built by `pnpm audio:build` (optional; packaged in
+`resources/bin`). `renderMixdown` starts `jasper-audio session` for a render, hands it the mix as plain numbers
+(`audio/native/job.ts` → `job.rs`) and asks for the mix, delivery passes, WAVs and encodes, one JSON line each
+(`session.ts`, `main.rs`). `solveDelivery` stays the one place that decides gains and ceilings; the process is its
+`engine`. `MixdownResult.engine` and the export's log name the engine that rendered and what it did not do itself.
+
+- **Same sound.** Doubles for arithmetic and floats for storage as in the JavaScript mixer, no fused multiply-add.
+  `apps/engine/test/audio-native.test.ts` compares both engines sample by sample (< 2e-7) and through the delivery.
+- **JavaScript fallback for the whole mix**: no binary, `JASPER_AUDIO=off`, several ranges joined, effects on a strip,
+  expressions or roving keyframes on a lane, measurements under 10 s, or any failure of the process.
+- **JavaScript stem for one clip**: generated sounds, effects without an `AudioKernel` (`audio-fx/core/effect.ts`) or
+  with keyframes, and effects on more than 64 M samples. The clip is rendered alone, once, and its file is kept.
+- **Bounded memory.** The mix is computed in blocks of 65 536 samples; at most 500 MB of computed blocks are kept and
+  the others are computed again. Decoded audio is in files the process reads by position.
+- **Exact blocks.** The limiter runs blocks side by side from a guessed state and repeats a block whose real start
+  state differs, until every block starts from the state the one before it ended in: the output equals one run.
+- **AAC in pieces.** AAC-LC in stereo or mono at up to 48 kHz is encoded in pieces of 375 frames side by side, each
+  with 24 frames of lead-in and 8 of overlap. Two pieces join only at a frame where both encodes chose the same window
+  sequence and shape; else they are encoded again as one. Every decoded block outside a join is bit-identical to its
+  piece's own decode, and the error in the join block is not larger than in its neighbours (`joins_are_exact`). Other
+  codecs, 5.1 and resampled deliveries go through one ffmpeg.
+- **Untrusted input.** The job is checked before anything runs (`Job::check`): sizes, indices, finite numbers, strip
+  order. `hostile_jobs` mutates thousands of jobs; each is refused or renders.
+- **Waveforms stay in ffmpeg and the worker.** A waveform is one ffmpeg run at 8 kHz; reducing 8 000 samples a second to
+  peaks is a negligible part of it, so a native reducer would not make an import faster.
+
+## Sound Check
+
+`sound-design/check.ts` renders the mix it judges with `renderMixdown`, like the export, and measures each stem on a
+measurement worker (`stem-meters.ts`: curves, clicks, presence, edges, profile and true peak in one read). With the
+binary the stems come from one `jasper-audio` session per worker (`audio/native/stems.ts`), without it from the
+JavaScript mixer. The report is the same either way.

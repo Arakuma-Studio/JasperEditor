@@ -93,6 +93,8 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
 - Optional: cargo for the `jasper-mg` motion-graphics renderer (`pnpm mg:build`, also run by `pnpm e2e` when
   cargo is installed; without it motion graphics export through Remotion and the native motion-graphic smoke
   test skips with that reason).
+- Optional: cargo also builds `jasper-audio`, the native audio engine (`pnpm audio:build`). Without it exports and
+  Sound Check give the same sound from the JavaScript engine, many times slower; the export's log names the engine.
 - E2E: Google Chrome at `/usr/bin/google-chrome` (Playwright `channel: 'chrome'`); desktop smoke: `xvfb-run`.
 - GPU WebGL for the render browser: layer bakes (titles, shapes, animated text) and Remotion renders draw in a
   headless Chrome. At start-up the engine tries Chrome's default and then `angle-egl`, `angle`, `egl` and `vulkan`
@@ -116,6 +118,7 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
 pnpm install
 pnpm fixtures        # fixtures/media/{clip-a.mp4, clip-b.mp4, tone.wav, still.png, phone-rot90.mp4}
 pnpm mg:build        # optional: native/mg → jasper-mg (fframes); the engine then reports fframes: ready
+pnpm audio:build     # optional: native/audio → jasper-audio, fast mixing, loudness and AAC for exports and Sound Check
 pnpm ffmpeg:lgpl     # optional in dev: the LGPL FFmpeg + Remotion binaries directory (vendor/ffmpeg-lgpl/)
 pnpm dev             # engine on http://127.0.0.1:47900 + web on http://127.0.0.1:5173 (proxied, same origin)
 ```
@@ -1355,7 +1358,7 @@ benchmark, and the CI workflow (`.github/workflows/ci.yml`: lint, typecheck, tes
 pull request). Shared helpers live in `@jasper/testkit`.
 
 ```bash
-pnpm fixtures && pnpm mg:build && pnpm raster:build   # optional first: some engine tests skip without them
+pnpm fixtures && pnpm mg:build && pnpm raster:build && pnpm audio:build   # optional first: some engine tests skip without them
 pnpm verify              # lint + typecheck + unit/integration tests + build
 pnpm e2e                 # builds jasper-mg (if cargo), engine + web + jasper-mcp, then Playwright (headless Chrome) against the built engine
 pnpm e2e:desktop         # Electron under xvfb: packaged-like and dev mode, screenshots in test-results/, then the clipboard check
@@ -1478,6 +1481,7 @@ All 30 production Playwright checks in `smoke`, `editing`, `transitions`, `media
 | `pnpm raster:build` | cargo release build of `native/raster` (`jasper-raster`); exits 0 without cargo |
 | `pnpm render:build` | cargo release build of `native/render` (`jasper-render`); exits 0 without cargo |
 | `pnpm mg:build` | cargo release build of `native/mg` (`jasper-mg`); exits 0 without cargo |
+| `pnpm audio:build` | cargo release build of `native/audio` (`jasper-audio`); exits 0 without cargo |
 | `pnpm fixtures` | generates test media with ffmpeg |
 | `pnpm ffmpeg:lgpl` | fetches (Linux, Windows) or builds (macOS) the pinned LGPL FFmpeg 7.1 and assembles the Remotion binaries directory in `vendor/ffmpeg-lgpl/` |
 | `pnpm ffmpeg:check [dirs]` | license guard over FFmpeg binaries (default: the vendor directory); `--packaged <dir>` checks a packed app |
@@ -1501,6 +1505,7 @@ packages/session  @jasper/session — EditorSession, history, gestures, transpor
 packages/api      @jasper/api — zod contracts for engine routes and events
 packages/engine-client, packages/ui, packages/compositions, packages/mg-templates, packages/config
 native/mg         jasper-mg (Rust, fframes) motion-graphics renderer
+native/audio      jasper-audio (Rust) mixer, limiter, loudness and AAC in pieces
 e2e/              Playwright specs + desktop / fframes / packaged-app smoke scripts
 scripts/ffmpeg/   LGPL FFmpeg: pinned manifest, fetch/build + assembly, license guard
 vendor/           fetched LGPL FFmpeg binaries (gitignored)

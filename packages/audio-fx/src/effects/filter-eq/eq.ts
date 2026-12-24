@@ -2,7 +2,7 @@
 // `effects/filters.rs` GraphicEq / FullParametricEq / NotchFilter, plus Premiere's simple filters — Highpass, Lowpass,
 // Bandpass, Bass, Treble, Simple Notch Filter, Simple Parametric EQ — and Low/High Shelf, all smoothed RBJ biquads).
 import { FILTER_TYPES } from '../../core/biquad.ts';
-import { EffectBase, type ParamValues, type ProcessorFactory } from '../../core/effect.ts';
+import { type AudioKernel, EffectBase, type ParamValues, type ProcessorFactory } from '../../core/effect.ts';
 import { dbToGain } from '../../core/math.ts';
 import { Smoothed } from '../../core/smooth.ts';
 import { BandBank, type BandKind, butterworthQ, qForOctaves, SMOOTH_MS } from './bank.ts';
@@ -57,6 +57,10 @@ class BankEffect extends EffectBase {
 
 	process(channels: readonly Float32Array[], start: number, end: number): void {
 		this.bank.process(channels, start, end, this.out);
+	}
+
+	kernel(): AudioKernel {
+		return { kind: 'sections', sections: this.bank.sections(), blend: true, gain: this.out.value() };
 	}
 }
 

@@ -22,6 +22,11 @@ export class DelayLine {
 		this.w = 0;
 	}
 
+	/** Samples of the circular buffer. */
+	get size(): number {
+		return this.buf.length;
+	}
+
 	/** Sample written `d` samples ago (`d` ≥ 0; 0 = the sample written by the last `push`). */
 	read(d: number): number {
 		const len = this.buf.length;

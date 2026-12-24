@@ -1,24 +1,25 @@
-// Finds the project's native programs (ARCHITECTURE §10.2): the environment variable → the checkout's release build →
-// packaged resources/bin.
+// Binaries built from this repository's Rust sources (`native/<crate>`): the environment variable, then a dev
+// checkout's release build, then the packaged `resources/bin`.
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-export type NativeBinary = {
-	/** Program name, also its crate's binary. */
+export type NativeTool = {
+	/** File name without `.exe`. */
 	name: string;
-	/** Directory of the crate under `native/`. */
+	/** Folder of its Cargo workspace under `native/`. */
 	crate: string;
+	/** Environment variable with an explicit path. */
 	env: string;
-	/** Script that builds it. */
+	/** The script that builds it. */
 	build: string;
 };
 
-export type NativeResolution =
+export type NativeBinaryResolution =
 	| { path: string; source: 'env' | 'dev' | 'packaged' }
 	| { path: null; reason: string; tried: string[] };
 
-/** Walks up from `start` looking for a checkout containing the crate. */
+/** Walks up from `start` looking for a checkout containing the tool's Cargo.toml. */
 function findRepoRoot(start: string, crate: string, maxLevels = 8): string | null {
 	let dir = resolve(start);
 	for (let i = 0; i <= maxLevels; i++) {
@@ -48,24 +49,31 @@ export type ResolveNativeOptions = {
 	resourcesPath?: string | null;
 };
 
-export function resolveNativeBinary(bin: NativeBinary, opts: ResolveNativeOptions = {}): NativeResolution {
+export function resolveNativeBinary(
+	tool: NativeTool,
+	opts: ResolveNativeOptions = {},
+): NativeBinaryResolution {
+	const exe = process.platform === 'win32' ? `${tool.name}.exe` : tool.name;
 	const env = opts.env ?? process.env;
-	const exe = process.platform === 'win32' ? `${bin.name}.exe` : bin.name;
 	const tried: string[] = [];
-	const fromEnv = env[bin.env];
+	const fromEnv = env[tool.env];
 	if (fromEnv) {
 		// An explicit path is authoritative: never silently fall back to another binary.
 		if (isExecutableFile(fromEnv)) return { path: fromEnv, source: 'env' };
-		return { path: null, reason: `${bin.env}=${fromEnv} is not an executable file`, tried: [fromEnv] };
+		return {
+			path: null,
+			reason: `${tool.env}=${fromEnv} is not an executable file`,
+			tried: [fromEnv],
+		};
 	}
 	const here = dirname(fileURLToPath(import.meta.url));
 	const roots = new Set<string>();
 	for (const start of opts.searchFrom ?? [here, process.cwd()]) {
-		const root = findRepoRoot(start, bin.crate);
+		const root = findRepoRoot(start, tool.crate);
 		if (root) roots.add(root);
 	}
 	for (const root of roots) {
-		const candidate = join(root, 'native', bin.crate, 'target', 'release', exe);
+		const candidate = join(root, 'native', tool.crate, 'target', 'release', exe);
 		tried.push(candidate);
 		if (isExecutableFile(candidate)) return { path: candidate, source: 'dev' };
 	}
@@ -80,8 +88,8 @@ export function resolveNativeBinary(bin: NativeBinary, opts: ResolveNativeOption
 		path: null,
 		reason:
 			roots.size > 0
-				? `${bin.name} is not built (run \`${bin.build}\`; needs cargo)`
-				: `${bin.name} not found (set ${bin.env})`,
+				? `${tool.name} is not built (run \`${tool.build}\`; needs cargo)`
+				: `${tool.name} not found (set ${tool.env})`,
 		tried,
 	};
 }

@@ -180,6 +180,7 @@ mkdirSync(binDir, { recursive: true });
 for (const [name, without] of [
 	['mg', 'motion graphics fall back to Remotion'],
 	['raster', 'text and shapes are drawn in the browser'],
+	['audio', 'sound is mixed by the slower JavaScript engine'],
 	['render', 'exports are composited by FFmpeg'],
 ]) {
 	const exe = `jasper-${name}${platform === 'win32' ? '.exe' : ''}`;

@@ -6,10 +6,12 @@ import {
 	AUDIO_EFFECTS,
 	type AudioBlockContext,
 	type EffectInstance,
+	expressionBindingOf,
 	type AudioProcessor as MixProcessor,
 	registerAudioProcessor,
 } from '@jasper/project/audio';
 import { EffectChain } from './chain/effect-chain.ts';
+import type { AudioKernel } from './core/effect.ts';
 import { createProcessor } from './registry.ts';
 
 /** Samples between two evaluations of keyframed parameters. */
@@ -72,6 +74,20 @@ export function effectLatency(
 	if (!p) return 0;
 	for (const [name, anim] of Object.entries(effect.params)) p.setParam(name, anim.value);
 	return p.latency();
+}
+
+/** What a clip effect does, as numbers (`AudioKernel`); null when only its processor can say (keyframes, latency). */
+export function effectKernel(
+	effect: EffectInstance,
+	sampleRate: number,
+	channels: number,
+): AudioKernel | null {
+	const chain = new EffectChain(sampleRate, channels);
+	chain.setEffects([{ ...effect, enabled: true }]);
+	if (chain.animated() || Object.values(effect.params).some((p) => expressionBindingOf(p))) return null;
+	chain.reset();
+	const p = chain.processors()[0]?.processor;
+	return p && p.latency() === 0 ? (p.kernel?.() ?? null) : null;
 }
 
 let installed = false;

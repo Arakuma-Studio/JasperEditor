@@ -27,6 +27,7 @@ import {
 	runDeliveryPassRequest,
 } from '../audio/mixdown.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
+import { measureStem, type StemMeterRequest, type StemMeters } from './stem-meters.ts';
 
 /** The active window: 10 ms frames within this many dB of the loudest frame. */
 export const ACTIVE_RANGE_DB = 30;
@@ -224,6 +225,8 @@ export type MixPass1Request = {
 	length: number;
 	outputLayout?: Layout;
 	normalize: { targetLufs: number; truePeakDb: number } | null;
+	/** `track-inputs`: the clips as they reach their tracks (mixdown.ts `MixdownOptions.tap`). */
+	tap?: 'track-inputs';
 	scratchDir: string;
 };
 
@@ -237,7 +240,8 @@ export type MeasureOp =
 	| { kind: 'bedBands'; req: BedBandsRequest }
 	| { kind: 'mixPass1'; req: MixPass1Request }
 	| { kind: 'deliveryPass'; req: DeliveryPassRequest }
-	| { kind: 'encodedMeasure'; req: EncodedMeasureRequest };
+	| { kind: 'encodedMeasure'; req: EncodedMeasureRequest }
+	| { kind: 'stemMeters'; req: StemMeterRequest };
 export type MeasureOpResult<K extends MeasureOp['kind']> = K extends 'solo'
 	? SoundEntry
 	: K extends 'render'
@@ -248,7 +252,9 @@ export type MeasureOpResult<K extends MeasureOp['kind']> = K extends 'solo'
 				? LoudnessSummary
 				: K extends 'encodedMeasure'
 					? EncodedMeasure
-					: BedBands[];
+					: K extends 'stemMeters'
+						? StemMeters
+						: BedBands[];
 
 /** Runs one op (in whichever thread calls it). */
 export async function runMeasureOp<O extends MeasureOp>(
@@ -271,6 +277,7 @@ export async function runMeasureOp<O extends MeasureOp>(
 				length: req.length,
 				...(req.outputLayout ? { outputLayout: req.outputLayout } : {}),
 				normalize: req.normalize,
+				...(req.tap ? { tap: req.tap } : {}),
 				scratchDir: req.scratchDir,
 				...(env.signal ? { signal: env.signal } : {}),
 				...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),
@@ -293,6 +300,11 @@ export async function runMeasureOp<O extends MeasureOp>(
 				...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),
 			})) as MeasureOpResult<O['kind']>;
 		}
+		case 'stemMeters':
+			return (await measureStem(
+				(op as Extract<MeasureOp, { kind: 'stemMeters' }>).req,
+				env,
+			)) as MeasureOpResult<O['kind']>;
 		default:
 			return bedBandsCore((op as Extract<MeasureOp, { kind: 'bedBands' }>).req) as MeasureOpResult<O['kind']>;
 	}

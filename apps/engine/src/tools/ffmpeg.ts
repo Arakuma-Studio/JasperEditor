@@ -22,7 +22,12 @@ import {
 	restrictProbeArgs,
 } from './protocols.ts';
 
-type BinaryPaths = { ffmpeg: string | null; ffprobe: string | null };
+type BinaryPaths = {
+	ffmpeg: string | null;
+	ffprobe: string | null;
+	/** The native audio engine and the folder of its decoded audio (audio/native); absent = the JavaScript mixer. */
+	audio?: { binary: string; cacheDir: string } | null;
+};
 
 /** Where the ffmpeg binary came from (D-13 resolution order). */
 export type FfmpegSource = 'env' | 'resources' | 'vendor' | 'path' | 'missing';
@@ -345,6 +350,29 @@ export class Ffmpeg {
 		const full = restrictInputs(args, few ? knownDemuxerLists.get(bin) : null);
 		assertLgplGraphArgs(full);
 		return spawnTool(bin, ['-hide_banner', '-nostdin', '-loglevel', 'error', ...full], opts);
+	}
+
+	/**
+	 * What a native tool needs to run ffmpeg itself: the binary, the arguments in front of every run, and for one run its
+	 * arguments with the restrictions `spawnRaw` applies.
+	 */
+	async forTool(): Promise<{
+		binary: string;
+		before: string[];
+		restrict(args: readonly string[]): string[];
+	}> {
+		const binary = this.need('ffmpeg');
+		const formats = await demuxerWhitelist(binary);
+		return {
+			binary,
+			before: ['-hide_banner', '-nostdin', '-loglevel', 'error'],
+			restrict: (args) => {
+				const n = fileInputCount(args);
+				const full = restrictInputs(args, n > 0 && n <= FORMAT_WHITELIST_MAX_INPUTS ? formats : null);
+				assertLgplGraphArgs(full);
+				return full;
+			},
+		};
 	}
 
 	/** `ffprobe -v error -print_format json …` parsed. */

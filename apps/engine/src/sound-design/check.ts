@@ -1,27 +1,4 @@
-// Sound Check (spec 12 §2.6, §2.8, P5-R1; wp-note "Phase 5 → WP5.1"): the `sound-check` job. Measured QA of a
-// sequence's sound that the user and an agent can act on.
-//
-// 1. Render, in ONE pass over the range (`stems.ts`: one export mixer per stem, every clip decoded once), the mix and
-//    its stems — sound effects (`isSfxClip`), dialogue, music, ambience (Essential Sound types) and the bed (everything
-//    that is not a sound effect) — into 10 ms curves (`CurveMeter`), plus the BS.1770 meter of the mix and, around each
-//    placed sound effect's cue, the SFX stem itself.
-// 2. Deliver the mix as the export does: with the Mix's loudness normalisation on, `target − integrated` and the
-//    look-ahead true-peak limiter (the same parameters as `renderMixdown`) in a second pass over the first pass's file —
-//    the final loudness, true peak, curve and the limiter's gain reduction per 10 ms.
-// 3. Speech: transcript words plus voice activity of the dialogue stem (10 ms levels over `vadThreshold`, ≥ −50 dBFS).
-// 4. Sound effects against the bed with the masking solver's own measurements and definitions (`measureSfxEvents`,
-//    `evaluateSfxGains`: the lower sound effects under each one count as the solver counts them, `solveSfxGains`):
-//    MASKED, OVERLOAD (peak over the bed) and their gain fixes.
-// 5. Sync: each placed sound's file, decoded around its aligned point at its speed, located in the SFX stem by
-//    cross-correlation within ±3 frames of its cue (`locateByCorrelation`): OUT_OF_SYNC with the offset in ms.
-// 6. The rest from the document and the curves: LOUDNESS, TRUE_PEAK, OVERLOAD (limiter, clipping), MUSIC_OVER_VOICE,
-//    SILENCE, DIP, STALE_CUE, NO_PICTURE_EVENT, DENSITY, REPEAT, LICENSE, CREDITS; the per-event table; five listen-here
-//    moments; the verdict. Command fixes are dry-run on a copy of the document and only kept when they apply.
-//
-// Short media never pass trivially: less than 400 ms of audible audio makes the loudness "not measurable" (a warning).
-import { createHash } from 'node:crypto';
-import { open, rm } from 'node:fs/promises';
-import { join } from 'node:path';
+import { rm } from 'node:fs/promises';
 import type {
 	SoundCheckEvent,
 	SoundCheckExportAudio,
@@ -41,22 +18,14 @@ import {
 	SoundSearchQuerySchema,
 } from '@jasper/api';
 import {
-	defaultChannelWeights,
-	LoudnessMeter,
-	type LoudnessSummary,
-	TruePeakDetector,
-} from '@jasper/audio-dsp';
-import {
 	BED_CAP_LU,
 	CURVE_HOP_SEC,
-	CurveMeter,
 	evaluateSfxGain,
 	evaluateSfxGains,
 	LOUDNESS_FLOOR_LUFS,
 	locateByCorrelation,
 	loudnessCurve,
 	maxPool,
-	ProfileMeter,
 	type SolverEvent,
 	type StemCurves,
 	sfxOverlapTerms,
@@ -144,16 +113,8 @@ import {
 	variationForFill,
 } from '@jasper/project';
 import type { AgentService } from '../agent/service.ts';
-import { hasSoxr } from '../audio/decode.ts';
-import {
-	type DeliveryCodec,
-	type DeliveryOutcome,
-	needsDecodedCheck,
-	type Pass1,
-	runDeliveryPass,
-	solveDelivery,
-} from '../audio/deliver.ts';
-import { writeDeliveryWav } from '../audio/mixdown.ts';
+import type { DeliveryCodec } from '../audio/deliver.ts';
+import { type MixdownOptions, renderMixdown, WAV_F32_HEADER_BYTES } from '../audio/mixdown.ts';
 import type { JobContext } from '../jobs/types.ts';
 import { JobError } from '../jobs/types.ts';
 import type { MediaRegistry } from '../media/registry.ts';
@@ -169,9 +130,8 @@ import { type AudioWorld, audioWorld, type MeasureCache, measureSfxEvents, VAD_F
 import { planRoomTone } from './beds.ts';
 import {
 	arcFindings,
-	CheckProbes,
+	CLICK_STEMS,
 	coverageFindings,
-	EdgeTap,
 	edgeFindings,
 	endingFindings,
 	type FindCtx,
@@ -189,16 +149,11 @@ import {
 	solvedLevel,
 	solverEventOf,
 } from './levels.ts';
+import { exportAudioWorkers } from './measure-pool.ts';
 import { liveDocument, PlanInputError, planSequence } from './plan.ts';
 import { looWarning, missingProfileWarning, referenceFindings, sequencePicture } from './profile.ts';
-import {
-	classifyStems,
-	mixLayoutOf,
-	renderStems,
-	STEM_NAMES,
-	type StemName,
-	type StemSpec,
-} from './stems.ts';
+import type { StemMeters } from './stem-meters.ts';
+import { classifyStems, mixLayoutOf, STEM_NAMES, type StemName } from './stems.ts';
 import { voiceServiceFor } from './voice.ts';
 
 export const SOUND_CHECK_LABEL = 'Sound Check Result';
@@ -390,7 +345,8 @@ async function measureTailEnd(env: CheckEnv, world: AudioWorld, mediaId: string)
 }
 
 /** One capture of the SFX stem (mono sum) over absolute samples `[a, a + data.length)`. */
-type Capture = { row: SfxRow; a: number; data: Float32Array; ref: RefPlan };
+/** `n` samples of the SFX stem from the absolute sample `a` (`data`, once rendered). */
+type Capture = { row: SfxRow; a: number; n: number; data: Float32Array; ref: RefPlan };
 type RefPlan = {
 	path: string;
 	streamIndex: number;
@@ -911,7 +867,8 @@ export async function checkSequence(
 		captures.push({
 			row,
 			a,
-			data: new Float32Array(len),
+			n: len,
+			data: new Float32Array(0),
 			ref: {
 				path: src.path,
 				streamIndex: stream.index,
@@ -942,228 +899,182 @@ export async function checkSequence(
 		refProfile = (await env.profiles?.get(profileId)) ?? null;
 		if (!refProfile) warnings.push(missingProfileWarning(profileId));
 	}
-	const profileMeter = refProfile
-		? new ProfileMeter(sr, channels, { maxSeconds: REFERENCE_PROFILE_LIMITS.maxSec })
-		: null;
-	const meters: Partial<Record<Stem, CurveMeter>> = {};
-	for (const s of STEMS) if (stemIds[s].size > 0) meters[s] = new CurveMeter(sr, channels);
-	const mixMeter = new LoudnessMeter(sr, channels, { weights: defaultChannelWeights(channels) });
-	// pass 1 of the delivery (with normalisation); without it, of the whole sequence too: a loudness fix then stores the
-	// export's converged delivery with its analysis (the preview plays the export's gain)
-	const pass1 = normalize || whole ? join(env.scratchDir, 'check-pass1.f32') : null;
-	const fh = pass1 ? await open(pass1, 'w') : null;
-	// the content of the mix: the export of the same mix starts from this delivery (deliver.ts DELIVERY_CACHE)
-	const pass1Hash = fh ? createHash('sha256') : null;
-	// without normalisation the mix is delivered as it is: its true peak per 10 ms hop (from renderStart) bounds what a
-	// gain fix may add where a sound plays (`planSoundCheckFixes`)
-	const tpDetector = normalize ? null : new TruePeakDetector(sr, channels);
-	const tpHop = normalize ? null : new Float32Array(Math.ceil((renderEnd - renderStart) / hop) + 1);
-	let audibleHops = 0;
-	const stemSpecs: StemSpec[] = STEMS.map((s) => ({ name: s, clipIds: s === 'mix' ? null : stemIds[s] }));
-	if (stemIds.mix.size === 0) stemSpecs[0] = { name: 'mix', clipIds: new Set() };
-	let decoders = 0;
-	// Phase 6 probes (spec 12 §4 P6-E1…E3): clicks per stem, presence of the SFX / music / dialogue stems, and the first
-	// 5 ms and last 50 ms of the delivered mix (from this pass without normalisation, else from the delivery pass)
-	const probes = new CheckProbes(sr, channels, stemIds);
-	const tap = new EdgeTap(sr, channels);
-	try {
-		if (stemIds.mix.size > 0 && renderEnd > renderStart) {
-			const res = await renderStems({
-				ff: env.ff,
-				snapshot: snap,
-				media: world.media,
-				startSample: renderStart,
-				samples: renderEnd - renderStart,
-				outputLayout: layout,
-				stems: stemSpecs,
-				...(env.signal ? { signal: env.signal } : {}),
-				...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),
-				onProgress: (f) => progress(0.05 + 0.4 * f, 'Rendering the mix and its stems'),
-				onBlock: async (stem, planar, n, at) => {
-					const name = STEMS[stem]!;
-					meters[name]?.push(planar, n);
-					probes.push(name, planar, n);
-					if (name === 'sfx')
-						for (const c of captures) {
-							const a = Math.max(at, c.a);
-							const b = Math.min(at + n, c.a + c.data.length);
-							for (let i = a; i < b; i++) {
-								let v = 0;
-								for (const ch of planar) v += ch[i - at]!;
-								c.data[i - c.a] = v;
-							}
-						}
-					if (name !== 'mix') return;
-					if (tpDetector && tpHop)
-						for (let i = 0; i < n; ) {
-							const h = Math.floor((at + i - renderStart) / hop);
-							const end = Math.min(n, renderStart + (h + 1) * hop - at);
-							tpDetector.process(planar, i, end - i);
-							const p = tpDetector.takePeak();
-							if (h >= 0 && h < tpHop.length && p > tpHop[h]!) tpHop[h] = p;
-							i = end;
-						}
-					// the range only: the export's loudness and the normalisation pass
-					const a = Math.max(at, rangeStart);
-					const b = Math.min(at + n, rangeEnd);
-					if (b <= a) return;
-					const off = a - at;
-					mixMeter.process(planar, off, b - a);
-					// without normalisation this pass is the delivered mix (with it, the delivery pass below is)
-					if (!normalize) {
-						const view = planar.map((c) => c.subarray(off, off + (b - a)));
-						tap.push(view, b - a);
-						profileMeter?.push(view, b - a);
-					}
-					if (fh) {
-						const buf = Buffer.alloc((b - a) * planar.length * 4);
-						for (let i = 0; i < b - a; i++)
-							for (let ch = 0; ch < planar.length; ch++)
-								buf.writeFloatLE(planar[ch]![off + i]!, (i * planar.length + ch) * 4);
-						pass1Hash?.update(buf);
-						await fh.write(buf);
-					}
-				},
-			});
-			decoders = res.decoders;
-		}
-	} catch (e) {
-		await fh?.close();
-		if (pass1) await rm(pass1, { force: true });
-		if (env.signal?.aborted) throw new JobError('CANCELLED', 'Cancelled', false);
-		throw new JobError('RENDER_FAILED', `The mix could not be rendered: ${(e as Error).message}`, true);
-	}
-	await fh?.close();
-	mixMeter.flush();
-	lap('stems', t);
 	const totalHops = Math.ceil((renderEnd - renderStart) / hop);
-	const curves = {} as Record<Stem, StemCurves>;
-	for (const s of STEMS) curves[s] = meters[s]?.finish() ?? silentCurves(sr, totalHops);
-	const before = mixMeter.summary();
+	// (one part failing stops the others)
+	const stop = new AbortController();
+	const signal = env.signal ? AbortSignal.any([env.signal, stop.signal]) : stop.signal;
+	const workers = exportAudioWorkers(
+		{
+			ff: env.ff,
+			signal,
+			...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),
+		},
+		(renderEnd - renderStart) / sr,
+	);
+	const rendering = (e: unknown): JobError => {
+		if (env.signal?.aborted || (e as Error).message === 'aborted')
+			return new JobError('CANCELLED', 'Cancelled', false);
+		return new JobError('RENDER_FAILED', `The mix could not be rendered: ${(e as Error).message}`, true);
+	};
+	/** The delivered part of a signal: the checked range, measured as a reference is when there is one to compare with. */
+	const delivered = {
+		from: rangeStart,
+		to: rangeEnd,
+		profile: refProfile
+			? { maxSeconds: REFERENCE_PROFILE_LIMITS.maxSec, picture: sequencePicture(doc, seq, range) }
+			: null,
+	};
 
-	// ── delivery: loudness normalisation and the limiter, exactly as renderMixdown's second pass ────────────────────
-	t = Date.now();
-	let final: LoudnessSummary = before;
-	let finalCurves: StemCurves = curves.mix;
-	let finalOffsetHops = preHops;
-	let gainDb: number | null = null;
-	const grHop = new Float32Array(rangeHops);
-	let delivery: DeliveryOutcome | null = null;
-	if (normalize && pass1) {
-		aborted();
-		progress(0.47, 'Normalising loudness as the export does');
-		const p1: Pass1 = { path: pass1, headerBytes: 0 };
-		try {
-			// the export's delivery (`deliver.ts`): loudness converged under the ceiling; with an export's audio
-			// encoding, the codec's headroom and the decoded check, on a WAV the encoder reads like the export's
-			const codec = opts.exportAudio ? checkDeliveryCodec(opts.exportAudio, sr, channels) : null;
-			const verify = needsDecodedCheck(codec, sr);
-			const wav = verify ? join(env.scratchDir, 'check-delivered.wav') : undefined;
-			delivery = await solveDelivery({
-				ff: env.ff,
-				pass1: p1,
-				sampleRate: sr,
-				channels,
-				total: rangeSamples,
-				before,
-				targetLufs: normalize.targetLufs,
-				truePeakDb: normalize.truePeakDb,
-				codec,
-				soxr: await hasSoxr(env.ff),
-				scratchDir: env.scratchDir,
-				...(wav
-					? {
-							outPath: wav,
-							write: (params, path = wav) => writeDeliveryWav(p1, path, sr, channels, rangeSamples, params),
-						}
-					: {}),
-				contentHash: pass1Hash?.digest('hex'),
-				signal: env.signal,
-				...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),
-				onProgress: (f, stage) => progress(0.47 + 0.02 * f, stage),
-			});
-			if (wav) await rm(wav, { force: true });
-			if (delivery.encoded) await rm(delivery.encoded, { force: true });
-			gainDb = delivery.params.gainDb;
-			const meter2 = new LoudnessMeter(sr, channels, { weights: defaultChannelWeights(channels) });
-			const cm = new CurveMeter(sr, channels);
-			let written = 0;
-			await runDeliveryPass({
-				pass1: p1,
-				sampleRate: sr,
-				channels,
-				total: rangeSamples,
-				params: delivery.params,
-				blockSize: hop,
-				signal: env.signal,
-				sink: (view, m, gr) => {
-					meter2.process(view, 0, m);
-					cm.push(view, m);
-					tap.push(view, m);
-					profileMeter?.push(view, m);
-					const h = Math.min(rangeHops - 1, Math.floor(written / hop));
-					if (h >= 0 && gr > grHop[h]!) grHop[h] = gr;
-					written += m;
-				},
-			});
-			meter2.flush();
-			final = meter2.summary();
-			finalCurves = cm.finish();
-			finalOffsetHops = 0;
-		} catch (e) {
-			if (env.signal?.aborted || (e as Error).message === 'aborted')
-				throw new JobError('CANCELLED', 'Cancelled', false);
-			throw e;
-		} finally {
-			await rm(pass1, { force: true });
-		}
-	}
-	// without normalisation: the converged delivery a loudness fix stores with its analysis (`analysis.delivery`), solved
-	// only when the check will offer one (the mix is off the target or over the ceiling)
-	let fixDelivery: Record<string, unknown> | null = null;
-	if (!normalize && pass1) {
-		try {
-			const off =
-				fin(before.integrated) &&
-				(Math.abs(before.integrated - preset.integratedLufs) > SOUND_CHECK_THRESHOLDS.loudnessToleranceLu ||
-					before.truePeakDb > preset.truePeakDb + SOUND_CHECK_THRESHOLDS.truePeakToleranceDb);
-			if (whole && off) {
-				aborted();
-				const d = await solveDelivery({
-					ff: env.ff,
-					pass1: { path: pass1, headerBytes: 0 },
-					sampleRate: sr,
-					channels,
-					total: rangeSamples,
-					before,
-					targetLufs: preset.integratedLufs,
-					truePeakDb: preset.truePeakDb,
-					codec: null,
-					soxr: await hasSoxr(env.ff),
+	// ── the mix over the range as the export renders and delivers it: loudness, normalisation, limiter, encode ──────
+	// (the export of the same mix starts from this delivery: deliver.ts DELIVERY_CACHE)
+	const mixSnapshot = { ...snap, videoTracks: [] };
+	let mixing: () => void = () => {};
+	const mixed = new Promise<void>((resolve) => {
+		mixing = resolve;
+	});
+	const master = (o: Partial<MixdownOptions>) =>
+		renderMixdown({
+			ff: env.ff,
+			snapshot: mixSnapshot,
+			media: world.media,
+			range,
+			length: rangeSamples,
+			outputLayout: layout,
+			scratchDir: env.scratchDir,
+			signal,
+			...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),
+			runner: workers.runner,
+			mixClip: (req) => workers.mixPass1(req),
+			pass1: () =>
+				workers.mixPass1({
+					snapshot: mixSnapshot,
+					media: world.mediaFiles,
+					range,
+					length: rangeSamples,
+					outputLayout: layout,
+					normalize: o.normalize ?? null,
 					scratchDir: env.scratchDir,
-					contentHash: pass1Hash?.digest('hex'),
-					signal: env.signal,
-				});
-				if (fin(d.params.gainDb))
-					fixDelivery = {
-						targetLufs: preset.integratedLufs,
-						truePeakDbtp: preset.truePeakDb,
-						gainDb: r3(d.params.gainDb),
-						limiterCeilingDbtp: d.params.ceilingDb,
-						passes: d.passes,
-						ceilingLimited: d.ceilingLimited,
-						deliveredLufs: fin(d.pcm.integrated) ? r3(d.pcm.integrated) : null,
-					};
-			}
-		} catch (e) {
-			if (env.signal?.aborted || (e as Error).message === 'aborted')
-				throw new JobError('CANCELLED', 'Cancelled', false);
-			throw e;
-		} finally {
-			await rm(pass1, { force: true });
+				}),
+			...o,
+			onProgress: (f) => {
+				if (f >= 0.6) mixing();
+			},
+		});
+	const deliver = async () => {
+		const from = Date.now();
+		if (normalize) {
+			const mix = await master({
+				normalize,
+				deliver: opts.exportAudio ? checkDeliveryCodec(opts.exportAudio, sr, channels) : null,
+				reduction: true,
+			});
+			mixing();
+			const encoded = mix.normalized!.delivery.encoded;
+			if (encoded) await rm(encoded, { force: true });
+			const meters = await workers.measureStem({
+				sampleRate: sr,
+				channels,
+				start: rangeStart,
+				samples: rangeSamples,
+				source: { kind: 'file', path: mix.path!, headerBytes: WAV_F32_HEADER_BYTES },
+				delivered,
+			});
+			await rm(mix.path!, { force: true });
+			lap('delivery', from);
+			return { mix, meters };
 		}
+		const mix = await master({ measureOnly: true });
+		mixing();
+		lap('delivery', from);
+		return { mix, meters: null };
+	};
+
+	// ── every stem's curves, clicks and presence, the SFX captures ──────────────────────────────────────────────────
+	const stemMeters: Partial<Record<Stem, StemMeters>> = {};
+	const measureStems = async () => {
+		await mixed; // (what the mix decoded is there for every stem)
+		const from = Date.now();
+		await Promise.all(
+			STEMS.filter((s) => stemIds[s].size > 0).map(async (s) => {
+				stemMeters[s] = await workers.measureStem(
+					{
+						sampleRate: sr,
+						channels,
+						start: renderStart,
+						samples: renderEnd - renderStart,
+						source: {
+							kind: 'stem',
+							snapshot: mixSnapshot,
+							media: world.mediaFiles,
+							clipIds: s === 'mix' ? null : [...stemIds[s]],
+							layout,
+						},
+						clicks: CLICK_STEMS.includes(s),
+						presence: s === 'sfx' || s === 'music' || s === 'dialogue',
+						...(s === 'sfx' ? { captures: captures.map((c) => ({ a: c.a, n: c.n })) } : {}),
+						// without normalisation the mix is delivered as it is: its true peak per hop bounds what a gain fix may add
+						// where a sound plays (`planSoundCheckFixes`)
+						...(s === 'mix' && !normalize ? { truePeakHop: hop, delivered } : {}),
+					},
+					s === 'mix' ? (f) => progress(0.05 + 0.4 * f, 'Rendering the mix and its stems') : undefined,
+				);
+			}),
+		);
+		lap('stems', from);
+	};
+	const [{ mix: master1, meters: normalized }] = await Promise.all([
+		deliver().finally(mixing),
+		measureStems(),
+	]).catch((e) => {
+		stop.abort();
+		throw rendering(e);
+	});
+	aborted();
+	const curves = {} as Record<Stem, StemCurves>;
+	for (const s of STEMS) curves[s] = stemMeters[s]?.curves ?? silentCurves(sr, totalHops);
+	captures.forEach((c, i) => {
+		c.data = stemMeters.sfx?.captures[i] ?? c.data;
+	});
+	const tpHop = stemMeters.mix?.truePeak ?? null;
+	const decoders = STEMS.reduce((n, s) => n + (stemMeters[s]?.decoders ?? 0), 0);
+	const before = master1.normalized?.before ?? master1.loudness;
+	const final = master1.loudness;
+	const finalCurves = normalized?.curves ?? curves.mix;
+	const finalOffsetHops = normalized ? 0 : preHops;
+	const finalMeters = normalized ?? stemMeters.mix ?? null;
+	const delivery = master1.normalized?.delivery ?? null;
+	const gainDb = master1.normalized?.gainDb ?? null;
+	const grHop = master1.normalized?.reductionDb ?? new Float32Array(rangeHops);
+	let audibleHops = 0;
+	// without normalisation: the converged delivery a loudness fix stores with its analysis (`analysis.delivery`: the
+	// preview plays the export's gain), solved only when the check will offer one (the mix is off the target or over the
+	// ceiling)
+	let fixDelivery: Record<string, unknown> | null = null;
+	const off =
+		fin(before.integrated) &&
+		(Math.abs(before.integrated - preset.integratedLufs) > SOUND_CHECK_THRESHOLDS.loudnessToleranceLu ||
+			before.truePeakDb > preset.truePeakDb + SOUND_CHECK_THRESHOLDS.truePeakToleranceDb);
+	if (!normalize && whole && off) {
+		t = Date.now();
+		const { normalized: n } = await master({
+			measureOnly: true,
+			normalize: { targetLufs: preset.integratedLufs, truePeakDb: preset.truePeakDb },
+		}).catch((e) => {
+			throw rendering(e);
+		});
+		const d = n?.delivery;
+		if (d && fin(d.params.gainDb))
+			fixDelivery = {
+				targetLufs: preset.integratedLufs,
+				truePeakDbtp: preset.truePeakDb,
+				gainDb: r3(d.params.gainDb),
+				limiterCeilingDbtp: d.params.ceilingDb,
+				passes: d.passes,
+				ceilingLimited: d.ceilingLimited,
+				deliveredLufs: fin(d.pcm.integrated) ? r3(d.pcm.integrated) : null,
+			};
+		lap('fix', t);
 	}
-	lap('delivery', t);
 	// curves over the range: index 0 = rangeStart
 	const crop = (c: Float32Array, off: number) => c.subarray(off, off + rangeHops);
 	const mixMomentary = crop(loudnessCurve(finalCurves, 0.4), finalOffsetHops);
@@ -2178,11 +2089,18 @@ export async function checkSequence(
 		dryRun: (commands) => dryRun(doc, seq.id, commands, env.registries),
 		commandFix: (label, commands, safe, why) => commandFix(projectId, label, commands, safe, why),
 	};
-	const probed = probes.finish();
-	await edgeFindings(fctx, probed.bursts);
-	harshFindings(fctx, rows, probed.presence);
+	const bursts = CLICK_STEMS.flatMap((stem) =>
+		(stemMeters[stem]?.clicks ?? []).map((burst) => ({ stem, burst })),
+	);
+	await edgeFindings(fctx, bursts);
+	const presence: Partial<Record<'sfx' | 'music' | 'dialogue', Float32Array>> = {};
+	for (const s of ['sfx', 'music', 'dialogue'] as const) {
+		const p = stemMeters[s]?.presence;
+		if (p) presence[s] = p;
+	}
+	harshFindings(fctx, rows, presence);
 	await layerFindings(fctx, rows);
-	endingFindings(fctx, tap.result());
+	endingFindings(fctx, finalMeters?.edges ?? null);
 	arcFindings(
 		fctx,
 		mixShortTerm,
@@ -2598,23 +2516,23 @@ export async function checkSequence(
 
 	// ── REFERENCE (P6-E8): the delivered mix against the reference profile (rows: warnings and infos, never errors) ──
 	let reference: SoundCheckReport['reference'];
-	if (refProfile && profileMeter) {
+	const profiled = finalMeters?.profile;
+	if (refProfile && profiled) {
 		t = Date.now();
 		progress(0.9, 'Comparing with the reference profile');
-		const measured = profileMeter.finish(sequencePicture(doc, seq, range));
-		if (measured.unscorable)
+		if (profiled.unscorable)
 			warnings.push({
 				code: 'W_REFERENCE_UNSCORABLE',
-				message: `The mix is ${measured.unscorable}: it is not compared with the reference profile`,
+				message: `The mix is ${profiled.unscorable}: it is not compared with the reference profile`,
 			});
 		else {
-			if (measured.truncated)
+			if (profiled.truncated)
 				warnings.push({
 					code: 'W_REFERENCE_TRUNCATED',
 					message: `Only the first ${Math.round(REFERENCE_PROFILE_LIMITS.maxSec / 60)} minutes are compared with the reference profile`,
 				});
 			reference = referenceFindings({
-				measured,
+				measured: profiled,
 				profile: refProfile,
 				source: opts.profileId === undefined ? 'sequence' : 'request',
 				seq,

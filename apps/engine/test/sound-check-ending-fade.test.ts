@@ -4,7 +4,8 @@
 // fades out over its last half second ends; a mix cut at a loud frame, or one that only dips, still does not.
 import { createEmptyProject, createSeededIdSource } from '@jasper/project';
 import { describe, expect, it } from 'vitest';
-import { EdgeTap, endingFindings, type FindingIssue } from '../src/sound-design/check-findings.ts';
+import { endingFindings, type FindingIssue } from '../src/sound-design/check-findings.ts';
+import { EdgeTap } from '../src/sound-design/stem-meters.ts';
 
 const SR = 48_000;
 

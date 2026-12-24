@@ -1,17 +1,19 @@
-// The jasper-mg program (ARCHITECTURE §10.2): where it is and its startup probe.
+// jasper-mg binary resolution and startup probe (ARCHITECTURE §10.2):
+// JASPER_MG → native/mg/target/release/jasper-mg (dev checkout) → packaged resources/bin/jasper-mg.
 import { execFile } from 'node:child_process';
 import { ENV } from '@jasper/config';
 import {
-	type NativeResolution,
+	type NativeBinaryResolution,
 	type ResolveNativeOptions,
 	resolveNativeBinary,
 } from '../tools/native-binary.ts';
 
-export type MgBinaryResolution = NativeResolution;
+export type MgBinaryResolution = NativeBinaryResolution;
 export type ResolveMgOptions = ResolveNativeOptions;
 
-export const resolveMgBinary = (opts: ResolveMgOptions = {}): MgBinaryResolution =>
-	resolveNativeBinary({ name: 'jasper-mg', crate: 'mg', env: ENV.MG, build: 'pnpm mg:build' }, opts);
+export function resolveMgBinary(opts: ResolveMgOptions = {}): MgBinaryResolution {
+	return resolveNativeBinary({ name: 'jasper-mg', crate: 'mg', env: ENV.MG, build: 'pnpm mg:build' }, opts);
+}
 
 type MgVersionInfo = {
 	name: string;

@@ -191,7 +191,8 @@ JasperEditor/
 ├── scripts/
 │   ├── check-tokens.mjs          # S05:DT-002 lint
 │   ├── make-fixtures.mjs         # generates fixtures/media/* with ffmpeg (gitignored outputs)
-│   └── mg-build.mjs              # builds native/mg if cargo exists, else prints a skip notice (exit 0)
+│   ├── mg-build.mjs              # builds native/mg if cargo exists, else prints a skip notice (exit 0)
+│   └── audio-build.mjs           # the same for native/audio
 ├── fixtures/media/               # generated test media (gitignored)
 ├── e2e/                          # Playwright smoke tests (wave 3)
 ├── native/mg/                    # Rust workspace: jasper-mg CLI + templates (fframes)
@@ -200,6 +201,7 @@ JasperEditor/
 │   ├── crates/jasper-mg-templates/
 │   ├── crates/jasper-mg-cli/     # binary "jasper-mg"
 │   └── fixtures/*.json           # sample specs
+├── native/audio/                 # Rust workspace: jasper-audio (mixer, limiter, loudness, AAC in pieces)
 ├── apps/
 │   ├── web/                      # @jasper/web — Vite SPA + PWA (the only UI)
 │   │   ├── index.html, vite.config.ts, public/{manifest.webmanifest, sw.js, theme-boot.js, icons/}
@@ -347,7 +349,7 @@ The SPA always uses **relative URLs** (`/api/...`). On startup `apps/web/src/run
   tmp/                                       # wiped on start
 ```
 
-`@jasper/config` exposes `resolveAppdir({argv, env})`, `appdirPaths(appdir)`, `DEFAULT_ENGINE_PORT = 47900`, env names (`JASPER_APPDIR`, `JASPER_PORT`, `JASPER_DEV`, `JASPER_LOCAL_TOKEN`, `JASPER_WEB_DIR`, `JASPER_FFMPEG`, `JASPER_FFPROBE`, `JASPER_MG`, `JASPER_REMOTION_LICENSE_KEY`, `JASPER_BROWSER_EXECUTABLE`; for `jasper-mcp`: `JASPER_ENGINE_URL`, `JASPER_ENGINE_TOKEN`, `JASPER_ENGINE_ENTRY`, `JASPER_MCP_ENTRY`), `desktopAppdir()` and `parseEngineRuntime()`.
+`@jasper/config` exposes `resolveAppdir({argv, env})`, `appdirPaths(appdir)`, `DEFAULT_ENGINE_PORT = 47900`, env names (`JASPER_APPDIR`, `JASPER_PORT`, `JASPER_DEV`, `JASPER_LOCAL_TOKEN`, `JASPER_WEB_DIR`, `JASPER_FFMPEG`, `JASPER_FFPROBE`, `JASPER_MG`, `JASPER_AUDIO` (path of `jasper-audio`, or `off` for the JavaScript audio engine), `JASPER_REMOTION_LICENSE_KEY`, `JASPER_BROWSER_EXECUTABLE`; for `jasper-mcp`: `JASPER_ENGINE_URL`, `JASPER_ENGINE_TOKEN`, `JASPER_ENGINE_ENTRY`, `JASPER_MCP_ENTRY`), `desktopAppdir()` and `parseEngineRuntime()`.
 
 ---
 
@@ -624,6 +626,7 @@ apps/engine/src/
   uploads/               # resumable chunked upload (S04:IN-005)
   projects/              # ProjectStore over the filesystem (envelope, atomic writes, versions, view, leases)
   export/                # planner (native | remotion), native filtergraph builder, output verification
+  audio/                 # decode, mixdown, delivery (loudness, limiter, AAC); audio/native drives jasper-audio (wp-notes/audio-native.md)
   remotion/              # bundle cache, selectComposition/renderMedia/renderStill, license key
   fonts/                 # curated catalog from @fontsource packages + the user font library (<appdir>/fonts), /api/fonts, /fonts/*
   mg/                    # (WP-2G) jasper-mg resolution, capability, render jobs, cache, /api/motion-graphics/*
@@ -883,6 +886,7 @@ Root `package.json` scripts (WP-00 creates; later packages must not rename them)
 | `pnpm format` | `biome format --write .` |
 | `pnpm build` | `pnpm -r --if-present build` (web: `vite build`; engine: esbuild ESM bundle `dist/engine.mjs` + remotion bundle; desktop: main/preload) |
 | `pnpm mg:build` | `node scripts/mg-build.mjs` (cargo release build of `native/mg`, skip with exit 0 if cargo missing) |
+| `pnpm audio:build` | `node scripts/audio-build.mjs` (cargo release build of `native/audio`, skip with exit 0 if cargo missing) |
 | `pnpm fixtures` | `node scripts/make-fixtures.mjs` (ffmpeg `testsrc2`/`sine` clips: `clip-a.mp4` 10 s 1080p30 H.264+AAC stereo, `clip-b.mp4` 6 s 720p25, `tone.wav`, `still.png`, `vfr-phone.mp4` rotated 90°) |
 | `pnpm e2e` | `node scripts/e2e-prepare.mjs && playwright test` |
 | `pnpm verify` | `pnpm lint && pnpm typecheck && pnpm test && pnpm build` |

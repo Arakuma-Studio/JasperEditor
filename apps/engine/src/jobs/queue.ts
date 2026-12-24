@@ -27,6 +27,7 @@ import {
 	type JobSubmit,
 	NON_RETRYABLE_CODES,
 	type ProgressExtra,
+	SERIAL_JOB_GROUPS,
 } from './types.ts';
 
 const LANE_RANK: Record<EngineJob['priority'], number> = { interactive: 0, user: 1, background: 2 };
@@ -388,6 +389,12 @@ export class JobQueue {
 			[...this.entries.values()].some(
 				(e) => e.job.kind === 'export' && (e.job.state === 'running' || e.job.state === 'cancelling'),
 			);
+		const busyGroups = new Set<string>();
+		for (const e of this.entries.values())
+			if (e.job.state === 'running' || e.job.state === 'cancelling') {
+				const g = SERIAL_JOB_GROUPS[e.job.kind];
+				if (g) busyGroups.add(g);
+			}
 		let used = this.usedSlots;
 		let besideExport =
 			pauseBg &&
@@ -397,6 +404,8 @@ export class JobQueue {
 					(RUNS_DURING_EXPORT.has(e.job.kind) && e.granted > 0),
 			);
 		for (const e of queued) {
+			const group = SERIAL_JOB_GROUPS[e.job.kind];
+			if (group && busyGroups.has(group)) continue;
 			const aside = pauseBg && e.job.priority === 'background';
 			if (aside && !(besideExport && RUNS_DURING_EXPORT.has(e.job.kind))) continue;
 			if (!this.runners.has(e.job.kind)) continue;
@@ -410,6 +419,7 @@ export class JobQueue {
 			else continue;
 			if (aside) besideExport = false;
 			used += grant;
+			if (group) busyGroups.add(group);
 			this.launch(e, grant);
 		}
 	}

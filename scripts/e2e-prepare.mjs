@@ -51,6 +51,7 @@ if (process.env.E2E_SKIP_BUILD !== '1') {
 	// export skips with that reason. E2E_SKIP_MG=1 leaves the binary as it is.
 	if (process.env.E2E_SKIP_MG !== '1') run('node', ['scripts/mg-build.mjs']);
 	run('node', ['scripts/native-build.mjs', 'raster']);
+	run('node', ['scripts/audio-build.mjs']);
 	run('pnpm', ['--filter', '@jasper/engine', 'build']);
 	run('pnpm', ['--filter', '@jasper/engine', 'build:remotion']);
 	run('pnpm', ['--filter', '@jasper/web', 'build']);

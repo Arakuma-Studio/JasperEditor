@@ -74,6 +74,15 @@ export const ARTIFACT_JOB_KINDS: ReadonlySet<JobKind> = new Set([
 	'mg-render',
 ]);
 
+/**
+ * Job kinds of which one runs at a time, by group: the sound jobs render a whole mix each and mostly wait for the same
+ * cores and thread, so side by side each only finishes when the last one does.
+ */
+export const SERIAL_JOB_GROUPS: Partial<Record<JobKind, string>> = {
+	'sound-check': 'sound-render',
+	'sound-listen': 'sound-render',
+};
+
 /** Codes that are not worth retrying until something changes (S04:JB-021). */
 export const NON_RETRYABLE_CODES: ReadonlySet<string> = new Set([
 	'BINARY_MISSING',

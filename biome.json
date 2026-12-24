@@ -17,6 +17,7 @@
       "!**/docs/research",
       "!**/fixtures/media",
       "!**/native/mg/target",
+      "!**/native/audio/target",
       "!**/pnpm-lock.yaml",
       "!**/.stage",
       "!**/*.css",

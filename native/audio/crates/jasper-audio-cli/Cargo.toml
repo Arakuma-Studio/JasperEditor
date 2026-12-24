@@ -1,0 +1,16 @@
+[package]
+name = "jasper-audio-cli"
+description = "jasper-audio: decode through ffmpeg pipes, mix, normalise, encode in parallel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "jasper-audio"
+path = "src/main.rs"
+
+[dependencies]
+jasper-audio-dsp = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
