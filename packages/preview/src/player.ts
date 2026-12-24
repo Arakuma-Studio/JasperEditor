@@ -743,6 +743,8 @@ export class Player {
 	/** Idle: looks for frames that cannot be drawn before they are reached. */
 	private probe(t0: number): boolean {
 		while (performance.now() - t0 < 2 * SPARE_MS) {
+			// (looking asks for the pictures: a seek is not to wait behind those of the whole sequence)
+			if (this.drawings.waiting) return false;
 			const p = this.refusals!.next();
 			if (!p) return false;
 			if (p.frame >= this.doc!.durationFrames || p.frame < 0) continue;

@@ -155,6 +155,11 @@ export class Drawings {
 		return this.entry(b, index).error;
 	}
 
+	/** More is asked for than the engine is drawing. */
+	get waiting(): boolean {
+		return this.queue.length > 0;
+	}
+
 	private async send(): Promise<void> {
 		while (this.queue.length && this.sending < 2) {
 			let pixels = 0;
