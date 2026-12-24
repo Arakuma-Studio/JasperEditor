@@ -5,18 +5,22 @@
 import {
 	ADVANCED_MAX_SHADOW_TILES,
 	basisView,
+	buildTitleSolid,
 	type CameraState,
 	GLSL_COLOR,
 	GLSL_HASH,
 	GLSL_UV,
 	type LightState,
+	type Mat3,
 	type Matrix4,
 	type Mesh,
 	mat4Apply,
 	mat4Mul,
 	type ParsedModel,
 	resolveIncludes,
+	type SolidGeometry,
 	type SurfaceState,
+	shapesOfAlpha,
 	type Vec3,
 } from '@jasper/project';
 import { ENV_ATLAS, ENV_ROUGHNESS, HDR_SHOULDER_GLSL } from './hdr.ts';
@@ -195,10 +199,11 @@ void main() {
 `;
 
 /**
- * Lit surfaces. `atlas`: the prefiltered environment comes as an atlas (frame program), else as the mip levels of one
- * texture.
+ * Lit surfaces. It has two outputs: the light of the scene, and what glass lets through. `both` writes them to two
+ * targets and reads the prefiltered environment from the mip levels of one texture; the frame program draws one target
+ * at a time (`scene`, `glass`) and reads the environment from an atlas.
  */
-export const mainFs = (atlas: boolean): string => `#version 300 es
+export const mainFs = (output: 'both' | 'scene' | 'glass'): string => `#version 300 es
 precision highp float;
 precision highp sampler2D;
 in vec3 v_world;
@@ -239,13 +244,18 @@ uniform sampler2D u_transBack;
 uniform mat4 u_viewProj;
 uniform vec2 u_targetSize;
 uniform float u_zoomPx; // output px per world unit at distance 1
-layout(location = 0) out vec4 o;
-layout(location = 1) out vec4 o1;
+${
+	output === 'both'
+		? 'layout(location = 0) out vec4 o;\nlayout(location = 1) out vec4 o1;'
+		: output === 'scene'
+			? 'layout(location = 0) out vec4 o;\nvec4 o1;'
+			: 'vec4 o;\nlayout(location = 0) out vec4 o1;'
+}
 const float PI = 3.14159265;
 ${FX_GLSL}
 ${HDR_SHOULDER_GLSL}
 ${ENV_LEVEL_GLSL}
-${envReadGlsl(atlas)}
+${envReadGlsl(output !== 'both')}
 ${RELIEF_GLSL}
 vec4 L(int l, int k) { return texelFetch(u_lights, ivec2(k, l), 0); }
 vec4 T(int t, int k) { return texelFetch(u_tiles, ivec2(k, t), 0); }
@@ -839,7 +849,11 @@ export function writeSurface(o: Float32Array, at: number, s: SurfaceState, rampR
 }
 
 /** A tint ramp baked to `RAMP_SIZE` RGBA8 texels, in the signal as the stops are stored. */
-export function bakeRamp(s: NonNullable<SurfaceState['ramp']>, o: Uint8Array, at: number): void {
+export function bakeRamp(
+	s: NonNullable<SurfaceState['ramp']>,
+	o: Uint8Array | Uint8ClampedArray,
+	at: number,
+): void {
 	const st = [...s.stops].sort((a, b) => a.at - b.at);
 	for (let i = 0; i < RAMP_SIZE; i++) {
 		const t = i / (RAMP_SIZE - 1);
@@ -1016,6 +1030,57 @@ export function primitiveMesh(p: ParsedModel['primitives'][number]): Mesh {
 		if (p.uvs) v.set(p.uvs.subarray(i * 2, i * 2 + 2), i * 9 + 6);
 	}
 	return { vertices: v, indices: p.indices, stride: 9 };
+}
+
+/** Where a picture has pixels: [x0, y0, x1, y1] inclusive, or null. `each` sees every drawn pixel. */
+export function inkBounds(
+	data: Uint8ClampedArray | Uint8Array,
+	width: number,
+	height: number,
+	each?: (alpha: number, x: number, y: number) => void,
+): [number, number, number, number] | null {
+	let x0 = width;
+	let y0 = height;
+	let x1 = -1;
+	let y1 = -1;
+	let i = 3;
+	for (let y = 0; y < height; y++)
+		for (let x = 0; x < width; x++, i += 4) {
+			const a = data[i]!;
+			if (a === 0) continue;
+			each?.(a, x, y);
+			if (x < x0) x0 = x;
+			if (x > x1) x1 = x;
+			if (y < y0) y0 = y;
+			if (y > y1) y1 = y;
+		}
+	return x1 >= x0 ? [x0, y0, x1, y1] : null;
+}
+
+/** The solid (layer px) of the alpha of a picture; `toLayer` maps its pixels to the layer. */
+export function tracedSolid(
+	data: Uint8ClampedArray | Uint8Array,
+	width: number,
+	[x0, y0, x1, y1]: readonly [number, number, number, number],
+	toLayer: Mat3,
+	g: SolidGeometry,
+	outputScale: number,
+): Mesh | null {
+	const alpha = (x: number, y: number) => data[((y + y0) * width + (x + x0)) * 4 + 3]!;
+	const place = (p: [number, number]): [number, number] => {
+		const px = p[0] + x0;
+		const py = p[1] + y0;
+		const X = toLayer[0]! * px + toLayer[1]! * py + toLayer[2]!;
+		const Y = toLayer[3]! * px + toLayer[4]! * py + toLayer[5]!;
+		const W = toLayer[6]! * px + toLayer[7]! * py + toLayer[8]!;
+		return [X / W, Y / W];
+	};
+	const shapes = shapesOfAlpha(x1 - x0 + 1, y1 - y0 + 1, alpha).map((s) => ({
+		outer: s.outer.map(place),
+		holes: s.holes.map((h) => h.map(place)),
+	}));
+	// Bevels, plates and extrusion are in layer px, as the outline now is.
+	return shapes.length ? buildTitleSolid(shapes, g, outputScale) : null;
 }
 
 /** The layer's x and y axes in the world, unit length. */

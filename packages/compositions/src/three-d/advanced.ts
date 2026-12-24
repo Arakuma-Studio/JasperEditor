@@ -208,7 +208,7 @@ function progs(gl: WebGL2RenderingContext): Progs {
 	gl.bindBuffer(gl.ARRAY_BUFFER, null);
 	p = {
 		shadow: link(gl, MESH_VS, advanced3d.SHADOW_FS, 'shadow'),
-		main: link(gl, MESH_VS, advanced3d.mainFs(false), 'surface'),
+		main: link(gl, MESH_VS, advanced3d.mainFs('both'), 'surface'),
 		depth: link(gl, MESH_VS, advanced3d.DEPTH_FS, 'depth'),
 		back: link(gl, FULL_VS, advanced3d.backFs(false), 'background'),
 		dof: link(gl, FULL_VS, advanced3d.DOF_FS, 'depth of field'),

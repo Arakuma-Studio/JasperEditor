@@ -46,7 +46,8 @@ import { placedIn, placeUniforms, settle, settled } from './placed.ts';
 import { runPlan, type Texture, uniform } from './plan-passes.ts';
 import { type SourcePicture, type SourceScene, solid } from './source.ts';
 
-const MAX_DEPTH = 16;
+/** Nested sequences drawn inside one another. */
+export const MAX_DEPTH = 16;
 /** Frames that share one list of nearby clips. */
 const BUCKET = 64;
 

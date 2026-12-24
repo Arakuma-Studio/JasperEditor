@@ -1,5 +1,6 @@
 // What the planner asks of its host. Everything is answered at once: a host loads and measures before it plans.
-import type { FxPixels, Lut, OcioConfig, Rational } from '@jasper/project';
+import type { FxPixels, HdrImage, Lut, OcioConfig, ParsedModel, Rational } from '@jasper/project';
+import type { BakeRequest } from '../contract.ts';
 import type { BakePlanner } from './bakes.ts';
 import type { Emitter } from './emit.ts';
 import type { VideoFacts } from './media.ts';
@@ -11,6 +12,15 @@ export type PlanAssets = {
 	colorConfig?(mediaId: string): OcioConfig | null;
 	/** An image media whose pixels a simulation reads while planning. */
 	pixels?(mediaId: string): FxPixels | null;
+	/**
+	 * RGBA of one picture of a request (`index` as in `SourceUse`): solid text is traced from its letters. Asked for the
+	 * frames that need it only; a host that has not drawn it yet throws and plans again.
+	 */
+	baked?(request: BakeRequest, index: number): FxPixels | null;
+	/** A 3D model and the straight RGBA8 base colour picture of each of its primitives. */
+	model?(mediaId: string): { model: ParsedModel; textures: readonly (FxPixels | null)[] } | null;
+	/** A Radiance panorama. */
+	panorama?(mediaId: string): HdrImage | null;
 };
 
 export type PlanOptions = {
@@ -30,12 +40,15 @@ export type PlanOptions = {
 	fileFacts?(url: string): VideoFacts | null;
 	bakes: BakePlanner;
 	assets?: PlanAssets;
+	/** A preview: Draft 3D of the sequence counts (no lights, shadows or depth of field). */
+	preview?: boolean;
 };
 
 /** What every planner of a range shares. */
 export type PlanEnv = {
 	emit: Emitter;
 	scale: number;
+	preview: boolean;
 	bakes: BakePlanner;
 	assets: PlanAssets;
 	facts(mediaId: string, fallback: Rational, height: number): VideoFacts;

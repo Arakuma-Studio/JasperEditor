@@ -1,6 +1,7 @@
 // A range of frames of a sequence as frame programs: everything constant is prepared once, `frame` is cheap.
-import type { RenderSnapshot, RGBA } from '@jasper/project';
+import type { RenderSnapshot, RenderVisualClip, RGBA } from '@jasper/project';
 import {
+	DRAW_LIST_VERSION,
 	EMPTY,
 	FRAME_PROGRAM_VERSION,
 	type FrameRange,
@@ -15,7 +16,7 @@ import { assumedVideoColor, type VideoFacts } from './media.ts';
 import type { PlanOptions } from './options.ts';
 import { placeUniforms } from './placed.ts';
 import { uniform } from './plan-passes.ts';
-import { SequencePlanner } from './scene.ts';
+import { MAX_DEPTH, SequencePlanner } from './scene.ts';
 
 export type PreparedRange = {
 	header: RangeHeader;
@@ -24,6 +25,13 @@ export type PreparedRange = {
 	/** The record of a sequence frame. Frames may be asked in any order; `same` compares with the one asked before. */
 	frame(n: number): FrameRecord;
 };
+
+/** The sequence or one nested in it uses Advanced 3D. */
+function drawsLists(doc: RenderSnapshot, depth = 0): boolean {
+	if (doc.scene3d?.renderer === 'advanced') return true;
+	const nested = (c: RenderVisualClip) => 'nest' in c.source && drawsLists(c.source.nest.snapshot, depth + 1);
+	return depth < MAX_DEPTH && doc.videoTracks.some((t) => t.clips.some(nested));
+}
 
 /**
  * Prepares a range of a snapshot whose expressions are already bound (`bindSnapshotExpressions`): frames then need no
@@ -50,6 +58,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		{
 			emit,
 			scale,
+			preview: !!opts.preview,
 			bakes: opts.bakes,
 			assets: opts.assets ?? {},
 			facts: (id, rate, height) => facts(id, opts.facts, rate, height),
@@ -60,7 +69,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 	const { out } = planner;
 	const { width, height, fps, backgroundColor: bg } = doc.settings;
 	const header: RangeHeader = {
-		version: FRAME_PROGRAM_VERSION,
+		version: drawsLists(doc) ? DRAW_LIST_VERSION : FRAME_PROGRAM_VERSION,
 		...out,
 		scale,
 		sequence: { id: doc.sequenceId, width, height },
