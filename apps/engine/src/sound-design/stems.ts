@@ -11,7 +11,6 @@ import type { ChildProcess } from 'node:child_process';
 import type { Layout } from '@jasper/audio-dsp';
 import {
 	type AudioClip,
-	type AudioStream,
 	type Clip,
 	type ClipReader,
 	isSfxClip,
@@ -21,7 +20,8 @@ import {
 	readEssentialSound,
 	type Sequence,
 } from '@jasper/project';
-import { clipDecodeArgs, hasSoxr, needsSampleExactDecode, PcmStreamReader } from '../audio/decode.ts';
+import { ClipDecoders } from '../audio/clip-decoders.ts';
+import { hasSoxr } from '../audio/decode.ts';
 import type { MixSource } from '../audio/mixdown.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 
@@ -58,7 +58,7 @@ export type StemsResult = {
 	samples: number;
 	/** Stems rendered (an empty clip set is not). */
 	rendered: string[];
-	/** ffmpeg decoders started (one per clip span, shared by the stems). */
+	/** ffmpeg decoders of single clips started (shared by the stems; the others read the shared source chunks). */
 	decoders: number;
 };
 
@@ -158,11 +158,13 @@ class TeeReader implements ClipReader {
 /** Decoders by clip span; a span opened again after all its readers closed starts a new decoder. */
 class SharedDecoders {
 	private readonly open = new Map<string, SharedClip>();
-	started = 0;
-	constructor(
-		private readonly o: Pick<StemsOptions, 'ff' | 'snapshot' | 'media' | 'signal' | 'onSpawn'>,
-		private readonly soxr: boolean,
-	) {}
+	private readonly decoders: ClipDecoders;
+	constructor(o: Pick<StemsOptions, 'ff' | 'snapshot' | 'media' | 'signal' | 'onSpawn'>, soxr: boolean) {
+		this.decoders = new ClipDecoders({ ...o, soxr });
+	}
+	get started(): number {
+		return this.decoders.started;
+	}
 	/** After every stem rendered a block: closes the decoders no reader uses any more. */
 	sweep(): void {
 		for (const [k, v] of this.open)
@@ -175,39 +177,23 @@ class SharedDecoders {
 	closeAll(): void {
 		for (const v of this.open.values()) v.close();
 		this.open.clear();
+		this.decoders.close();
 	}
 	reader(
 		clip: RenderAudioClip,
 		at: { offset: number; length: number; sampleRate: number },
 	): ClipReader | null {
+		// clips of the shared source chunks need no tee: every mixer reads the same chunks
+		const direct = this.decoders.shared(clip, at);
+		if (direct) return direct;
 		const key = `${clip.clipId}|${at.offset}|${at.length}|${at.sampleRate}`;
 		const live = this.open.get(key);
 		// share only while the span's beginning is still buffered (mixers open a clip in the same block)
 		if (live && !live.trimmed) return new TeeReader(live);
-		const m = this.o.media(clip.mediaId);
-		if (!m) return null;
-		const stream =
-			m.streams.find((s) => s.index === clip.channels.streamIndex) ??
-			m.streams.find((s) => s.type === 'audio');
-		if (!stream) return null;
-		const { args, channels } = clipDecodeArgs({
-			clip,
-			path: m.path,
-			stream: stream as AudioStream,
-			fps: this.o.snapshot.settings.fps,
-			sampleRate: at.sampleRate,
-			offset: at.offset,
-			length: at.length,
-			soxr: this.soxr,
-			sampleExact: needsSampleExactDecode(m, stream),
-		});
-		const child = this.o.ff.spawnRaw(args, {
-			...(this.o.signal ? { signal: this.o.signal } : {}),
-			...(this.o.onSpawn ? { onSpawn: this.o.onSpawn } : {}),
-		});
-		this.started++;
+		const own = this.decoders.own(clip, at);
+		if (!own) return null;
 		live?.close();
-		const shared = new SharedClip(channels, new PcmStreamReader(channels, child));
+		const shared = new SharedClip(own.channels, own);
 		this.open.set(key, shared);
 		return new TeeReader(shared);
 	}

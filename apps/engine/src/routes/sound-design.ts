@@ -30,6 +30,7 @@
 // The cue route also runs the engine's cue sources (scene, beat, pixel: sound-design/engine-cues.ts) when asked; what is
 // still being analysed comes back as `W_ANALYSIS_PENDING` with the job ids, never silently left out.
 
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import {
 	type EngineCue,
@@ -58,6 +59,7 @@ import {
 import { mgRegistry } from '@jasper/mg-templates';
 import {
 	bindExpressions,
+	canonicalJson,
 	defaultRegistries,
 	deriveCues,
 	dialogueSpans,
@@ -113,6 +115,20 @@ import type { SoundService } from '../sounds/service.ts';
 import type { SceneService } from '../time/scenes.ts';
 import { clientGoneSignal, guarded, HttpError, parseOr400 } from '../tools/reply.ts';
 import { coreServices } from '../tools/services.ts';
+
+/**
+ * The dedupe key of a sound job: the same request of the same revision joins the job already queued or running (each
+ * renders the whole mix). None without a revision, or for a proposal (it can change while the document does not).
+ */
+function soundJobKey<T extends { projectId: string; proposalId?: string | undefined }>(
+	kind: string,
+	request: T,
+	revision: number | null,
+): { dedupeKey?: string } {
+	if (revision === null || request.proposalId) return {};
+	const hash = createHash('sha256').update(canonicalJson(request)).digest('hex').slice(0, 32);
+	return { dedupeKey: `${kind}:${request.projectId}:${revision}:${hash}` };
+}
 
 const round3 = (x: number) => Math.round(x * 1000) / 1000;
 const ENGINE_SOURCES: ReadonlySet<string> = new Set(ENGINE_CUE_SOURCES);
@@ -295,7 +311,7 @@ export default async function soundDesignRoutes(app: FastifyInstance): Promise<v
 			if (!(await agent.projectExists(body.projectId)))
 				throw new HttpError(404, 'PROJECT_NOT_FOUND', `Project not found: ${body.projectId}`);
 			// Refused at once rather than as a failed job: an unknown sequence, a range outside it or over 10 min.
-			const { doc } = await liveDocument(agent, body.projectId);
+			const { doc, revision } = await liveDocument(agent, body.projectId);
 			let seq: ReturnType<typeof planSequence>;
 			try {
 				seq = planSequence(doc, body.sequenceId);
@@ -314,6 +330,7 @@ export default async function soundDesignRoutes(app: FastifyInstance): Promise<v
 				cpuSlots: 1,
 				origin: editor ? { type: 'user' } : { type: 'agent', agentRunId: agentNameOf(req) },
 				projectId: body.projectId,
+				...soundJobKey('sound-listen', { ...body, sequenceId: seq.id }, revision),
 				input: { request: { ...body, sequenceId: seq.id } },
 				stage: 'Waiting',
 			});
@@ -487,7 +504,7 @@ export default async function soundDesignRoutes(app: FastifyInstance): Promise<v
 			if (!(await agent.projectExists(body.projectId)))
 				throw new HttpError(404, 'PROJECT_NOT_FOUND', `Project not found: ${body.projectId}`);
 			// Refused at once rather than as a failed job: an unknown sequence or proposal, a range outside it or over 4 h.
-			const { doc } = await liveDocument(agent, body.projectId);
+			const { doc, revision } = await liveDocument(agent, body.projectId);
 			let wanted = body.sequenceId;
 			if (body.proposalId) {
 				// P6-E5: the proposal must exist (and be about this sequence when one is named); its sequence by default
@@ -537,6 +554,7 @@ export default async function soundDesignRoutes(app: FastifyInstance): Promise<v
 				cpuSlots: 1,
 				origin: editor ? { type: 'user' } : { type: 'agent', agentRunId: who.agent },
 				projectId: body.projectId,
+				...soundJobKey('sound-check', { ...body, sequenceId: seq.id, who }, revision),
 				input: { request: body, who },
 				stage: 'Waiting',
 			});

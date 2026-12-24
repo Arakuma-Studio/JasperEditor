@@ -119,6 +119,14 @@ export function clipDecodeArgs(o: {
 	const channels = clipChannels(clip, o.stream);
 	const map = clip.channels.map;
 	const chain: string[] = [];
+	// The input is read from a whole second at least one second before the span and cut to it once decoded: a decoder
+	// started at the span itself has no previous frame to overlap with (MP3, AAC: 25–50 ms of silence or wrong sound).
+	const seek = o.sampleExact ? 0 : Math.max(0, Math.floor(startSec) - 1);
+	const preRoll = startSec - seek;
+	const cut = preRoll > 0 ? [`atrim=start=${sec(preRoll)}`, 'asetpts=PTS-STARTPTS'] : [];
+	// (played as it is: cut after the resampler, whose filter then starts on the sound before the span too)
+	const plain = !clip.speed.reverse && Math.abs(scale - 1) <= 1e-9 && Math.abs(rate - 1) <= 1e-9;
+	if (!o.sampleExact && !plain) chain.push(...cut);
 	if (o.sampleExact) {
 		const skip = Math.round(startSec * o.stream.sampleRate);
 		if (skip > 0) chain.push(`atrim=start_sample=${skip}`, 'asetpts=PTS-STARTPTS');
@@ -150,6 +158,7 @@ export function clipDecodeArgs(o: {
 		else chain.push(`asetrate=${Math.round(o.stream.sampleRate * scale * rate)}`);
 	}
 	chain.push(`aresample=${sampleRate}:${resamplerArgs(o.soxr)}`);
+	if (!o.sampleExact && plain) chain.push(...cut);
 	if (lead > 0 && !clip.speed.reverse) {
 		const leadSamples = Math.round((lead / FLICKS_PER_SECOND / rate) * sampleRate);
 		chain.push(`adelay=delays=${leadSamples}S:all=1`);
@@ -160,7 +169,7 @@ export function clipDecodeArgs(o: {
 		// sample-exact: read from the start up to the span's end, with room for timestamps that run ahead of the samples
 		...(o.sampleExact
 			? ['-t', sec(startSec + durSec + 0.5)]
-			: ['-ss', sec(startSec), '-t', sec(durSec + 0.25)]),
+			: ['-ss', sec(seek), '-t', sec(preRoll + durSec + 0.25)]),
 		'-i',
 		o.path,
 		'-map',

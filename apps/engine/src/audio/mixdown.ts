@@ -19,7 +19,6 @@ import {
 import { installAudioFxProcessors } from '@jasper/audio-fx';
 import {
 	type AudioStream,
-	type ClipReader,
 	fadeCurve,
 	frameToSample,
 	JOIN_FADE_MS,
@@ -28,7 +27,8 @@ import {
 	type RenderSnapshot,
 } from '@jasper/project';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
-import { clipDecodeArgs, hasSoxr, needsSampleExactDecode, PcmStreamReader } from './decode.ts';
+import { ClipDecoders } from './clip-decoders.ts';
+import { hasSoxr } from './decode.ts';
 import {
 	type DeliveryCodec,
 	type DeliveryOutcome,
@@ -309,39 +309,28 @@ export async function renderPass1(o: MixdownOptions): Promise<MixPass1> {
 			: frameToSample(o.range.end, fps, sr) - frameToSample(o.range.start, fps, sr));
 	const joinFade = pieces.length > 1 ? Math.round((JOIN_FADE_MS / 1000) * sr) : 0;
 	const soxr = await hasSoxr(o.ff);
-	const openClip = (clip: RenderAudioClip, at: { offset: number; length: number; sampleRate: number }) => {
-		if (o.onlyClips && !o.onlyClips.has(clip.clipId)) return null;
-		const m = o.media(clip.mediaId);
-		if (!m) return null;
-		const stream =
-			m.streams.find((s) => s.index === clip.channels.streamIndex) ??
-			m.streams.find((s) => s.type === 'audio');
-		if (!stream) return null;
-		const { args, channels } = clipDecodeArgs({
-			clip,
-			path: m.path,
-			stream,
-			fps,
-			sampleRate: at.sampleRate,
-			offset: at.offset,
-			length: at.length,
-			soxr,
-			sampleExact: needsSampleExactDecode(m, stream),
-		});
-		const child = o.ff.spawnRaw(args, {
-			...(o.signal ? { signal: o.signal } : {}),
-			...(o.onSpawn ? { onSpawn: o.onSpawn } : {}),
-		});
-		return new PcmStreamReader(channels, child) as ClipReader;
-	};
+	const plays = (clip: RenderAudioClip) =>
+		(!o.onlyClips || o.onlyClips.has(clip.clipId)) && (!o.onlyTracks || o.onlyTracks.has(clip.trackId));
 	const sourceLevels = o.clipLevels === 'source';
+	let decoders: ClipDecoders | undefined;
 	const mixerFor = (piece: MixPiece) => {
 		let snapshot = sourceLevels ? withSourceLevels(piece.snapshot) : piece.snapshot;
 		if (o.withoutLoudness && snapshot.audioMix?.loudness)
 			snapshot = { ...snapshot, audioMix: { ...snapshot.audioMix, loudness: null } };
+		decoders?.close();
+		const own = new ClipDecoders({
+			ff: o.ff,
+			snapshot,
+			media: o.media,
+			soxr,
+			signal: o.signal,
+			onSpawn: o.onSpawn,
+			plays,
+		});
+		decoders = own;
 		return new OfflineMixer({
 			snapshot,
-			openClip,
+			openClip: (clip, at) => (o.onlyClips && !o.onlyClips.has(clip.clipId) ? null : own.open(clip, at)),
 			startSample: frameToSample(piece.range.start, fps, sr),
 			...(o.outputLayout ? { outputLayout: o.outputLayout } : {}),
 			...(o.mixdown ? { mixdown: o.mixdown } : {}),
@@ -409,6 +398,7 @@ export async function renderPass1(o: MixdownOptions): Promise<MixPass1> {
 		}
 	} finally {
 		mixer.close();
+		decoders?.close();
 		await fh?.close();
 	}
 	meter?.flush();

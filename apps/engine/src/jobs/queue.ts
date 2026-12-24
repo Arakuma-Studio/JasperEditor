@@ -27,6 +27,7 @@ import {
 	type JobSubmit,
 	NON_RETRYABLE_CODES,
 	type ProgressExtra,
+	SERIAL_JOB_GROUPS,
 } from './types.ts';
 
 const LANE_RANK: Record<EngineJob['priority'], number> = { interactive: 0, user: 1, background: 2 };
@@ -372,8 +373,16 @@ export class JobQueue {
 			[...this.entries.values()].some(
 				(e) => e.job.kind === 'export' && (e.job.state === 'running' || e.job.state === 'cancelling'),
 			);
+		const busyGroups = new Set<string>();
+		for (const e of this.entries.values())
+			if (e.job.state === 'running' || e.job.state === 'cancelling') {
+				const g = SERIAL_JOB_GROUPS[e.job.kind];
+				if (g) busyGroups.add(g);
+			}
 		let used = this.usedSlots;
 		for (const e of queued) {
+			const group = SERIAL_JOB_GROUPS[e.job.kind];
+			if (group && busyGroups.has(group)) continue;
 			if (pauseBg && e.job.priority === 'background') continue;
 			if (!this.runners.has(e.job.kind)) continue;
 			// interactive jobs may also use the headroom: they start while an export holds every slot (S04:JB-012)
@@ -387,6 +396,7 @@ export class JobQueue {
 			else if (avail >= e.minSlots && avail > 0) grant = avail;
 			else continue;
 			used += grant;
+			if (group) busyGroups.add(group);
 			this.launch(e, grant);
 		}
 	}
