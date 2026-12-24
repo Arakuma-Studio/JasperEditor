@@ -650,19 +650,21 @@ export async function solveDelivery(o: {
 	const hops = Math.ceil(o.total / (sr * L.hopSec)) + 1;
 	const timings = { passesMs: 0, encodeMs: 0, decodeMs: 0 };
 	const parallel = Math.max(1, Math.floor(o.parallel ?? 3));
-	const keyFor = (contentHash: string) =>
+	const keyFor = (contentHash: string, total: number) =>
 		deliveryCacheKey({
 			contentHash,
 			sampleRate: sr,
 			channels: o.channels,
-			total: o.total,
+			total,
 			targetLufs: target,
 			truePeakDb: tpTarget,
 			codec: o.codec,
 			soxr: o.soxr,
 		});
-	const key = o.contentHash ? keyFor(o.contentHash) : null;
-	const last = engine ? readNote(await engine.note(keyFor('')), hops) : null;
+	const key = o.contentHash ? keyFor(o.contentHash, o.total) : null;
+	// (of any length: an edit may change it)
+	const noteName = keyFor('', 0);
+	const last = engine ? readNote(await engine.note(noteName), hops) : null;
 	const hit =
 		(key ? cacheGet(key) : undefined) ?? (last && last.contentHash === o.contentHash ? last : undefined);
 	let params: DeliveryParams = { gainDb: initialGainDb, ceilingDb: tpTarget - headroom, correction: null };
@@ -1153,7 +1155,7 @@ export async function solveDelivery(o: {
 	if (engine && o.outPath && !(o.encodedOnly && encoded)) await engine.write(params, o.outPath);
 	const solved = { params: copyParams(params), aim: solvedAim, limited: r.limited };
 	if (key) cacheSet(key, solved);
-	if (engine && o.contentHash) await engine.note(keyFor(''), writeNote(o.contentHash, solved));
+	if (engine && o.contentHash) await engine.note(noteName, writeNote(o.contentHash, solved));
 	let corrHops = 0;
 	let corrMax = 0;
 	for (const v of params.correction ?? []) {

@@ -234,7 +234,7 @@ describe.skipIf(!binary)('native audio engine', () => {
 		expect(Math.abs(measureLoudness(after.encoded!.file).integrated + 24)).toBeLessThan(0.2);
 		// a cut early in the programme moves the rest: it keeps its sound, and the delivery its gain
 		b.tx([{ type: 'range.extract', from: 50, to: 51 }]);
-		const rippled = await render(b, 'native', o, cache);
+		const rippled = await render(b, 'native', { ...o, range: { start: 0, end: 254 } }, cache);
 		expect(rippled.normalized!.delivery).toMatchObject({ passes: 1, encodePasses: 1, truePeakMet: true });
 		expect(Math.abs(measureLoudness(rippled.encoded!.file).integrated + 24)).toBeLessThan(0.2);
 		// without a delivery target the mix itself is encoded
