@@ -34,6 +34,8 @@ vec3 hdrCompress(vec3 premult, float a, float exposure) {
 
 export const EXPAND_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 uniform sampler2D u_src;
 uniform float u_exposure;
 out vec4 o;
@@ -54,6 +56,8 @@ void main() {
 
 export const DOWNSAMPLE_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 uniform sampler2D u_src;
 uniform int u_k;
 uniform ivec2 u_axis;
@@ -190,6 +194,8 @@ export const TONE_MODE: Record<ToneMapping, number> = { none: 0, aces: 1, agx: 2
 /** `top`: every picture has row 0 at the top (frame program); else only the backdrop has. */
 export const compositeFs = (top: boolean): string => /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_scene;
 uniform sampler2D u_trans;
@@ -241,6 +247,8 @@ const MAX_LEVEL = 6;
 
 export const BRIGHT_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 uniform sampler2D u_src;
 uniform float u_threshold;
 uniform float u_exposure;
@@ -268,6 +276,8 @@ void main() {
 // A 4 × 4 tent over the source: the taps sit between texels, so each samples a bilinear 2 × 2.
 export const DOWN_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_src;
 uniform vec2 u_texel;
@@ -285,6 +295,8 @@ void main() {
 
 export const BLUR_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_src;
 uniform vec2 u_step;
@@ -307,6 +319,8 @@ void main() {
 
 export const HIGHPASS_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_src;
 uniform sampler2D u_blurX;
@@ -321,6 +335,8 @@ void main() {
 
 export const STREAK_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_src;
 uniform vec2 u_step;
@@ -345,6 +361,8 @@ void main() {
 
 export const ADD_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_src;
 uniform vec3 u_gain;
@@ -374,6 +392,8 @@ vec2 uvOfDir(vec3 d) {
 
 export const ENV_PRESET_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform int u_preset;
 out vec4 o;
@@ -388,6 +408,8 @@ void main() {
 
 export const ENV_COPY_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_src;
 uniform float u_lod;
@@ -405,6 +427,8 @@ void main() {
 // the source mip of each sample is chosen by its solid angle (Křivánek and Colbert, 2008) so few samples stay smooth.
 export const ENV_PREFILTER_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_src;
 uniform float u_rough;
@@ -454,6 +478,8 @@ void main() {
 // The cosine convolution of the environment: the mean radiance over the hemisphere around N (Lambert's E / π).
 export const ENV_IRRADIANCE_FS = /* glsl */ `#version 300 es
 precision highp float;
+precision highp int;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform sampler2D u_src;
 uniform float u_lod;

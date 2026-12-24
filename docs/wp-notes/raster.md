@@ -35,6 +35,7 @@ caption's box counts its end padding twice on the first line it wraps and covers
 
 - Glyph edges differ by hinting: measured SSIM 0.985 to 1.000 over the style suite.
 - Chrome moves slanted (faux italic) letters to whole pixels; here they stay where the layout puts them (0.964).
+- Letters of an installed font in a bold text use that font's own bold face; Chrome may thicken the regular one.
 - Some texts are only laid out in the browser (`layoutPending`); their box is the document's estimate, as in exports.
 
 ## Refusals

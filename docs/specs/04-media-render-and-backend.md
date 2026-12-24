@@ -273,7 +273,7 @@ registering ─► uploading(progress) ─► probing ─► ready
      └────────► failed(code, retryable) ◄┘         └─► offline (file missing/changed) ─► ready (after relink)
 ```
 
-plus a per-artifact status map: `{proxy_720: 'queued'|'running'|'ready'|'failed', peaks: …, sprite: …, keyframes: …,
+plus a per-artifact status map: `{proxy_720: 'queued'|'running'|'ready'|'failed', peaks: …, sprite: …,
 transcript: …}`.
 
 ### 4.2 Requirements
@@ -369,9 +369,8 @@ feedback.
   aggregated job ("Importing 37 files", with child jobs per file).
 - **IN-010 (P1)** Image sequences: a folder or selection of numbered stills (`name_0001.png`, …) can be imported as
   one video asset at a user-chosen frame rate (default: sequence frame rate).
-- **IN-011 (P0)** Automatic follow-up jobs after a successful probe, in this order and priority: keyframe index
-  (video), poster frame, waveform peaks (if audio), thumbnail sprite, proxy (if IN-004 or PX-003 applies),
-  transcription (if requested). Each is deduplicated by fingerprint (CA-001) so re-importing is free.
+- **IN-011 (P0)** Automatic follow-up jobs after a successful probe, in this order and priority: poster frame,
+  waveform peaks (if audio), thumbnail sprite, proxy (if IN-004 or PX-003 applies), transcription (if requested). Each is deduplicated by fingerprint (CA-001) so re-importing is free.
 - **IN-012 (P1)** Interrupted uploads (tab closed, network loss) resume from the last acknowledged byte when the
   project is reopened in the same browser and the original file is still available (via stored file handle, or by
   asking the user to pick the file again; the fingerprint must match).
@@ -503,8 +502,8 @@ proxies during playback switches source within one second without changing the p
 
 ### 7.4 Media analysis (AN)
 
-- **AN-001 (P0)** Keyframe index per video asset: the list of keyframe timestamps (decoded without full decode). It
-  feeds the stream-copy fast path (RN-010) and optional keyframe snapping in the timeline.
+- **AN-001 (P0)** Keyframe times of a video (without decoding it), read by the features that need them
+  (`apps/engine/src/derivatives/video-index.ts`: the filmstrip); there is no stored artifact.
 - **AN-002 (P1)** Loudness analysis per audio stream: integrated loudness (LUFS), loudness range and true peak;
   displayed in the Project panel "Audio Info" column tooltip and used by "Normalize clip loudness" (sets clip gain
   to reach a target, default -16 LUFS).
@@ -537,7 +536,7 @@ proxies during playback switches source within one second without changing the p
 #### Media cache registry and garbage collection (M3, wp-m3-cachegc)
 
 - **CA-010 (P0)** One registry covers every regenerable file the engine writes, by kind: media cache files
-  (keyframe index, poster, filmstrip, peaks), proxies, baked colour LUTs, warped layers, graphics bakes (layer bake),
+  (poster, filmstrip, peaks), proxies, baked colour LUTs, warped layers, graphics bakes (layer bake),
   motion-graphics renders (composition pre-renders, fframes renders), Motion Templates posters, export outputs,
   rendered frames (stills) and build caches (Remotion bundles, jasper-proc bundle). Entries are found by scanning the
   appdir (the disk is the truth); `engine/cache-index.json` only adds what the disk cannot tell. Media files, processed
@@ -1045,7 +1044,7 @@ The item type, template catalog and inspector UI are specified in the graphics s
 ```ts
 type EngineJob = {
   id: string;
-  kind: 'upload' | 'probe' | 'keyframes' | 'poster' | 'sprite' | 'peaks' | 'proxy' | 'analysis'
+  kind: 'upload' | 'probe' | 'poster' | 'sprite' | 'peaks' | 'proxy' | 'analysis'
       | 'transcription' | 'model-download' | 'export' | 'still' | 'mg-render' | 'browser-download' | 'gc' | 'relink-scan';
   title: string;                         // human readable: "Proxy 720p – Interview A.mov"
   origin: {type: 'user'} | {type: 'agent'; agentRunId: string} | {type: 'system'};
@@ -1069,7 +1068,7 @@ type EngineJob = {
 - **JB-010 (P0)** State machine: `queued → running → succeeded | failed`; `queued | running → cancelling →
   cancelled`; on engine restart, `running → interrupted`. `failed` (retryable), `cancelled` and `interrupted` jobs can
   be retried, which creates a new job linked to the old one.
-- **JB-011 (P0)** Lanes: `interactive` (probe, keyframes, poster, peaks for clips visible on the timeline) preempts
+- **JB-011 (P0)** Lanes: `interactive` (probe, poster, peaks for clips visible on the timeline) preempts
   queue order; then `user` (exports, transcription, stills, explicit proxy requests); then `background` (automatic
   proxies, sprites, analysis, GC). Within a lane: FIFO.
 - **JB-012 (P0)** CPU slots: total slots = logical cores. Each job requests slots (probe 1, peaks 1, proxy 4, export
@@ -1362,7 +1361,7 @@ Capability matrix without any credentials:
 | WP-M1 | Engine skeleton: process model, appdir, auth, capabilities, events, binary self-check | ENG-*, RT-001..004, API 19.1 core |
 | WP-M2 | Asset model, desktop path registration, probing, duplicate detection, clip-mismatch prompt | AS-001..004, IN-001..003, IN-007..009, PB-* |
 | WP-M3 | Job queue, scheduler, journal, Jobs panel and header indicator | JB-* |
-| WP-M4 | Artifacts: keyframes, posters, sprites, peaks, cache, media serving | TH-*, WF-*, AN-001, CA-*, MS-* |
+| WP-M4 | Artifacts: posters, sprites, peaks, cache, media serving | TH-*, WF-*, AN-001, CA-*, MS-* |
 | WP-M5 | Proxies and preview source resolution, proxy toggle | PX-* |
 | WP-M6 | Transcription (whisper-local, models, chunking) and captions creation/paging/export | TR-* |
 | WP-M7 | Render planner + native composite + audio mix + presets + Export mode | RP-*, RN-020..032, EX-* |

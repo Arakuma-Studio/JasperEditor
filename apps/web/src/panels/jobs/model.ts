@@ -29,7 +29,6 @@ function groupOf(job: Pick<EngineJob, 'kind'>): JobGroupId {
 		case 'mg-render':
 			return 'graphics';
 		case 'probe':
-		case 'keyframes':
 		case 'poster':
 		case 'sprite':
 		case 'peaks':

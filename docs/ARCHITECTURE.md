@@ -316,7 +316,7 @@ The SPA always uses **relative URLs** (`/api/...`). On startup `apps/web/src/run
   projects/<projectId>/project.jasper-view   # view state (S01:SES-004)
   projects/<projectId>/versions/<savedAt>.jasper
   media/<mediaKey>/<originalName>            # managed copies (uploads)
-  cache/<fingerprintHex>/<kind>-<paramsHash>.<ext>   # derivatives: poster, sprite, peaks, proxy, keyframes
+  cache/<fingerprintHex>/<kind>-<paramsHash>.<ext>   # derivatives: poster, sprite, peaks, proxy
   mg/<renderKey>/{master.mov, preview.webm, poster.png}
   renders/<jobId>/output.<ext>
   remotion/bundle/                           # cached Remotion serveUrl (dev); packaged builds ship a prebuilt bundle
@@ -619,7 +619,7 @@ apps/engine/src/
   jobs/                  # queue: lanes, CPU slots, dedupe, cancel (process tree kill), journal, restart recovery (S04 §17)
   tools/ffmpeg.ts        # spawn wrapper with -progress pipe:1 (R-NVL §4.1), binary resolution + self-check (S04:ENG-011)
   media/                 # fingerprint (S01:AST-003), registry (media-index.json), probe → MediaProbe (S01 shape, S04 PB rules)
-  derivatives/           # poster, sprite+index, peaks, keyframe index, proxy-720/540 (R-NVL §5.1–§5.5)
+  derivatives/           # poster, sprite+index, peaks, proxy-720/540 (R-NVL §5.1–§5.5)
   uploads/               # resumable chunked upload (S04:IN-005)
   projects/              # ProjectStore over the filesystem (envelope, atomic writes, versions, view, leases)
   export/                # planner (native | remotion), native filtergraph builder, output verification
@@ -682,7 +682,6 @@ Events (`{id, type, createdAt, projectId?, payload}`): `engine.heartbeat`, `capa
 
 | Kind | Recipe | Output |
 |---|---|---|
-| `keyframes` | `ffprobe -skip_frame nokey … frame=pts_time` | JSON seconds list |
 | `poster` | `-ss <10%> -frames:v 1 -vf scale=320:-2` | JPEG |
 | `sprite` | adaptive interval (S04:TH-002), 160 px tiles, ≤100 per sheet | `sprite.json` + `sprite/<n>.jpg` |
 | `peaks` | `ffmpeg -vn -ac <ch> -ar 8000 -f f32le pipe:1` → max-abs 100/s per channel in a worker thread | `peaks.json` header + `peaks/<stream>.bin` |

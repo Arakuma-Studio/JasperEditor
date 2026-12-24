@@ -137,6 +137,28 @@ const solidText = ({ text }: Setup, base: string | SurfaceValues, more: Record<s
 	} as never;
 };
 
+/** A look that only paints the letters. */
+const face = (finish: string, ...more: string[]) =>
+	({
+		id: 'fx',
+		effectId: 'jasper.title-look',
+		effectVersion: 1,
+		enabled: true,
+		params: {},
+		appearance: {
+			v: 1,
+			seed: 1,
+			palette: {},
+			light: { source: 'look', angle: anim(225), altitude: anim(45) },
+			layers: ['face', ...more].map((type) => ({
+				id: type,
+				type,
+				enabled: true,
+				params: type === 'face' ? { finish: anim(finish) } : {},
+			})),
+		},
+	}) as unknown as RenderVisualClip['effects'][number];
+
 const CASES: Record<string, Case> = {
 	'layers, a spot light with shadows and an ambient light': {
 		psnr: 40,
@@ -157,6 +179,15 @@ const CASES: Record<string, Case> = {
 			s.tile.threeD!.positionZ = anim(80);
 			light(s.doc, 'environment', { intensity: 100 });
 			s.doc.scene3d.toneMapping = 'aces';
+		},
+	},
+	'a solid whose letters wear a look': {
+		psnr: 38,
+		members: ['text'],
+		set(s) {
+			solidText(s, 'gold');
+			s.text.effects.push(face('metal'));
+			light(s.doc, 'environment', { intensity: 100 });
 		},
 	},
 	'rough glass over the sequence and an opaque layer': {
@@ -383,6 +414,8 @@ describe.runIf(CHROME)('Advanced 3D as a frame program', { timeout: 300_000 }, (
 		const range = plan(doc);
 		expect(range.frames[0]!.unsupported).toEqual([]);
 		expect(range.header.version).toBe(DRAW_LIST_VERSION);
+		// Without it Mesa hashes and importance-samples with 16-bit ints.
+		for (const p of range.tables.programs) expect(p.fragment).toContain('precision highp int;');
 		const card = doc.videoTracks[0]!.clips[0]!.source as { mediaId: string };
 		const got = await draw(range, (id) =>
 			id === card.mediaId || id === 'env' ? goldenCard() : goldenTile(),
@@ -401,17 +434,16 @@ describe.runIf(CHROME)('Advanced 3D as a frame program', { timeout: 300_000 }, (
 		};
 		const px = await page.evaluate((r) => referenceAdvanced(r), reference);
 		const want = { ...got, data: new Uint8Array(Buffer.from(px, 'base64')) };
-		if (process.env.THREE_D_DEBUG) await dump(_, got, want);
 		const d = diffImages(got, want);
 		expect(d.psnr, formatDiff(d)).toBeGreaterThan(c.psnr);
 	});
-});
 
-async function dump(name: string, got: Rgba8, want: Rgba8): Promise<void> {
-	const { encodePng } = await import('@jasper/testkit/png');
-	const { writeFileSync } = await import('node:fs');
-	const both = rgba8(got.width, got.height * 2);
-	both.data.set(got.data);
-	both.data.set(want.data, got.data.length);
-	writeFileSync(`/tmp/ns/3d-${name.replace(/\W+/g, '-').slice(0, 24)}.png`, encodePng(both));
-}
+	it.each([
+		['a rim', face('flat', 'rim')],
+		['glass', face('glass')],
+	])('refuses a solid of letters %s gives another outline', (_, look) => {
+		const { doc, text: title } = setup({ members: ['text'], psnr: 0, set: (s) => solidText(s, 'gold') });
+		title.effects.push(look);
+		expect(plan(doc).frames[0]!.unsupported.map((u) => u.feature)).toEqual(['3D solid']);
+	});
+});

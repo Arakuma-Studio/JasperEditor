@@ -79,15 +79,9 @@ function workerMain(
 			} else if (m.type === 'reference' || m.type === 'frame') {
 				if (!tracker) throw new Error('tracker not initialised');
 				const img = new Uint8Array(m.buf);
-				// Hold-out regions grow by ~4 px at 1080p: the occluder's motion-blurred edge.
 				const hold =
 					m.holdout?.length && size
-						? G.rasterizeHoldout(
-								m.holdout,
-								size.width,
-								size.height,
-								Math.max(2, Math.round(size.width / 480)),
-							)
+						? G.rasterizeHoldout(m.holdout, size.width, size.height, G.holdoutGrow(size.width))
 						: null;
 				const r = m.type === 'reference' ? tracker.reference(img, hold) : tracker.track(img, hold);
 				port.postMessage({ type: 'result', frame: m.frame, ...r });

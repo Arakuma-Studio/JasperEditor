@@ -88,6 +88,8 @@ macOS and Windows builds that have ever been run ([`docs/gaps.md`](docs/gaps.md)
 - The LGPL FFmpeg that ships with the app: `pnpm ffmpeg:lgpl` (see "FFmpeg (LGPL)" below). Dev works without
   it; `pnpm e2e`, packaged builds and any non-dev engine need it for the Remotion render path.
 - Optional: cargo for `jasper-raster`, which draws text, captions and shapes without a browser (`pnpm raster:build`).
+- Optional: cargo for `jasper-track`, the native trackers and picture analyses (`pnpm track:build`); without it they run
+  in JavaScript, many times slower.
 - Optional: cargo for the `jasper-mg` motion-graphics renderer (`pnpm mg:build`, also run by `pnpm e2e` when
   cargo is installed; without it motion graphics export through Remotion and the native motion-graphic smoke
   test skips with that reason).
@@ -1315,7 +1317,7 @@ Alpha delivery, Photoshop interchange and a gamut check (`docs/wp-notes/title-lo
 
 ## Media cache
 
-The engine keeps everything it can make again — waveforms, posters, filmstrips, keyframe indexes, proxies, baked
+The engine keeps everything it can make again — waveforms, posters, filmstrips, proxies, baked
 colour LUTs, warped layers (tracking / keyframed Motion), graphics bakes, motion-graphics renders, export outputs,
 rendered frames, build caches — in one cache under the appdir. **Edit ▸ Preferences ▸ Media Cache…** shows how much
 each kind uses, split into *in use* (running exports, projects open in an editor, files written in the last minutes),
@@ -1349,7 +1351,7 @@ benchmark, and the CI workflow (`.github/workflows/ci.yml`: lint, typecheck, tes
 pull request). Shared helpers live in `@jasper/testkit`.
 
 ```bash
-pnpm fixtures && pnpm mg:build && pnpm raster:build   # optional first: some engine tests skip without them
+pnpm fixtures && pnpm mg:build && pnpm raster:build && pnpm track:build   # optional first: some engine tests skip without them
 pnpm verify              # lint + typecheck + unit/integration tests + build
 pnpm e2e                 # builds jasper-mg (if cargo), engine + web + jasper-mcp, then Playwright (headless Chrome) against the built engine
 pnpm e2e:desktop         # Electron under xvfb: packaged-like and dev mode, screenshots in test-results/, then the clipboard check
@@ -1470,6 +1472,7 @@ All 30 production Playwright checks in `smoke`, `editing`, `transitions`, `media
 | `pnpm build` | web (`vite build`), engine (`dist/engine.mjs`), desktop (`dist-electron/`), MCP server (`apps/mcp/dist/jasper-mcp.mjs`) |
 | `pnpm mcp:build` | only the MCP server: esbuild bundle `apps/mcp/dist/jasper-mcp.mjs` (one executable file) |
 | `pnpm raster:build` | cargo release build of `native/raster` (`jasper-raster`); exits 0 without cargo |
+| `pnpm track:build` | cargo release build of `native/track` (`jasper-track`); exits 0 without cargo |
 | `pnpm mg:build` | cargo release build of `native/mg` (`jasper-mg`); exits 0 without cargo |
 | `pnpm fixtures` | generates test media with ffmpeg |
 | `pnpm ffmpeg:lgpl` | fetches (Linux, Windows) or builds (macOS) the pinned LGPL FFmpeg 7.1 and assembles the Remotion binaries directory in `vendor/ffmpeg-lgpl/` |

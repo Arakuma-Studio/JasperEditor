@@ -63,7 +63,6 @@ export class JobError extends Error {
 /** Artifact job kinds re-queued automatically after an engine restart (S04:JB-030). */
 export const ARTIFACT_JOB_KINDS: ReadonlySet<JobKind> = new Set([
 	'probe',
-	'keyframes',
 	'poster',
 	'sprite',
 	'peaks',

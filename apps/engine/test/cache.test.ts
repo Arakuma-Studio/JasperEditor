@@ -57,7 +57,7 @@ function put(path: string, bytes = 1000, ageMs = 30 * DAY): string {
 async function derivativesReady(app: TestApp, key: string): Promise<void> {
 	const status = async () =>
 		(await app.inject({ method: 'GET', url: `/api/media/${key}`, headers: H })).json() as MediaStatus;
-	const kinds = ['poster', 'keyframes', 'sprite', 'peaks'] as const;
+	const kinds = ['poster', 'sprite', 'peaks'] as const;
 	const first = await status();
 	await Promise.all(
 		kinds.map(async (kind) => {
@@ -677,7 +677,7 @@ describe('removed artifacts come back on demand (S04:CA-004)', () => {
 		vi.useFakeTimers({ toFake: ['Date'] });
 		vi.setSystemTime(Date.now() + 10 * 60 * 1000);
 		const r = await cache.clean('all', ['media-cache']);
-		expect(r.removedEntries).toBeGreaterThanOrEqual(4);
+		expect(r.removedEntries).toBeGreaterThanOrEqual(3);
 		const s = await status();
 		expect(['queued', 'running', 'ready']).toContain(s.derivatives.poster!.state);
 		await derivativesReady(app, m.mediaKey);

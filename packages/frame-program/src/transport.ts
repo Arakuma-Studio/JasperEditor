@@ -185,7 +185,10 @@ const json = (kind: number, value: unknown) =>
 	chunk(kind, [], new TextEncoder().encode(JSON.stringify(value)));
 const data = (d: DataBlock) => chunk(CHUNK.data, [d.transient ? 1 : 0], d.bytes);
 
-/** The whole stream of a range at once. */
+/**
+ * The whole stream of a range at once, every table before the first frame: an executor that frees transient data after the
+ * next frame can only draw ranges of one frame written like this. `RangeWriter` writes along with the planner.
+ */
 export function encodeRange(range: FrameRange): Uint8Array {
 	const w = new RangeWriter(range.tables);
 	const parts = [w.head(range.header), ...range.frames.flatMap((f) => w.frame(f)), w.end()];

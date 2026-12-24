@@ -96,7 +96,7 @@ describe('uploads (S04:IN-005)', () => {
 		const status = (
 			await app.inject({ method: 'GET', url: `/api/media/${media.mediaKey}`, headers: H })
 		).json();
-		for (const kind of ['keyframes', 'peaks', 'poster', 'sprite']) {
+		for (const kind of ['peaks', 'poster', 'sprite']) {
 			expect(status.derivatives[kind].state).not.toBe('none');
 		}
 		expect((await put(uploadId, bytes.length, Buffer.alloc(1))).statusCode).toBe(404);

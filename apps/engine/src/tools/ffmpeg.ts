@@ -337,6 +337,12 @@ export class Ffmpeg {
 	 * LgplFilterError for a GPL-only filter argument.
 	 */
 	spawnRaw(args: readonly string[], opts: SpawnOptions = {}): ChildProcess {
+		const { bin, args: full } = this.rawCommand(args);
+		return spawnTool(bin, full, opts);
+	}
+
+	/** The command `spawnRaw` runs, for a native tool that starts FFmpeg itself. */
+	rawCommand(args: readonly string[]): { bin: string; args: string[] } {
 		const bin = this.need('ffmpeg');
 		// Synchronous: the demuxer whitelist when this binary's list is already known (any earlier run or probe).
 		const inputs = fileInputCount(args);
@@ -344,7 +350,7 @@ export class Ffmpeg {
 		if (few && !knownDemuxerLists.has(bin)) void demuxerWhitelist(bin);
 		const full = restrictInputs(args, few ? knownDemuxerLists.get(bin) : null);
 		assertLgplGraphArgs(full);
-		return spawnTool(bin, ['-hide_banner', '-nostdin', '-loglevel', 'error', ...full], opts);
+		return { bin, args: ['-hide_banner', '-nostdin', '-loglevel', 'error', ...full] };
 	}
 
 	/** `ffprobe -v error -print_format json …` parsed. */
