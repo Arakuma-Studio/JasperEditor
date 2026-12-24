@@ -62,7 +62,7 @@ impl Target {
         self.width as u64 * self.height as u64 * self.format.bytes() * u64::from(self.samples.max(1)) * if self.mipmaps { 4 } else { 3 } / 3
     }
 
-    /// A new texture (with a framebuffer unless it is an integer format, which is only read).
+    /// A new texture with a framebuffer.
     pub fn new(cx: &Context, width: u32, height: u32, format: Format, mipmaps: bool) -> Result<Self> {
         if width == 0 || height == 0 || width > 16384 || height > 16384 {
             return Err(Error::new("E_JOB_INVALID", format!("a {width}x{height} texture is out of range")));
@@ -80,18 +80,16 @@ impl Target {
             for (p, v) in [(0x2801, f), (0x2800, f), (0x2802, 0x812F), (0x2803, 0x812F)] {
                 (gl.TexParameteri)(TEXTURE_2D, p, v);
             }
-            if !matches!(format, Format::R16ui | Format::Rgba16ui) {
-                (gl.GenFramebuffers)(1, &mut fbo);
-                (gl.BindFramebuffer)(FRAMEBUFFER, fbo);
-                let at = if format == Format::Depth24 { DEPTH_ATTACHMENT } else { COLOR_ATTACHMENT0 };
-                (gl.FramebufferTexture2D)(FRAMEBUFFER, at, TEXTURE_2D, tex, 0);
-                let s = (gl.CheckFramebufferStatus)(FRAMEBUFFER);
-                if s != 0x8CD5 {
-                    (gl.DeleteFramebuffers)(1, &fbo);
-                    (gl.DeleteTextures)(1, &tex);
-                    let _ = cx.check("texture");
-                    return Err(Error::new("E_NO_GPU", format!("this GPU cannot draw into {format:?} textures")).detail(format!("{s:#x}")));
-                }
+            (gl.GenFramebuffers)(1, &mut fbo);
+            (gl.BindFramebuffer)(FRAMEBUFFER, fbo);
+            let at = if format == Format::Depth24 { DEPTH_ATTACHMENT } else { COLOR_ATTACHMENT0 };
+            (gl.FramebufferTexture2D)(FRAMEBUFFER, at, TEXTURE_2D, tex, 0);
+            let s = (gl.CheckFramebufferStatus)(FRAMEBUFFER);
+            if s != 0x8CD5 {
+                (gl.DeleteFramebuffers)(1, &fbo);
+                (gl.DeleteTextures)(1, &tex);
+                let _ = cx.check("texture");
+                return Err(Error::new("E_NO_GPU", format!("this GPU cannot draw into {format:?} textures")).detail(format!("{s:#x}")));
             }
         }
         let t = Self { tex, fbo, width, height, format, mipmaps, samples: 0, fresh_mips: false };
@@ -135,11 +133,13 @@ pub struct Targets {
     /// Bytes of every texture handed out or free.
     used: u64,
     limit: u64,
+    /// Refuses to go over the limit.
+    pub strict: bool,
 }
 
 impl Targets {
     pub fn new(limit: u64) -> Self {
-        Self { free: vec![], used: 0, limit }
+        Self { free: vec![], used: 0, limit, strict: true }
     }
 
     pub fn take(&mut self, cx: &Context, width: u32, height: u32, format: Format, mipmaps: bool) -> Result<Target> {
@@ -163,8 +163,8 @@ impl Targets {
             self.used -= old.bytes();
             old.delete(&cx.gl);
         }
-        if self.used + need > self.limit {
-            return Err(Error::new("E_GPU_MEMORY", "a frame needs more texture memory than allowed"));
+        if self.strict && self.used + need > self.limit {
+            return Err(Error::new("E_GPU_MEMORY", "the pictures of a job take more memory than allowed"));
         }
         let make = || if samples > 0 { Target::buffer(cx, width, height, format, samples) } else { Target::new(cx, width, height, format, mipmaps) };
         let t = match make() {

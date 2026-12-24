@@ -86,7 +86,13 @@ impl Cuda {
             (self.lib.error_name)(r, &mut s);
             if s.is_null() { format!("CUDA error {r}") } else { CStr::from_ptr(s).to_string_lossy().into_owned() }
         };
-        Err(Error::new(if r == 2 { "E_GPU_MEMORY" } else { "E_CUDA" }, format!("{what} failed")).detail(name))
+        let code = match r {
+            2 => "E_GPU_MEMORY",
+            // Unavailable, invalid or destroyed contexts, ECC and hardware faults, launches that killed the context, unknown.
+            46 | 201 | 214 | 220 | 226 | 700 | 702 | 709 | 714..=719 | 999 => "E_DEVICE_LOST",
+            _ => "E_CUDA",
+        };
+        Err(Error::new(code, format!("{what} failed")).detail(name))
     }
 
     /// Makes the context current on this thread.
@@ -271,6 +277,11 @@ pub fn dev_to_array(src: CUdeviceptr, src_pitch: usize, dst: CUarray, width: usi
 pub fn host_to_array(src: &[u8], dst: CUarray, width: usize, rows: usize) -> CUDA_MEMCPY2D {
     assert!(src.len() >= width * rows);
     CUDA_MEMCPY2D { srcMemoryType: 1, srcHost: src.as_ptr().cast(), srcPitch: width, dstMemoryType: ARRAY, dstArray: dst, WidthInBytes: width, Height: rows, ..Default::default() }
+}
+/// Main memory with tight rows to a device buffer.
+pub fn host_to_dev(src: &[u8], dst: CUdeviceptr, dst_pitch: usize, width: usize, rows: usize) -> CUDA_MEMCPY2D {
+    assert!(src.len() >= width * rows);
+    CUDA_MEMCPY2D { srcMemoryType: 1, srcHost: src.as_ptr().cast(), srcPitch: width, dstMemoryType: DEVICE, dstDevice: dst, dstPitch: dst_pitch, WidthInBytes: width, Height: rows, ..Default::default() }
 }
 /// Mapped texture to a device buffer.
 pub fn array_to_dev(src: CUarray, dst: CUdeviceptr, dst_pitch: usize, width: usize, rows: usize) -> CUDA_MEMCPY2D {

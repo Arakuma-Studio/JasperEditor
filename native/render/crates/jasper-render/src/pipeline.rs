@@ -2,10 +2,12 @@
 //! decoder lanes, this thread (OpenGL), and the encoder's output thread (muxing). A `Machine` keeps the GPU, its decoders,
 //! compiled programs and open files from one job to the next.
 use crate::bakes::{Budget, Pixels, RasterSetup, Shelf};
+use crate::color::OutputColor;
 use crate::cuda::Cuda;
 use crate::demux::Video;
-use crate::error::{Error, Result};
+use crate::error::{with_patience, Error, Result};
 use crate::ff::FileSource;
+use crate::gl::yuv::{Form, Planes};
 use crate::gl::{Context, Device};
 use crate::nvdec::Nvdec;
 use crate::nvenc::{Encoder, Nvenc, Settings};
@@ -38,11 +40,32 @@ pub struct Options {
     pub discard: bool,
     /// GPU memory for pictures: half for passes, a fifth for stills and text, the rest for decoded frames.
     pub memory: u64,
+    /// Machines like this one that may work at the same time.
+    pub machines: usize,
+}
+
+/// What a machine takes besides `Options::memory` (contexts, decoders, the encoder), and what it leaves to others, measured
+/// with 1080p footage. It uses about three quarters of `memory` at its peak.
+const FIXED: u64 = 1700 << 20;
+const SPARE: u64 = 300 << 20;
+const LEAST: u64 = 512 << 20;
+
+impl Options {
+    /// Less memory and fewer decoders when the card has not enough left.
+    fn within(mut self, free: u64) -> Self {
+        let room = (free / self.machines.max(1) as u64).saturating_sub(FIXED + SPARE) * 4 / 3;
+        if room < self.memory {
+            self.memory = room.clamp(LEAST.min(self.memory), self.memory);
+            let lanes = if self.memory < 768 << 20 { 2 } else { 4 };
+            self.pool.gpu_lanes = self.pool.gpu_lanes.min(lanes);
+        }
+        self
+    }
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pool: Config { gpu_lanes: 6, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_host: 256, stock_rgba: 24, stock_least: 18, memory: 0, host_memory: 4 << 30 }, batch: 8, window: 768, device: None, lenient: false, discard: false, memory: 2 << 30 }
+        Self { pool: Config { gpu_lanes: 6, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_host: 256, stock_rgba: 24, stock_least: 18, memory: 0, host_memory: 4 << 30 }, batch: 8, window: 768, device: None, lenient: false, discard: false, memory: 2 << 30, machines: 1 }
     }
 }
 
@@ -81,12 +104,21 @@ pub struct Setup {
     pub extension: Option<String>,
     #[serde(default)]
     pub encoder: Settings,
-    /// Encode with ffmpeg and these arguments, from 8-bit RGBA (`["-c:v","prores_ks","-profile:v","3"]`).
+    /// Encode with ffmpeg and these arguments, from RGBA (`["-c:v","prores_ks","-profile:v","3"]`).
     #[serde(default)]
     pub ffmpeg: Option<Vec<String>>,
     /// Arguments of an ffmpeg encoder used when there is no NVENC, e.g. `["-c:v","libopenh264","-b:v","12M"]`.
     #[serde(default)]
     pub fallback_encoder: Vec<String>,
+    /// Bits per channel of the output: 8, 10 for HEVC, 9 to 16 for ffmpeg, which then gets 16-bit RGBA. More than 8 need a
+    /// range planned for them.
+    #[serde(default = "eight")]
+    pub depth: u8,
+    /// `ffmpeg` gets the transparency of the picture, straight, instead of the picture over black.
+    #[serde(default)]
+    pub alpha: bool,
+    #[serde(default)]
+    pub color: OutputColor,
     /// Paths by `mediaId`, and of derived files by `file`.
     #[serde(default)]
     pub media: HashMap<String, PathBuf>,
@@ -95,6 +127,10 @@ pub struct Setup {
     /// Draws text, captions and shapes.
     #[serde(default)]
     pub raster: Option<RasterSetup>,
+}
+
+fn eight() -> u8 {
+    8
 }
 
 /// What a job tells while it runs.
@@ -326,6 +362,10 @@ pub struct Machine {
 
 impl Machine {
     pub fn open(opt: &Options) -> Result<Self> {
+        with_patience(|| Self::open_now(opt))
+    }
+
+    fn open_now(opt: &Options) -> Result<Self> {
         let cuda = match opt.device {
             None | Some(Device::Cuda(_)) => match Cuda::open(if let Some(Device::Cuda(o)) = opt.device { o } else { 0 }) {
                 Ok(c) => Some(c),
@@ -337,6 +377,7 @@ impl Machine {
             },
             _ => None,
         };
+        let opt = &cuda.as_ref().map_or(Ok(*opt), |c| c.memory().map(|m| opt.within(m.0 as u64)))?;
         let cx = Context::new(opt.device.unwrap_or(if cuda.is_some() { Device::Cuda(0) } else { Device::Any }))?;
         let name = format!("{} ({})", cx.renderer, cx.version);
         let renderer = Renderer::new(cx, cuda.as_ref(), opt.memory / 2, opt.memory / 5)?;
@@ -372,23 +413,33 @@ impl Machine {
         if !even || h.width > 8192 || h.height > 8192 {
             return Err(Error::new("E_JOB_INVALID", format!("output size {}x{} is out of range", h.width, h.height)));
         }
+        let (deep, rgba) = (setup.depth > 8, setup.stills || setup.ffmpeg.is_some());
+        if !(8..=16).contains(&setup.depth) || deep && (setup.stills || !rgba && setup.depth != 10) || setup.alpha && setup.ffmpeg.is_none() {
+            return Err(Error::new("E_JOB_INVALID", format!("this output has no {} bits{}", setup.depth, if setup.alpha { " with transparency" } else { "" })));
+        }
+        if deep && h.depth != 16 {
+            return Err(Error::new("E_JOB_INVALID", "a range planned for 8 bits cannot give more"));
+        }
+        setup.color.check()?;
+        let table = setup.color.table()?.map(Arc::new);
         let output = || setup.output.clone().ok_or_else(|| Error::new("E_JOB_INVALID", "the setup names no output"));
         let cuts = setup.cuts.as_ref().map(|c| Cuts::new(c, h.start)).transpose()?;
-        let piped = |pixels, encoder: &[String]| -> Result<Out> {
-            let p = Piped { path: output()?, cuts: cuts.clone(), extension: setup.extension.clone().unwrap_or_else(|| "mp4".into()), size, fps, pixels, encoder: encoder.to_vec(), first: h.start.into(), events: events.clone(), now: None };
+        let piped = |pixels: &str, encoder: &[String]| -> Result<Out> {
+            let p = Piped { path: output()?, cuts: cuts.clone(), extension: setup.extension.clone().unwrap_or_else(|| "mp4".into()), size, fps, pixels: pixels.into(), color: setup.color.clone(), encoder: encoder.to_vec(), first: h.start.into(), events: events.clone(), now: None };
             Ok(Out::Ffmpeg(p.open()?, vec![]))
         };
         let nvenc = self.nvenc.clone();
+        let planes = setup.ffmpeg.as_deref().filter(|_| !setup.stills && !self.opt.discard).and_then(|e| Planes::of(e, size));
         let mut out = match &nvenc {
             _ if self.opt.discard => Out::Nothing,
             _ if setup.stills => Out::Stills(setup.output.clone(), setup.picture, VecDeque::new()),
-            _ if setup.ffmpeg.is_some() => piped("rgba", setup.ffmpeg.as_deref().unwrap_or_default())?,
+            _ if setup.ffmpeg.is_some() => piped(planes.map_or(if deep { "rgba64le" } else { "rgba" }, |p| p.1), setup.ffmpeg.as_deref().unwrap_or_default())?,
             Some(nv) => {
-                let files = Arc::new(Mutex::new(Files::new(output()?, cuts.clone(), setup.encoder.codec()?, size, fps, h.start.into(), events.clone())));
+                let files = Arc::new(Mutex::new(Files::new(output()?, cuts.clone(), setup.encoder.codec()?, size, fps, setup.depth, setup.color.clone(), h.start.into(), events.clone())));
                 let f = files.clone();
                 let open = || {
                     let f = f.clone();
-                    Encoder::new(nv, h.width, h.height, fps, &setup.encoder, move |p| f.lock().unwrap_or_else(PoisonError::into_inner).packet(&p))
+                    Encoder::new(nv, h.width, h.height, fps, deep, &setup.color, &setup.encoder, move |p| f.lock().unwrap_or_else(PoisonError::into_inner).packet(&p))
                 };
                 let e = match open() {
                     // The card is full, or has no session left: once more without what this machine keeps for the next job.
@@ -402,7 +453,7 @@ impl Machine {
                 Out::Nvenc(e, files)
             }
             None if setup.fallback_encoder.is_empty() => return Err(Error::new("E_NO_ENCODER", "no NVENC and the setup names no fallback encoder")),
-            None => piped("nv12", &setup.fallback_encoder)?,
+            None => piped(if deep { "p010le" } else { "nv12" }, &setup.fallback_encoder)?,
         };
         let encoder = match out {
             Out::Nvenc(..) => "nvenc",
@@ -410,7 +461,7 @@ impl Machine {
             Out::Stills(..) => "stills",
             Out::Nothing => "none",
         };
-        self.renderer.begin(size, setup.stills || setup.ffmpeg.is_some())?;
+        self.renderer.begin(size, Form { rgba: rgba && planes.is_none(), deep, alpha: setup.alpha, bt2020: setup.color.matrix == 9, table: table.is_some(), planes: planes.map(|p| p.0) }, table)?;
         self.pool.begin(cancel.clone());
         self.shelf.begin(setup.raster.clone());
         let Self { renderer, pool, shelf, videos, opt, cuda, .. } = self;
@@ -441,7 +492,7 @@ impl Machine {
             Ok(n) => n,
             Err(e) => {
                 // Pictures of a stopped job must not hold the decoders' buffers.
-                renderer.begin(size, true)?;
+                renderer.begin(size, Form { rgba: true, ..Form::default() }, None)?;
                 return Err(e);
             }
         };
@@ -545,6 +596,7 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
                 }
                 for (i, number) in numbers.iter().enumerate() {
                     let mut rgba = Vec::new();
+                    r.start_read(i)?;
                     r.read_back(i, &mut rgba)?;
                     if writing.len() >= 8 {
                         if let Some(t) = writing.pop_front() {
@@ -560,6 +612,12 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
             Out::Ffmpeg(w, buf) => {
                 for i in 0..n {
                     let t = Instant::now();
+                    if i == 0 {
+                        r.start_read(0)?;
+                    }
+                    if i + 1 < n {
+                        r.start_read(i + 1)?;
+                    }
                     r.read_back(i, buf)?;
                     time.download += t.elapsed().as_secs_f64();
                     let t = Instant::now();

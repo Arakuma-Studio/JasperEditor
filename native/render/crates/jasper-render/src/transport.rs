@@ -336,6 +336,9 @@ pub struct Header {
     pub width: u32,
     pub height: u32,
     pub fps: Rate,
+    /// 16: the finished pictures have more than 8 bits.
+    #[serde(default)]
+    pub depth: u32,
     pub start: i32,
     pub end: i32,
 }

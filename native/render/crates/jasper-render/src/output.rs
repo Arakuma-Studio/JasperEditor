@@ -1,4 +1,5 @@
 //! Where finished frames go: MP4 files (whole or in chunks), an ffmpeg encoder, pictures.
+use crate::color::OutputColor;
 use crate::demux::Codec;
 use crate::error::{Error, Result};
 use crate::ff;
@@ -65,8 +66,9 @@ pub struct Piped {
     pub extension: String,
     pub size: (u32, u32),
     pub fps: (u32, u32),
-    /// "nv12" or "rgba".
-    pub pixels: &'static str,
+    /// "nv12", "p010le", "rgba", "rgba64le" or planes.
+    pub pixels: String,
+    pub color: OutputColor,
     pub encoder: Vec<String>,
     pub first: i64,
     pub events: Events,
@@ -85,12 +87,12 @@ impl Piped {
 
     fn start(&mut self, n: u64) -> Result<()> {
         let path = self.cuts.as_ref().map_or_else(|| self.path.clone(), |_| chunk(&self.path, self.first + n as i64, &self.extension));
-        self.now = Some((ff::FileWriter::create(&part(&path), &path, self.size, self.fps, self.pixels, &self.encoder)?, n, path));
+        self.now = Some((ff::FileWriter::create(&part(&path), &path, self.size, self.fps, &self.pixels, &self.color, &self.encoder)?, n, path));
         Ok(())
     }
 
-    /// Picture `n` of the output.
-    pub fn frame(&mut self, n: u64, data: &[u8]) -> Result<()> {
+    /// Picture `n` of the output. `data` comes back as an old buffer.
+    pub fn frame(&mut self, n: u64, data: &mut Vec<u8>) -> Result<()> {
         if n > 0 && self.cuts.as_ref().is_some_and(|c| c.at(n)) {
             self.close(n)?;
             self.start(n)?;
@@ -117,6 +119,9 @@ pub struct Files {
     pub codec: Codec,
     pub size: (u32, u32),
     pub fps: (u32, u32),
+    /// Bits per sample.
+    pub depth: u8,
+    pub color: OutputColor,
     pub headers: Vec<u8>,
     /// Sequence frame of the first picture.
     pub first: i64,
@@ -126,15 +131,16 @@ pub struct Files {
 }
 
 impl Files {
-    pub fn new(path: PathBuf, cuts: Option<Cuts>, codec: Codec, size: (u32, u32), fps: (u32, u32), first: i64, events: Events) -> Self {
-        Self { path, cuts, codec, size, fps, headers: vec![], first, events, now: None, frames: 0 }
+    #[allow(clippy::too_many_arguments)] // A plain record.
+    pub fn new(path: PathBuf, cuts: Option<Cuts>, codec: Codec, size: (u32, u32), fps: (u32, u32), depth: u8, color: OutputColor, first: i64, events: Events) -> Self {
+        Self { path, cuts, codec, size, fps, depth, color, headers: vec![], first, events, now: None, frames: 0 }
     }
 
     pub fn packet(&mut self, p: &Packet) -> Result<()> {
         if self.now.is_none() || self.cuts.as_ref().is_some_and(|c| c.at(p.ts)) {
             self.close()?;
             let path = self.cuts.as_ref().map_or_else(|| self.path.clone(), |_| chunk(&self.path, self.first + p.ts as i64, "mp4"));
-            self.now = Some((Mp4Writer::create(&part(&path), self.codec, self.size, self.fps, self.headers.clone())?, p.ts, path));
+            self.now = Some((Mp4Writer::create(&part(&path), self.codec, self.size, self.fps, self.depth, &self.color, self.headers.clone())?, p.ts, path));
         }
         match &mut self.now {
             Some((w, start, _)) => w.packet(p.data, p.ts.checked_sub(*start).ok_or_else(|| Error::new("E_FRAME_ORDER", "a packet of an earlier chunk"))?, p.key),
@@ -144,8 +150,9 @@ impl Files {
 
     fn close(&mut self) -> Result<()> {
         let Some((w, start, path)) = self.now.take() else { return Ok(()) };
-        let frames = w.finish()?;
-        std::fs::rename(part(&path), &path)?;
+        let frames = w.finish().and_then(|n| Ok(std::fs::rename(part(&path), &path).map(|()| n)?)).inspect_err(|_| {
+            let _ = std::fs::remove_file(part(&path));
+        })?;
         self.frames += frames;
         let bytes = std::fs::metadata(&path)?.len();
         self.events.send(Event::File { path, first: self.first + start as i64, frames, bytes });
@@ -190,8 +197,9 @@ pub fn still(dir: Option<&Path>, format: StillFormat, frame: i32, size: (u32, u3
     };
     let path = dir.join(format!("f{frame:06}.{}", if format == StillFormat::Png { "png" } else { "rgba" }));
     let p = part(&path);
-    std::fs::write(&p, &bytes)?;
-    std::fs::rename(p, &path)?;
+    std::fs::write(&p, &bytes).and_then(|()| std::fs::rename(&p, &path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&p);
+    })?;
     events.send(Event::File { path, first: frame.into(), frames: 1, bytes: bytes.len() as u64 });
     Ok(())
 }

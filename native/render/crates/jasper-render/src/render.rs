@@ -1,9 +1,11 @@
 //! Draws planned frames: brings pictures into textures, runs the passes and leaves NV12 pictures for the encoder.
 //! Everything here runs on the one thread that owns the OpenGL context.
+use crate::color::Cube;
 use crate::cuda::{Cuda, GlResource, Stream, array_to_dev, dev_to_array, host_to_array};
-use crate::error::{Error, Result};
+use crate::error::{with_patience, Error, Result};
 use crate::gl::api::*;
 use crate::gl::program::{Program, Uniform};
+use crate::gl::yuv::Form;
 use crate::gl::{Context, Format, Programs, Target, Targets, yuv};
 use crate::plan::{Act, Plan};
 use crate::pool::{Frame, Layout, Pixels};
@@ -17,15 +19,7 @@ precision highp float;
 uniform highp sampler2D u_source;
 in vec2 v_uv;
 out vec4 o;
-void main() { o = vec4(texture(u_source, v_uv).rgb, 1.0); }
-";
-
-/// The output as it is over black, for pictures instead of video.
-const FLAT: &str = "#version 300 es
-precision highp float;
-uniform highp sampler2D u_rgb;
-out vec4 o;
-void main() { o = vec4(texelFetch(u_rgb, ivec2(gl_FragCoord.xy), 0).rgb, 1.0); }
+void main() { o = texture(u_source, v_uv); }
 ";
 
 /// Frames after which a still picture that was not used is forgotten.
@@ -130,6 +124,16 @@ struct Solid {
     used: u64,
 }
 
+/// Pixel buffers for reading pictures back: one is filled while the other is read.
+struct Pack {
+    buffers: [u32; 2],
+    /// Layout and type `ReadPixels` is asked for, and its bytes per pixel.
+    read: (u32, u32),
+    bytes: usize,
+    /// These are the stored bytes.
+    direct: bool,
+}
+
 pub struct Renderer {
     /// Free input pictures by size and layout, and the encoder pictures.
     inputs: Vec<Shared>,
@@ -160,13 +164,14 @@ pub struct Renderer {
     /// By wrap, filter and mipmaps.
     samplers: [[[u32; 2]; 2]; 3],
     tables: Grown,
-    pbo: Option<(u32, usize)>,
+    pack: Option<Pack>,
     pub cx: Context,
     size: (u32, u32),
     /// The job of the batch being drawn.
     job: usize,
-    /// Finished frames are RGBA for main memory instead of NV12 for an encoder.
-    rgba: bool,
+    /// What finished frames become, and the table for their colours.
+    form: Form,
+    table: Option<(Arc<Cube>, u32)>,
     clock: u64,
 }
 
@@ -264,17 +269,18 @@ impl Renderer {
             dummy,
             samplers,
             tables: Grown::default(),
-            pbo: None,
+            pack: None,
             cx,
             size: (0, 0),
             job: 0,
-            rgba: false,
+            form: Form::default(),
+            table: None,
             clock: 0,
         })
     }
 
-    /// Starts a job. Compiled programs and free textures stay. `rgba`: frames are read as RGBA instead of NV12.
-    pub fn begin(&mut self, size: (u32, u32), rgba: bool) -> Result<()> {
+    /// Starts a job. Compiled programs and free textures stay. `table`: from the colours of the frames to the output's.
+    pub fn begin(&mut self, size: (u32, u32), form: Form, table: Option<Arc<Cube>>) -> Result<()> {
         if let Some(io) = &self.interop {
             io.stream.sync()?;
         }
@@ -295,17 +301,22 @@ impl Renderer {
         self.bound.clear();
         self.last_shape.fill(usize::MAX);
         self.shown.clear();
-        if (size, rgba) != (self.size, self.rgba) {
+        if (size, form) != (self.size, self.form) {
             for mut o in self.outputs.drain(..) {
                 o.res = None;
                 o.tex.delete(&self.cx.gl);
             }
-            if let Some((b, _)) = self.pbo.take() {
-                // SAFETY: own buffer, deleted once.
-                unsafe { (self.cx.gl.DeleteBuffers)(1, &b) };
+            if let Some(p) = self.pack.take() {
+                // SAFETY: own buffers, deleted once.
+                unsafe { (self.cx.gl.DeleteBuffers)(2, p.buffers.as_ptr()) };
             }
-            (self.size, self.rgba) = (size, rgba);
+            (self.size, self.form) = (size, form);
         }
+        if let Some((_, t)) = self.table.take() {
+            // SAFETY: own texture, deleted once.
+            unsafe { (self.cx.gl.DeleteTextures)(1, &t) };
+        }
+        self.table = table.map(|c| self.table_3d(c.size as i32, &c.values).map(|t| (c, t))).transpose()?;
         // Textures of sizes the last job needed.
         for a in self.arrays.drain() {
             // SAFETY: own texture, deleted once.
@@ -389,20 +400,24 @@ impl Renderer {
     /// Gives back every texture. Only between jobs; compiled programs stay.
     pub fn empty(&mut self) -> Result<()> {
         // Another size than the last, so that the finished pictures go as well.
-        self.begin((0, 0), !self.rgba)?;
+        self.begin((0, 0), Form { rgba: !self.form.rgba, ..self.form }, None)?;
         self.targets.clear(&self.cx);
         Ok(())
     }
 
-    /// Runs `make`; when the card is full, once more after making room.
+    /// Runs `make`; when the card is full, again after making room.
     fn with_room<T>(&mut self, make: impl Fn(&mut Self) -> Result<T>) -> Result<T> {
-        match make(self) {
-            Err(e) if e.code == "E_GPU_MEMORY" => {
+        let mut first = true;
+        let r = with_patience(|| {
+            if !std::mem::take(&mut first) {
                 self.relieve();
-                make(self)
+                // What a single frame needs at once may exceed the limit.
+                self.targets.strict = false;
             }
-            r => r,
-        }
+            make(self)
+        });
+        self.targets.strict = true;
+        r
     }
 
     fn target(&mut self, w: u32, h: u32, format: Format, mipmaps: bool) -> Result<Target> {
@@ -503,6 +518,29 @@ impl Renderer {
         self.cx.check("input frames")
     }
 
+    /// A texture of `n`^3 RGB numbers, red fastest.
+    fn table_3d(&self, n: i32, values: &[f32]) -> Result<u32> {
+        if values.len() != (n * n * n * 3) as usize {
+            return Err(Error::new("E_INTERNAL", "a table of the wrong size"));
+        }
+        let (gl, mut tex) = (&self.cx.gl, 0);
+        // SAFETY: a name written to a local; the values were counted.
+        unsafe {
+            (gl.GenTextures)(1, &mut tex);
+            (gl.ActiveTexture)(TEXTURE0);
+            (gl.BindTexture)(TEXTURE_3D, tex);
+            (gl.TexStorage3D)(TEXTURE_3D, 1, RGB32F, n, n, n);
+            (gl.TexParameteri)(TEXTURE_3D, 0x2801, NEAREST);
+            (gl.TexParameteri)(TEXTURE_3D, 0x2800, NEAREST);
+            (gl.TexSubImage3D)(TEXTURE_3D, 0, 0, 0, 0, n, n, n, RGB, FLOAT, values.as_ptr().cast());
+        }
+        self.cx.check("3D table").inspect_err(|_| {
+            // SAFETY: own texture, deleted once.
+            unsafe { (gl.DeleteTextures)(1, &tex) }
+        })?;
+        Ok(tex)
+    }
+
     /// A picture or table that stays between frames.
     fn fixed(&mut self, source: usize, index: i32, picture: &Picture) -> Result<(u32, Option<Target>)> {
         let clock = self.clock;
@@ -532,17 +570,9 @@ impl Renderer {
                 (t.tex, Some(t), t.bytes())
             }
             (SourceKind::Lut3d { size, data }, _) => {
-                let (n, d) = (*size as i32, block(*data)?);
-                let (gl, mut tex) = (&self.cx.gl, 0);
-                // SAFETY: the block holds size^3 RGB floats (checked by the reader).
-                unsafe {
-                    (gl.GenTextures)(1, &mut tex);
-                    (gl.ActiveTexture)(TEXTURE0);
-                    (gl.BindTexture)(TEXTURE_3D, tex);
-                    (gl.TexStorage3D)(TEXTURE_3D, 1, RGB32F, n, n, n);
-                    (gl.TexSubImage3D)(TEXTURE_3D, 0, 0, 0, 0, n, n, n, RGB, FLOAT, d.bytes.as_ptr().cast());
-                }
-                self.cx.check("3D table")?;
+                let d = block(*data)?;
+                let values: Vec<f32> = d.bytes.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect();
+                let tex = self.table_3d(*size as i32, &values)?;
                 (tex, None, d.bytes.len() as u64)
             }
             _ => return Err(Error::new("E_INTERNAL", "a source without its picture")),
@@ -673,9 +703,9 @@ impl Renderer {
         Ok((out, owned))
     }
 
-    /// A picture brought to the output size, opaque.
+    /// A picture brought to the output size.
     fn cover(&mut self, tex: u32) -> Result<Target> {
-        let t = self.target(self.size.0, self.size.1, Format::Rgba8, false)?;
+        let t = self.target(self.size.0, self.size.1, if self.form.deep { Format::Rgba16f } else { Format::Rgba8 }, false)?;
         let p = self.programs.get(&self.cx, COPY, None)?;
         // SAFETY: a texture of this context; both filters exist for every colour texture.
         unsafe {
@@ -1141,7 +1171,12 @@ impl Renderer {
         let list: Vec<&Job> = jobs.iter().flatten().collect();
         self.bring_in(&list)?;
         let t1 = Instant::now();
-        let finish = self.programs.get(&self.cx, if self.rgba { FLAT } else { yuv::FROM_RGB }, None)?;
+        let finish = self.programs.get(&self.cx, &yuv::finish(self.form), None)?;
+        let store = match (self.form.rgba, self.deep()) {
+            (true, deep) => if deep { Format::Rgba16ui } else { Format::Rgba8 },
+            (false, deep) => if deep { Format::R16ui } else { Format::R8 },
+        };
+        let rows = self.rows();
         // The picture before this batch, in case it begins with a repetition.
         if let Some(&last) = self.shown.last() {
             self.outputs.swap(0, last);
@@ -1159,18 +1194,27 @@ impl Renderer {
             at = if i == 0 { 0 } else { at + 1 };
             // Before the drawing: its result is already back in the pool, which making room would empty.
             if self.outputs.len() <= at {
-                let o = if self.rgba {
-                    Shared { res: None, tex: Target::new(&self.cx, self.size.0, self.size.1, Format::Rgba8, false)? }
-                } else {
-                    self.with_room(|r| Self::shared(&r.cx, r.interop.as_ref(), r.size.0, r.size.1 * 3 / 2, Format::R8, true))?
-                };
+                let o = self.with_room(|r| Self::shared(&r.cx, r.interop.as_ref().filter(|_| !r.form.rgba && r.form.planes.is_none()), r.size.0, rows, store, true))?;
                 self.outputs.push(o);
             }
             let (rgb, owned) = self.draw(job).map_err(|mut e| {
                 e.message = format!("frame {}: {}", job.frame.frame, e.message);
                 e
             })?;
-            self.quick(finish, &self.outputs[at].tex, rgb.tex, |p| p.set(&self.cx.gl, "u_size", &[self.size.0 as f32, self.size.1 as f32]))?;
+            self.quick(finish, &self.outputs[at].tex, rgb.tex, |p| {
+                // SAFETY: names of this context.
+                unsafe {
+                    for (unit, s) in p.samplers.iter().enumerate() {
+                        (self.cx.gl.ActiveTexture)(TEXTURE0 + unit as u32);
+                        match &self.table {
+                            Some(t) if s.target == TEXTURE_3D => (self.cx.gl.BindTexture)(TEXTURE_3D, t.1),
+                            _ => (self.cx.gl.BindTexture)(TEXTURE_2D, rgb.tex),
+                        }
+                        (self.cx.gl.BindSampler)(unit as u32, 0);
+                    }
+                }
+                p.set(&self.cx.gl, "u_size", &[self.size.0 as f32, self.size.1 as f32])
+            })?;
             self.shown.push(at);
             if owned {
                 self.targets.give(rgb);
@@ -1201,7 +1245,7 @@ impl Renderer {
         let list: Vec<_> = self.outputs[..used].iter().filter_map(|o| o.res.as_ref()).collect();
         io.cuda.with_mapped(&list, stream, |arrays| {
             for (o, &(ptr, pitch)) in self.shown.iter().zip(to) {
-                io.cuda.copy(&array_to_dev(arrays[*o], ptr, pitch, self.size.0 as usize, self.size.1 as usize * 3 / 2), Some(stream))?;
+                io.cuda.copy(&array_to_dev(arrays[*o], ptr, pitch, self.size.0 as usize * if self.form.deep { 2 } else { 1 }, self.size.1 as usize * 3 / 2), Some(stream))?;
             }
             Ok(())
         })
@@ -1217,37 +1261,82 @@ impl Renderer {
         unsafe { (self.cx.gl.Finish)() };
     }
 
-    /// Reads picture `i` of the last batch into main memory (machines without NVENC).
-    pub fn read_back(&mut self, i: usize, out: &mut Vec<u8>) -> Result<()> {
-        let (w, h) = (self.size.0 as usize, if self.rgba { self.size.1 as usize } else { self.size.1 as usize * 3 / 2 });
+    /// Starts copying picture `i` of the last batch to main memory. `read_back` takes it; one more may be under way.
+    pub fn start_read(&mut self, i: usize) -> Result<()> {
+        let (rgba, deep) = (self.form.rgba, self.deep());
+        let (w, h) = (self.size.0 as usize, self.rows() as usize);
         let gl = &self.cx.gl;
-        // SAFETY: the pixel buffer holds w*h bytes (RED) or w*h*4 (RGBA); the mapping is copied before unmapping.
+        // SAFETY: the pixel buffers hold w*h pixels of the layout asked for.
         unsafe {
             (gl.BindFramebuffer)(FRAMEBUFFER, self.outputs[self.shown[i]].tex.fbo);
-            let mut fmt = 0;
-            (gl.GetIntegerv)(0x8B9B, &mut fmt);
-            let (fmt, n) = if fmt as u32 == RED { (RED, 1) } else { (RGBA, 4) };
-            let pbo = match self.pbo {
-                Some(p) if p.1 == n => p.0,
-                _ => {
-                    let mut b = 0;
-                    (gl.GenBuffers)(1, &mut b);
-                    (gl.BindBuffer)(PIXEL_PACK_BUFFER, b);
-                    (gl.BufferData)(PIXEL_PACK_BUFFER, (w * h * n) as isize, std::ptr::null(), 0x88E9);
-                    self.pbo = Some((b, n));
-                    b
+            let p = match &self.pack {
+                Some(p) => p,
+                None => {
+                    let (mut layout, mut kind) = (0, 0);
+                    (gl.GetIntegerv)(0x8B9B, &mut layout);
+                    (gl.GetIntegerv)(0x8B9A, &mut kind);
+                    // The stored layout when the driver offers it, else the one that every driver has.
+                    let stored = match (rgba, deep) {
+                        (true, false) => (RGBA, UNSIGNED_BYTE),
+                        (true, true) => (RGBA_INTEGER, UNSIGNED_SHORT),
+                        (false, false) => (RED, UNSIGNED_BYTE),
+                        (false, true) => (RED_INTEGER, UNSIGNED_SHORT),
+                    };
+                    let direct = (layout as u32, kind as u32) == stored;
+                    let (read, bytes) = if direct { (stored, self.stored_bytes()) } else if deep { ((RGBA_INTEGER, UNSIGNED_INT), 16) } else { ((RGBA, UNSIGNED_BYTE), 4) };
+                    let mut buffers = [0; 2];
+                    (gl.GenBuffers)(2, buffers.as_mut_ptr());
+                    for b in buffers {
+                        (gl.BindBuffer)(PIXEL_PACK_BUFFER, b);
+                        (gl.BufferData)(PIXEL_PACK_BUFFER, (w * h * bytes) as isize, std::ptr::null(), 0x88E9);
+                    }
+                    self.pack.insert(Pack { buffers, read, bytes, direct })
                 }
             };
-            (gl.BindBuffer)(PIXEL_PACK_BUFFER, pbo);
-            (gl.ReadPixels)(0, 0, w as i32, h as i32, fmt, UNSIGNED_BYTE, std::ptr::null_mut());
-            let p = (gl.MapBufferRange)(PIXEL_PACK_BUFFER, 0, (w * h * n) as isize, 1).cast::<u8>();
-            if p.is_null() {
+            (gl.BindBuffer)(PIXEL_PACK_BUFFER, p.buffers[i % 2]);
+            (gl.ReadPixels)(0, 0, w as i32, h as i32, p.read.0, p.read.1, std::ptr::null_mut());
+            (gl.BindBuffer)(PIXEL_PACK_BUFFER, 0);
+        }
+        self.cx.check("read back")
+    }
+
+    /// Rows of an output texture.
+    fn rows(&self) -> u32 {
+        self.form.planes.map_or(self.size.1 * if self.form.rgba { 2 } else { 3 } / 2, |p| p.rows(self.size.1))
+    }
+
+    /// Outputs are 16-bit integers.
+    fn deep(&self) -> bool {
+        self.form.planes.map_or(self.form.deep, |p| p.bits > 8)
+    }
+
+    /// Bytes of a stored pixel: 8 or 16 bits, one channel or four.
+    fn stored_bytes(&self) -> usize {
+        (if self.form.rgba { 4 } else { 1 }) * if self.deep() { 2 } else { 1 }
+    }
+
+    /// Gives the picture `start_read` was called for, as it is stored.
+    pub fn read_back(&mut self, i: usize, out: &mut Vec<u8>) -> Result<()> {
+        let Some(p) = &self.pack else { return Err(Error::new("E_INTERNAL", "a picture nobody asked for")) };
+        let len = self.size.0 as usize * self.rows() as usize * p.bytes;
+        let gl = &self.cx.gl;
+        // SAFETY: the buffer has this length; the mapping is copied before unmapping.
+        unsafe {
+            (gl.BindBuffer)(PIXEL_PACK_BUFFER, p.buffers[i % 2]);
+            let from = (gl.MapBufferRange)(PIXEL_PACK_BUFFER, 0, len as isize, 1).cast::<u8>();
+            if from.is_null() {
                 (gl.BindBuffer)(PIXEL_PACK_BUFFER, 0);
                 return Err(Error::new("E_GL", "cannot read a frame back"));
             }
-            let src = std::slice::from_raw_parts(p, w * h * n);
+            let src = std::slice::from_raw_parts(from, len);
             out.clear();
-            if n == 1 || self.rgba { out.extend_from_slice(src) } else { out.extend(src.iter().step_by(4)) }
+            if p.direct {
+                out.extend_from_slice(src);
+            } else {
+                // The low bytes of the channels that are stored.
+                let (step, size) = if self.deep() { (4, 2) } else { (1, 1) };
+                src.chunks_exact(p.bytes).for_each(|c| c.chunks_exact(step).take(self.stored_bytes() / size).for_each(|c| out.extend_from_slice(&c[..size])));
+            }
             (gl.UnmapBuffer)(PIXEL_PACK_BUFFER);
             (gl.BindBuffer)(PIXEL_PACK_BUFFER, 0);
         }

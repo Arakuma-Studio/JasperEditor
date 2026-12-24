@@ -1,5 +1,6 @@
 pub mod bakes;
 pub mod bench;
+pub mod color;
 pub mod cuda;
 pub mod demux;
 pub mod error;
