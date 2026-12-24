@@ -26,6 +26,12 @@ import { Refusals, type Verdicts } from './refusals.ts';
 const FLICKS_PER_US = 705.6;
 /** Frames decoded ahead while playing, and while standing still. */
 const AHEAD = 40;
+/** The same of copies, while the originals are late. */
+const AHEAD_COPY = 12;
+/** Pictures shown late or from copies, more than on time, after which playback goes on with copies alone. */
+const STRAINED = 45;
+/** Playing, a finished frame this many frames old is better than none. */
+const OLD = 30;
 /** Milliseconds of one turn spent on work that is not due yet. */
 const SPARE_MS = 4;
 /** Planned frames kept. */
@@ -36,7 +42,10 @@ const TABLES = 64 * 1024 * 1024;
 const STAND_IN = 1_500_000;
 const PICTURE_BYTES = 256 * 1024 * 1024;
 
-type VideoUse = { file: string; time: number; pick: Choice };
+type VideoUse = { file: string; copy: string | null; time: number; pick: Choice };
+
+/** What may stand in for a picture that is not decoded: the same one of a small copy, or one close to it. */
+type StandIn = 'none' | 'copy' | 'near';
 
 export type PlayerHost = {
 	fetch: Fetch;
@@ -57,6 +66,7 @@ export class Player {
 
 	private doc: RenderSnapshot | null = null;
 	private facts: Record<string, VideoFacts> = {};
+	private copies: Record<string, string> = {};
 	private view: ViewOptions = { scale: 1, proxies: false, display: null };
 	private range: PreparedRange | null = null;
 	private state: RangeState | null = null;
@@ -76,6 +86,10 @@ export class Player {
 	private wantKey = '';
 	private frameRequest = 0;
 	private waiting = false;
+	/** Playing: where it began, how often the originals came too late, and whether they are given up until it stops. */
+	private began = 0;
+	private strain = 0;
+	private copyOnly = false;
 	private readonly counts = { shown: 0, late: 0, workMs: 0 };
 
 	constructor(
@@ -115,8 +129,16 @@ export class Player {
 
 	private round = 0;
 
-	async setDoc({ delta, facts, held, left, view }: Extract<ToWorker, { type: 'doc' }>): Promise<void> {
+	async setDoc({
+		delta,
+		facts,
+		copies,
+		held,
+		left,
+		view,
+	}: Extract<ToWorker, { type: 'doc' }>): Promise<void> {
 		const raw = this.receiver.apply(delta);
+		if (copies) this.copies = copies;
 		if (facts) this.facts = facts;
 		if (facts || 'media' in delta.fields) this.verdicts = new WeakMap();
 		const round = ++this.round;
@@ -134,7 +156,11 @@ export class Player {
 		walk(doc);
 		this.prepare();
 		const files = new Set<string>();
-		for (const m of this.media.values()) if (m.kind === 'video') files.add(this.fileOf(m));
+		for (const [id, m] of this.media)
+			if (m.kind === 'video') {
+				files.add(this.fileOf(m));
+				if (this.copies[id]) files.add(this.copies[id]);
+			}
 		this.pool.retain(files);
 		this.refusals = new Refusals(doc, this.verdicts, held, this.target);
 		for (const s of left) this.refusals.add(s.start, s.end, s.reason);
@@ -173,7 +199,11 @@ export class Player {
 			this.counts.shown = 0;
 			this.counts.late = 0;
 			this.moving = false;
-			this.pool.keepBefore = 0;
+			this.began = frame;
+			this.strain = 0;
+			this.copyOnly = false;
+			// What comes late is still shown (`OLD`).
+			this.pool.keepBefore = 500_000;
 			this.wantKey = '';
 		}
 		this.clock.report(frame, at - performance.timeOrigin);
@@ -219,11 +249,16 @@ export class Player {
 		if (def.kind !== 'video') return null;
 		const m = this.media.get(def.mediaId);
 		if (!m) return null;
-		return { file: this.fileOf(m), time: Math.round(use.time / FLICKS_PER_US), pick: use.pick };
+		return {
+			file: this.fileOf(m),
+			copy: this.copies[def.mediaId] ?? null,
+			time: Math.round(use.time / FLICKS_PER_US),
+			pick: use.pick,
+		};
 	}
 
-	/** The texture of a source; `near`: any picture close to the right one will do. */
-	private picture(def: SourceDef, use: SourceUse, near = false): Tex | null {
+	/** The texture of a source. */
+	private picture(def: SourceDef, use: SourceUse, standIn: StandIn = 'none'): Tex | null {
 		if (def.kind === 'baked') return this.drawings.get(this.range!.tables.bakes[def.bake]!, use.index);
 		if (def.kind === 'image') {
 			const m = this.media.get(def.mediaId);
@@ -231,9 +266,15 @@ export class Player {
 		}
 		const v = this.videoUse(def, use);
 		if (!v || def.kind !== 'video') return null;
-		const f: CachedFrame | null =
-			this.frames.find(v.file, v.time, v.pick) ?? (near ? this.frames.near(v.file, v.time, STAND_IN) : null);
-		return f ? this.frames.picture(f, def.color, def.rotation) : null;
+		let f: CachedFrame | null = this.frames.find(v.file, v.time, v.pick);
+		if (!f && standIn !== 'none' && v.copy) f = this.frames.find(v.copy, v.time, v.pick);
+		if (!f && standIn === 'near')
+			f =
+				(v.copy ? this.frames.near(v.copy, v.time, STAND_IN) : null) ??
+				this.frames.near(v.file, v.time, STAND_IN);
+		return f
+			? this.frames.picture(f, def.color, def.rotation, { alpha: def.alpha, invert: !!def.invertAlpha })
+			: null;
 	}
 
 	/** Why a source will never come: the frame is left to the browser. */
@@ -241,7 +282,6 @@ export class Player {
 		if (def.kind === 'baked') return this.drawings.error(this.range!.tables.bakes[def.bake]!, use.index);
 		if (def.kind === 'image') return this.stills.error(this.media.get(def.mediaId)?.url ?? '');
 		if (def.kind !== 'video') return null;
-		if (def.alpha !== 'none' || def.invertAlpha) return 'video with transparency';
 		if (def.deinterlace) return 'interlaced footage';
 		if (def.file) return 'a rendered file';
 		const m = this.media.get(def.mediaId);
@@ -376,6 +416,17 @@ export class Player {
 			this.blank(frame);
 			return;
 		}
+		const standIn = this.moving ? 'near' : 'copy';
+		const state = this.pictures(rec, standIn);
+		if (state === 'missing') {
+			this.late(playing);
+			if (playing) this.showOlder(frame);
+			return;
+		}
+		this.put(frame, rec, state === 'ready' ? 'none' : standIn, playing);
+	}
+
+	private pictures(rec: FrameRecord, standIn: StandIn): 'ready' | 'close' | 'missing' {
 		const { sources } = this.range!.tables;
 		let ready = true;
 		let close = true;
@@ -384,21 +435,35 @@ export class Player {
 			if (def.kind === 'solid' || def.kind === 'texels' || def.kind === 'lut3d') continue;
 			if (this.picture(def, use)) continue;
 			ready = false;
-			if (!this.moving || !this.picture(def, use, true)) close = false;
+			if (!this.picture(def, use, standIn)) close = false;
 		}
-		if (!ready && !close) {
-			this.late(playing);
+		return ready ? 'ready' : close ? 'close' : 'missing';
+	}
+
+	/** The decoder is behind: the last finished frame before the one that is due. */
+	private showOlder(due: number): void {
+		const from = Math.max(due - OLD, this.began, (this.shown ?? -1) + 1);
+		for (let f = due - 1; f >= from; f--) {
+			const rec = this.planned.get(f);
+			if (!rec || this.refusals!.at(f) || this.pictures(rec, 'copy') === 'missing') continue;
+			this.strain += 2;
+			this.put(f, rec, 'copy', true);
 			return;
 		}
-		this.draw(rec, !ready);
+	}
+
+	private put(frame: number, rec: FrameRecord, standIn: StandIn, playing: boolean): void {
+		this.draw(rec, standIn);
 		if (this.shown !== frame && playing) {
 			this.counts.shown++;
 			if (this.shown !== null && frame > this.shown + 1) this.counts.late += frame - this.shown - 1;
+			this.strain = Math.max(0, this.strain + (standIn === 'none' ? -1 : 1));
+			if (this.strain > STRAINED) this.copyOnly = true;
 		}
 		this.shown = frame;
-		this.exact = ready;
+		this.exact = standIn === 'none';
 		this.setWaiting(false);
-		this.host.post({ type: 'shown', frame, exact: ready });
+		this.host.post({ type: 'shown', frame, exact: this.exact });
 	}
 
 	/** Nothing of ours at this frame: the page's own layers show through. */
@@ -427,8 +492,8 @@ export class Player {
 		this.host.post({ type: 'waiting', waiting: on });
 	}
 
-	private draw(rec: FrameRecord, near: boolean): void {
-		const tex = this.x.draw(this.state!, rec, { get: (def, use) => this.picture(def, use, near) });
+	private draw(rec: FrameRecord, standIn: StandIn): void {
+		const tex = this.x.draw(this.state!, rec, { get: (def, use) => this.picture(def, use, standIn) });
 		const { width, height } = this.range!.header;
 		this.display.show(this.canvas, tex, { width, height, lut: this.view.display });
 	}
@@ -444,6 +509,16 @@ export class Player {
 		const count = still ? 0 : this.moving ? 8 : AHEAD;
 		const open = new Map<string, Want>();
 		const wants: Want[] = [];
+		const want = (file: string, { time, pick }: VideoUse, due: number, single: boolean) => {
+			const w = open.get(file);
+			const last = w?.times.at(-1);
+			if (w && last !== undefined && time >= last && time - last < 250_000) {
+				if (time > last) w.times.push(time);
+				return;
+			}
+			if (w) wants.push(w);
+			open.set(file, { file, times: [time], pick, due, ...(single ? { single } : {}) });
+		};
 		let more = false;
 		for (let i = 0; i <= count && this.target + i < end; i++) {
 			const frame = this.target + i;
@@ -467,20 +542,11 @@ export class Player {
 					if (def.kind === 'baked' || def.kind === 'image') this.picture(def, use);
 					continue;
 				}
-				const w = open.get(v.file);
-				const last = w?.times.at(-1);
-				if (w && last !== undefined && v.time >= last && v.time - last < 250_000) {
-					if (v.time > last) w.times.push(v.time);
-				} else {
-					if (w) wants.push(w);
-					open.set(v.file, {
-						file: v.file,
-						times: [v.time],
-						pick: v.pick,
-						due: i,
-						...(still ? { single: !this.moving } : {}),
-					});
-				}
+				const alone = !!v.copy && (this.moving || (playing && this.copyOnly));
+				if (v.copy && (alone || (!this.exact && i < (playing ? AHEAD_COPY : 1))))
+					want(v.copy, v, i, still && !this.moving);
+				// While the playhead is on the move the copy has to do: the original would come too late.
+				if (!alone) want(v.file, v, i, still && !this.moving);
 			}
 		}
 		wants.push(...open.values());

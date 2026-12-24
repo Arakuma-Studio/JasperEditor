@@ -8,6 +8,7 @@
 //                cache/<fp64>/voice-analysis-<hash>.bin (spec 14, per stream)    <fp64>/voice-analysis-<hash>
 //                cache/<fp64>/span-words-<hash>.json (chunked words of a media range) <fp64>/span-words-<hash>
 //   proxies      cache/<fp64>/proxy-{720,540}-<hash>.{mp4,webm}              <fp64>/proxy-<tier>-<hash>
+//   scrub        cache/<fp64>/scrub-<hash>.mp4                               <fp64>/scrub-<hash>
 //                cache/<fp64>/playback-audio-<hash>[.json|/]  (WAV per stream) <fp64>/playback-audio-<hash>
 //   luts         cache/luts/<sha256>.cube                                    <sha256>
 //   warp         cache/warp/<key40>.mov                                      <key40>
@@ -33,6 +34,8 @@ type KindDef = {
 	description: string;
 	/** Default age limit in days; undefined = the global `maxAgeDays`. */
 	defaultMaxAgeDays?: number | null;
+	/** Default budget in bytes; undefined = none of its own. */
+	defaultMaxBytes?: number;
 };
 
 export const KIND_DEFS: readonly KindDef[] = [
@@ -46,6 +49,12 @@ export const KIND_DEFS: readonly KindDef[] = [
 		label: 'Proxies',
 		description:
 			'Playback proxies (720p / 540p) of imported media, and playback audio of audio the browser cannot decode',
+	},
+	{
+		kind: 'scrub',
+		label: 'Scrubbing copies',
+		description: 'Small copies of videos that show a picture at once while the playhead is moved',
+		defaultMaxBytes: 8e9,
 	},
 	{
 		kind: 'luts',
@@ -139,9 +148,15 @@ export type Orphan = { path: string; bytes: number; mtimeMs: number };
 const HEX64 = /^[0-9a-f]{64}$/;
 const KEY40 = /^[0-9a-f]{40}$/;
 const DERIVATIVE =
-	/^(keyframes|poster|sprite|peaks|proxy-720|proxy-540|playback-audio|voice-analysis|span-words)-([0-9a-f]{6,64})(\.[a-z0-9]+)?$/;
-/** Derivatives counted as playback copies (`proxies`) rather than media cache files. */
-const isPlaybackCopy = (name: string) => name.startsWith('proxy-') || name === 'playback-audio';
+	/^(keyframes|poster|sprite|peaks|proxy-720|proxy-540|playback-audio|scrub|voice-analysis|span-words)-([0-9a-f]{6,64})(\.[a-z0-9]+)?$/;
+const kindOfDerivative = (name: string): CacheKind =>
+	name === 'scrub'
+		? 'scrub'
+		: name.startsWith('proxy-') || name === 'playback-audio'
+			? 'proxies'
+			: 'media-cache';
+/** Kinds whose entries lie in the folder of a media's fingerprint, which starts their key. */
+export const isMediaKind = (k: CacheKind) => k === 'media-cache' || k === 'proxies' || k === 'scrub';
 const RASTER_FILE = /^([0-9a-f]{32})\.jrp$/;
 const JOB_ID = /^job_[0-9a-f]{16}$/;
 const ROTO_KEY = /^[0-9a-f]{32}$/;
@@ -238,7 +253,7 @@ export function entryOfPath(appdir: string, abs: string, stillHint?: boolean): E
 		if (b && HEX64.test(b) && c) {
 			const m = DERIVATIVE.exec(c);
 			if (!m) return null;
-			const kind: CacheKind = isPlaybackCopy(m[1]!) ? 'proxies' : 'media-cache';
+			const kind = kindOfDerivative(m[1]!);
 			return entryRef(kind, `${b}/${m[1]}-${m[2]}`);
 		}
 		return null;
@@ -376,7 +391,7 @@ export async function scanAppdir(appdir: string): Promise<ScanResult> {
 				const m = DERIVATIVE.exec(f.name);
 				if (!m) continue;
 				const key = `${d.name}/${m[1]}-${m[2]}`;
-				const kind: CacheKind = isPlaybackCopy(m[1]!) ? 'proxies' : 'media-cache';
+				const kind = kindOfDerivative(m[1]!);
 				const g = groups.get(key) ?? { kind, paths: [] };
 				g.paths.push(fp);
 				groups.set(key, g);

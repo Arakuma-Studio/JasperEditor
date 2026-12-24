@@ -2,6 +2,7 @@
 import { displayLutOf, type RenderDoc } from '@jasper/compositions';
 import { PreviewEngine, type PreviewState, type Refused, videoFactsOf } from '@jasper/preview';
 import type { MediaAsset } from '@jasper/project';
+import type { MediaRuntime } from '@jasper/session';
 import { useStoreSelector } from '@jasper/session/react';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import type { EngineFollower } from './follower.ts';
@@ -27,6 +28,7 @@ export type EnginePicture = {
 type Input = {
 	doc: RenderDoc | null;
 	media: Readonly<Record<string, MediaAsset>>;
+	runtime: Readonly<Record<string, MediaRuntime>>;
 	scale: number;
 	proxies: boolean;
 	/** Clips the browser has to draw, with the reason. */
@@ -38,7 +40,7 @@ type Input = {
 };
 
 export function usePreviewEngine(input: Input): EnginePicture {
-	const { doc, media, scale, proxies, held, left, fonts, follower } = input;
+	const { doc, media, runtime, scale, proxies, held, left, fonts, follower } = input;
 	const enabled = useStoreSelector(previewEngineSetting, (s) => s.enabled) && previewEnginePossible();
 	const [engine, setEngine] = useState<PreviewEngine | null>(null);
 	const wanted = enabled && !!doc;
@@ -63,11 +65,20 @@ export function usePreviewEngine(input: Input): EnginePicture {
 			),
 		[media],
 	);
+	const kept = useRef<Record<string, string>>({});
+	const copies = useMemo(() => {
+		const next: Record<string, string> = {};
+		for (const [id, m] of Object.entries(runtime)) if (m.scrubUrl) next[id] = m.scrubUrl;
+		const same = Object.keys(next).length === Object.keys(kept.current).length;
+		// The runtime of media changes often, the copies rarely: the same object then.
+		if (!same || Object.entries(next).some(([id, url]) => kept.current[id] !== url)) kept.current = next;
+		return kept.current;
+	}, [runtime]);
 	const working = doc?.settings.color;
 	const display = useMemo(() => displayLutOf(working), [working]);
 	useLayoutEffect(() => {
-		if (engine && doc) engine.setDoc({ doc, facts, held, left, view: { scale, proxies, display } });
-	}, [engine, doc, facts, held, left, scale, proxies, display]);
+		if (engine && doc) engine.setDoc({ doc, facts, copies, held, left, view: { scale, proxies, display } });
+	}, [engine, doc, facts, copies, held, left, scale, proxies, display]);
 	const state = useSyncExternalStore(engine?.subscribe ?? none, () => engine?.getState() ?? null);
 	const known = useRef(fonts);
 	useEffect(() => {

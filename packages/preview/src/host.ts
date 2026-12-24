@@ -29,6 +29,8 @@ export type PreviewDoc = {
 	doc: RenderSnapshot;
 	/** By media id; the same object while the media do not change. */
 	facts: Record<string, VideoFacts>;
+	/** Scrubbing copies by media id; the same object while they do not change. */
+	copies?: Record<string, string>;
 	held?: Record<string, string>;
 	left?: Refused[];
 	view: ViewOptions;
@@ -47,12 +49,14 @@ const PING_MS = 1000;
 const SILENCE_MS = 6000;
 const CACHE_BYTES = 640 * 1024 * 1024;
 const RESTARTS = 1;
+const NONE: Record<string, string> = {};
 
 export class PreviewEngine {
 	private state: PreviewState;
 	private worker: Worker | null = null;
 	private sender = new SnapshotSender();
 	private facts: Record<string, VideoFacts> | null = null;
+	private copies: Record<string, string> | null = null;
 	private current: PreviewDoc | null = null;
 	private transport: Extract<ToWorker, { type: 'seek' | 'play' | 'pause' }> | null = null;
 	private readonly listeners = new Set<() => void>();
@@ -188,6 +192,7 @@ export class PreviewEngine {
 		// The new worker knows nothing.
 		this.sender = new SnapshotSender();
 		this.facts = null;
+		this.copies = null;
 		this.set({ status: 'starting', waiting: false, canvas: document.createElement('canvas') });
 		this.start();
 	}
@@ -206,10 +211,14 @@ export class PreviewEngine {
 		if (!this.worker) return;
 		const facts = d.facts === this.facts ? null : d.facts;
 		this.facts = d.facts;
+		const given = d.copies ?? NONE;
+		const copies = given === this.copies ? null : given;
+		this.copies = given;
 		this.send({
 			type: 'doc',
 			delta: this.sender.delta(d.doc),
 			facts,
+			copies,
 			held: d.held ?? {},
 			left: d.left ?? [],
 			view: d.view,

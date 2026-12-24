@@ -5,7 +5,7 @@ import type { Planes } from '../gl/yuv.ts';
 
 type Format = { depth: number; layout: Planes['layout']; sub: [number, number] };
 
-/** The formats decoders give. Alpha planes are left out: a video with alpha is refused before. */
+/** The formats decoders give. */
 function formatOf(name: string | null): Format | null {
 	if (!name) return null;
 	if (/^(RGB|BGR)/.test(name)) return { depth: 8, layout: 'rgba', sub: [1, 1] };
@@ -22,8 +22,20 @@ export class Uploader {
 
 	constructor(private readonly x: Executor) {}
 
-	/** Copies `f` out and closes it. */
-	async planes(f: VideoFrame): Promise<Planes> {
+	/** Copies `f` out and closes it. `opacity`: a picture whose luma is the opacity of `f` (WebM keeps it apart). */
+	async planes(f: VideoFrame, opacity: VideoFrame | null = null): Promise<Planes> {
+		if (!opacity) return this.one(f);
+		const [p, a] = await Promise.all([this.one(f), this.one(opacity)]);
+		if (a.chroma) this.x.textures.give(a.chroma);
+		if (p.alpha) this.x.textures.give(p.alpha);
+		if (a.layout === 'rgba' || a.w !== p.w || a.h !== p.h || a.depth !== p.depth) {
+			for (const t of [p.luma, p.chroma, a.luma]) if (t) this.x.textures.give(t);
+			throw new Error('its opacity is of another size or kind');
+		}
+		return { ...p, alpha: a.luma, bytes: p.luma.bytes + (p.chroma?.bytes ?? 0) + a.luma.bytes };
+	}
+
+	private async one(f: VideoFrame): Promise<Planes> {
 		const fmt = formatOf(f.format);
 		const rect = f.visibleRect!;
 		const [w, h] = [rect.width, rect.height];
@@ -56,7 +68,9 @@ export class Uploader {
 			const luma = this.plane(buf, 0, w, h, s, 1);
 			const chroma =
 				fmt.layout === 'semi' ? this.plane(buf, y, cw, ch, s, 2) : this.plane(buf, y, cw, 2 * ch, s, 1);
-			return { w, h, ...fmt, luma, chroma, bytes: luma.bytes + chroma.bytes };
+			const clear = alpha ? this.plane(buf, size, w, h, s, 1) : null;
+			const bytes = luma.bytes + chroma.bytes + (clear?.bytes ?? 0);
+			return { w, h, ...fmt, luma, chroma, alpha: clear, bytes };
 		} finally {
 			f.close();
 			this.pending--;
@@ -98,6 +112,16 @@ export class Uploader {
 		gl.bindTexture(gl.TEXTURE_2D, luma.t);
 		gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bitmap);
 		bitmap.close();
-		return { w, h, depth: 8, layout: 'rgba', sub: [1, 1], luma, chroma: null, bytes: luma.bytes };
+		return {
+			w,
+			h,
+			depth: 8,
+			layout: 'rgba',
+			sub: [1, 1],
+			luma,
+			chroma: null,
+			alpha: null,
+			bytes: luma.bytes,
+		};
 	}
 }

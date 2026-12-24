@@ -4,7 +4,7 @@
 import type { VideoColor } from '@jasper/frame-program';
 import type { Executor } from '../gl/executor.ts';
 import type { Tex } from '../gl/textures.ts';
-import { type Planes, toRgb } from '../gl/yuv.ts';
+import { type Opacity, type Planes, toRgb } from '../gl/yuv.ts';
 
 /** How a picture is chosen: see `SourceUse`. */
 export type Choice = 'nearest' | 'at';
@@ -67,7 +67,7 @@ export class FrameCache {
 	private clock = 0;
 	private wanted: (f: CachedFrame) => boolean = () => false;
 	/** RGB copies, few: a frame is drawn once or twice. */
-	private readonly rgb = new Map<Planes, Tex>();
+	private readonly rgb = new Map<string, { of: Planes; tex: Tex }>();
 
 	constructor(
 		private readonly x: Executor,
@@ -155,13 +155,12 @@ export class FrameCache {
 	}
 
 	private release(p: Planes): void {
-		const t = this.rgb.get(p);
-		if (t) {
-			this.rgb.delete(p);
-			this.x.textures.give(t);
-		}
-		this.x.textures.give(p.luma);
-		if (p.chroma) this.x.textures.give(p.chroma);
+		for (const [key, c] of this.rgb)
+			if (c.of === p) {
+				this.rgb.delete(key);
+				this.x.textures.give(c.tex);
+			}
+		for (const t of [p.luma, p.chroma, p.alpha]) if (t) this.x.textures.give(t);
 	}
 
 	/** Forgets a file (its content changed or it is no longer in the project). */
@@ -175,24 +174,22 @@ export class FrameCache {
 	}
 
 	/** The upright RGB picture of a frame. */
-	picture(f: CachedFrame, color: VideoColor, rotation: 0 | 90 | 180 | 270): Tex {
-		let t = this.rgb.get(f.planes);
-		if (t) {
-			this.rgb.delete(f.planes);
-			this.rgb.set(f.planes, t);
-			return t;
-		}
-		t = toRgb(this.x, f.planes, color, rotation);
-		this.rgb.set(f.planes, t);
-		return t;
+	picture(f: CachedFrame, color: VideoColor, rotation: 0 | 90 | 180 | 270, opacity: Opacity): Tex {
+		const mode = f.planes.alpha ? `${opacity.alpha}:${opacity.invert}` : '';
+		const key = `${f.ts}:${rotation}:${mode}:${JSON.stringify(color)}:${f.file}`;
+		let c = this.rgb.get(key);
+		if (c) this.rgb.delete(key);
+		else c = { of: f.planes, tex: toRgb(this.x, f.planes, color, rotation, opacity) };
+		this.rgb.set(key, c);
+		return c.tex;
 	}
 
 	/** Drops RGB copies beyond a few: called when nothing being drawn reads them. */
 	tidy(): void {
-		for (const [p, t] of this.rgb) {
+		for (const [key, c] of this.rgb) {
 			if (this.rgb.size <= this.copies) break;
-			this.rgb.delete(p);
-			this.x.textures.give(t);
+			this.rgb.delete(key);
+			this.x.textures.give(c.tex);
 		}
 	}
 }

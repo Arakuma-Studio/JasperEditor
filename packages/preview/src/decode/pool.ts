@@ -79,6 +79,12 @@ class File {
 
 class Cursor {
 	private decoder: VideoDecoder | null = null;
+	/** Of the opacity WebM files keep in a stream of its own. */
+	private alpha: VideoDecoder | null = null;
+	/** Pictures or opacities whose other half is not decoded yet, by timestamp. */
+	private readonly halves = new Map<number, VideoFrame>();
+	/** Timestamps of packets with an opacity. */
+	private readonly paired = new Set<number>();
 	/** End of the last picture that came out: what comes next. -1 = nothing yet. */
 	private pos = -1;
 	private from = 0;
@@ -126,8 +132,29 @@ class Cursor {
 	}
 
 	private stop(): void {
-		if (this.decoder && this.decoder.state !== 'closed') this.decoder.close();
+		for (const d of [this.decoder, this.alpha]) if (d && d.state !== 'closed') d.close();
 		this.decoder = null;
+		this.alpha = null;
+		for (const f of this.halves.values()) f.close();
+		this.halves.clear();
+		this.paired.clear();
+	}
+
+	/** Puts a picture and its opacity together. */
+	private pair(f: VideoFrame, opacity: boolean, keep: (a: VideoFrame | null, p: VideoFrame) => void): void {
+		if (!opacity && !this.paired.has(f.timestamp)) {
+			keep(null, f);
+			return;
+		}
+		const other = this.halves.get(f.timestamp);
+		if (!other) {
+			this.halves.set(f.timestamp, f);
+			return;
+		}
+		this.halves.delete(f.timestamp);
+		this.paired.delete(f.timestamp);
+		if (opacity) keep(f, other);
+		else keep(other, f);
 	}
 
 	private async decode(run: number): Promise<void> {
@@ -139,25 +166,42 @@ class Cursor {
 		this.stop();
 		let failure: string | null = null;
 		const us = (t: number) => Math.round((t - o.first) * 1e6);
-		const dec = new VideoDecoder({
-			output: (f) => {
-				pool.stats.decoded++;
-				if (run !== this.run) return f.close();
-				const ts = Math.round(f.timestamp - o.first * 1e6);
-				const dur = f.duration ?? 0;
-				if (this.before >= 0) pool.settle(url, this.before, ts);
-				this.before = ts;
-				this.pos = ts + dur;
-				if (this.pos < this.from - pool.keepBefore) return f.close();
-				pool.store(url, ts, dur, f);
-			},
-			error: (e) => {
-				failure = e.message;
-				this.wake?.();
-			},
-		});
+		const error = (e: DOMException) => {
+			failure = e.message;
+			this.wake?.();
+		};
+		const arrived = (opacity: boolean) => (f: VideoFrame) => {
+			if (run !== this.run) f.close();
+			else this.pair(f, opacity, keep);
+		};
+		const keep = (a: VideoFrame | null, f: VideoFrame) => {
+			pool.stats.decoded++;
+			const ts = Math.round(f.timestamp - o.first * 1e6);
+			const dur = f.duration ?? 0;
+			if (this.before >= 0) pool.settle(url, this.before, ts);
+			this.before = ts;
+			this.pos = ts + dur;
+			if (this.pos < this.from - pool.keepBefore) {
+				f.close();
+				a?.close();
+			} else pool.store(url, ts, dur, f, a);
+		};
+		const config: VideoDecoderConfig = { ...o.config, hardwareAcceleration: 'no-preference' };
+		const dec = new VideoDecoder({ output: arrived(false), error });
 		this.decoder = dec;
-		dec.configure({ ...o.config, hardwareAcceleration: 'no-preference' });
+		dec.configure(config);
+		const feed = (p: EncodedPacket) => {
+			if (p.sideData.alpha) {
+				if (!this.alpha) {
+					this.alpha = new VideoDecoder({ output: arrived(true), error });
+					this.alpha.configure(config);
+				}
+				this.paired.add(p.toEncodedVideoChunk().timestamp);
+				this.alpha.decode(p.alphaToEncodedVideoChunk());
+			}
+			dec.decode(p.toEncodedVideoChunk());
+		};
+		const flush = () => Promise.all([dec.flush(), this.alpha?.flush()]);
 		let p: EncodedPacket | null =
 			(await o.sink.getKeyPacket(o.first + this.from / 1e6 + 1e-6)) ?? (await o.sink.getFirstPacket());
 		/** Of a single picture: the packet that holds it. Everything it needs comes before it. */
@@ -171,10 +215,10 @@ class Cursor {
 				to = this.to;
 				beyond = 0;
 			}
-			dec.decode(p.toEncodedVideoChunk());
+			feed(p);
 			if (us(p.timestamp) >= to) beyond++;
 			if (goal && this.single && p.sequenceNumber >= goal.sequenceNumber) {
-				await dec.flush();
+				await flush();
 				if (run !== this.run) return;
 				const ts = us(goal.timestamp);
 				pool.settle(url, ts, Math.max(ts + us(goal.duration + o.first), this.from + 1));
@@ -198,7 +242,7 @@ class Cursor {
 		if (failure) throw new Error(failure);
 		if (run === this.run) {
 			// The end of the file: what the decoder holds back comes out, and nothing follows the last picture.
-			await dec.flush();
+			await flush();
 			if (run !== this.run) return;
 			if (this.before >= 0) pool.settle(url, this.before, null);
 			this.running = false;
@@ -258,15 +302,16 @@ export class DecodePool {
 
 	private key = (file: string, ts: number) => `${file}\n${ts}`;
 
-	store(file: string, ts: number, dur: number, f: VideoFrame): void {
+	store(file: string, ts: number, dur: number, f: VideoFrame, opacity: VideoFrame | null): void {
 		const key = this.key(file, ts);
 		if (this.cache.has(file, ts) || this.copying.has(key)) {
 			f.close();
+			opacity?.close();
 			return;
 		}
 		this.copying.add(key);
 		this.uploader
-			.planes(f)
+			.planes(f, opacity)
 			.then((planes) => {
 				this.cache.add({ file, ts, dur, planes });
 				const told = this.told.get(key);

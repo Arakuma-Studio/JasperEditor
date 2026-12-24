@@ -714,6 +714,10 @@ export class EngineClient {
 	mediaStatusBatch(mediaKeys: string[]) {
 		return this.call('mediaStatusBatch', { body: { mediaKeys } });
 	}
+	/** Starts the next scrubbing copy one of these media lacks. */
+	scrubNext(mediaKeys: string[]) {
+		return this.call('mediaScrubNext', { body: { mediaKeys } });
+	}
 	requestDerivatives(mediaKey: string, kinds: DerivativeKind[]) {
 		return this.call('mediaDerivatives', { params: { mediaKey }, body: { kinds } });
 	}

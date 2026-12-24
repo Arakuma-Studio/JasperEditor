@@ -104,6 +104,8 @@ export type MediaRuntime = {
 	 */
 	playbackAudio?: DerivativeStatus;
 	playbackAudioUrl?: string | null;
+	/** The scrubbing copy the monitor shows until a picture of the original is decoded; absent = none. */
+	scrubUrl?: string | null;
 };
 
 export type LeaseState = {

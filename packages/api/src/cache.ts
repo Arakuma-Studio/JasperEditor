@@ -4,6 +4,7 @@ import { z } from 'zod';
 export const CACHE_KINDS = [
 	'media-cache',
 	'proxies',
+	'scrub',
 	'luts',
 	'warp',
 

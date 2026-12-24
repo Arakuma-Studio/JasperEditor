@@ -43,6 +43,8 @@ export type ToWorker =
 			delta: SnapshotDelta;
 			/** By media id; given again when the project's media change. */
 			facts: Record<string, VideoFacts> | null;
+			/** Scrubbing copies by media id, shown until the original's picture is decoded; given again when they change. */
+			copies: Record<string, string> | null;
 			/** Clip ids the page keeps for itself (a text being edited in place), with the reason. */
 			held: Record<string, string>;
 			/** Stretches it draws for reasons of its own (a rendered preview file). */

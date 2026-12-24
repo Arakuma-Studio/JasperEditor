@@ -17,12 +17,17 @@ export type Planes = {
 	sub: [number, number];
 	luma: Tex;
 	chroma: Tex | null;
+	/** Opacity, as large as luma: its samples from 0 to the most the depth holds, whatever the range of the colours. */
+	alpha: Tex | null;
 	bytes: number;
 };
 
 const MATRIX = { bt601: [0.299, 0.114], bt709: [0.2126, 0.0722], bt2020: [0.2627, 0.0593] } as const;
 
-const fragment = (layout: 'planar' | 'semi', wide: boolean) => `#version 300 es
+/** What a use makes of the opacity of its file: `none` = opaque. */
+export type Opacity = { alpha: 'none' | 'straight' | 'premultiplied'; invert: boolean };
+
+const fragment = (layout: 'planar' | 'semi', wide: boolean, clear: boolean) => `#version 300 es
 precision highp float;
 precision highp int;
 precision highp ${wide ? 'usampler2D' : 'sampler2D'};
@@ -35,6 +40,13 @@ uniform int u_turn;
 uniform vec3 u_low;
 uniform vec3 u_gain;
 uniform vec2 u_k;
+${
+	clear
+		? `uniform ${wide ? 'usampler2D' : 'sampler2D'} u_a;
+uniform float u_a_top;
+uniform bvec2 u_a_mode;`
+		: ''
+}
 in vec2 v_uv;
 out vec4 fragColor;
 ${
@@ -66,22 +78,36 @@ void main() {
   float r = s.x + 2.0 * (1.0 - u_k.x) * s.z;
   float b = s.x + 2.0 * (1.0 - u_k.y) * s.y;
   float g = (s.x - u_k.x * r - u_k.y * b) / (1.0 - u_k.x - u_k.y);
-  fragColor = vec4(clamp(vec3(r, g, b), 0.0, 1.0), 1.0);
+  vec3 rgb = clamp(vec3(r, g, b), 0.0, 1.0);
+${
+	clear
+		? `  float a = float(texelFetch(u_a, p, 0).r) / u_a_top;
+  if (u_a_mode.y) a = 1.0 - a;
+  fragColor = vec4(u_a_mode.x ? rgb * a : min(rgb, a), a);`
+		: '  fragColor = vec4(rgb, 1.0);'
+}
 }
 `;
 
 /** An upright RGB copy of a decoded frame. `rotation`: clockwise turn that makes it upright. */
-export function toRgb(x: Executor, f: Planes, color: VideoColor, rotation: 0 | 90 | 180 | 270): Tex {
+export function toRgb(
+	x: Executor,
+	f: Planes,
+	color: VideoColor,
+	rotation: 0 | 90 | 180 | 270,
+	opacity: Opacity = { alpha: 'none', invert: false },
+): Tex {
 	const { gl } = x;
+	const clear = !!f.alpha && opacity.alpha !== 'none';
 	const swap = rotation === 90 || rotation === 270;
 	const to = x.textures.take(swap ? f.h : f.w, swap ? f.w : f.h, gl.RGBA8, { target: true, mips: true });
 	gl.bindFramebuffer(gl.FRAMEBUFFER, to.fbo);
 	gl.viewport(0, 0, to.w, to.h);
 	const wide = f.depth > 8;
-	const p = x.programs.get(f.layout === 'rgba' ? RGBA_FS : fragment(f.layout, wide));
+	const p = x.programs.get(f.layout === 'rgba' ? RGBA_FS : fragment(f.layout, wide, clear));
 	p.use('video');
 	const sampler = x.sampler('nearest');
-	[f.luma, f.chroma ?? f.luma].forEach((t, unit) => {
+	[f.luma, f.chroma ?? f.luma, ...(clear ? [f.alpha!] : [])].forEach((t, unit) => {
 		gl.activeTexture(gl.TEXTURE0 + unit);
 		gl.bindTexture(gl.TEXTURE_2D, t.t);
 		gl.bindSampler(unit, sampler);
@@ -92,6 +118,12 @@ export function toRgb(x: Executor, f: Planes, color: VideoColor, rotation: 0 | 9
 	if (f.layout !== 'rgba') {
 		const one = 2 ** (f.depth - 8);
 		const top = 2 ** f.depth - 1;
+		if (clear) {
+			gl.uniform1i(p.location('u_a'), 2);
+			// 8-bit textures read as 0…1 already.
+			gl.uniform1f(p.location('u_a_top'), wide ? top : 1);
+			gl.uniform2i(p.location('u_a_mode'), opacity.alpha === 'straight' ? 1 : 0, opacity.invert ? 1 : 0);
+		}
 		const tv = color.range === 'tv';
 		const [kr, kb] = MATRIX[color.matrix === 'rgb' ? 'bt709' : color.matrix];
 		gl.uniform1i(p.location('u_c'), 1);

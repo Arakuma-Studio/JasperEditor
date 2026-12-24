@@ -40,6 +40,7 @@ import { addServeHook } from '../tools/http.ts';
 import {
 	type EntryRef,
 	entryOfPath,
+	isMediaKind,
 	isTrashName,
 	KIND_DEF,
 	KIND_DEFS,
@@ -441,7 +442,13 @@ export class CacheService {
 	}
 
 	private kindBudget(kind: CacheKind, s: CacheSettings): number | null {
-		return s.kinds[kind]?.maxBytes ?? null;
+		const o = s.kinds[kind]?.maxBytes;
+		return o !== undefined ? o : (KIND_DEF.get(kind)?.defaultMaxBytes ?? null);
+	}
+
+	/** Bytes the entries of a kind may take; null = as many as the total budget. */
+	async budgetOf(kind: CacheKind): Promise<number | null> {
+		return this.kindBudget(kind, await this.settings());
 	}
 
 	/** Effective total budget (the automatic one when not set). */
@@ -681,7 +688,7 @@ export class CacheService {
 	): string | null {
 		if (this.pins.get(e.id)?.size) return 'pinned';
 		if (this.adapters.get(e.kind)?.busy?.(e.key)) return 'busy';
-		const token = e.kind === 'media-cache' || e.kind === 'proxies' ? e.key.slice(0, 64) : e.key;
+		const token = isMediaKind(e.kind) ? e.key.slice(0, 64) : e.key;
 		if (e.kind === 'exports' || e.kind === 'stills' ? active.ids.has(e.key) : false) return 'job';
 		if (active.dedupe.some((k) => k.includes(token))) return 'rendering';
 		if (e.kind === 'bundles' && this.isCurrentBundle(e)) return 'current';
@@ -880,8 +887,7 @@ export class CacheService {
 			const ok = await p;
 			if (ok) this.index.access.delete(e.id);
 			// A media's `cache/<fingerprint>/` folder goes with its last entry.
-			if (ok && (e.kind === 'media-cache' || e.kind === 'proxies'))
-				await rmdir(dirname(e.paths[0]!)).catch(() => undefined);
+			if (ok && isMediaKind(e.kind)) await rmdir(dirname(e.paths[0]!)).catch(() => undefined);
 			return ok ? 'removed' : 'failed';
 		} catch {
 			return 'failed';
@@ -905,9 +911,7 @@ export class CacheService {
 		let removedBytes = 0;
 		for (;;) {
 			const scan = await this.scan(true);
-			const mine = scan.entries.filter(
-				(e) => (e.kind === 'media-cache' || e.kind === 'proxies') && e.key.startsWith(`${fingerprintHex}/`),
-			);
+			const mine = scan.entries.filter((e) => isMediaKind(e.kind) && e.key.startsWith(`${fingerprintHex}/`));
 			const info = await this.projectsInfo();
 			const classified = this.classify(mine, info, this.activeJobs());
 			let kept = 0;

@@ -50,8 +50,13 @@ import { installMulticamRecorder } from '../../multicam/recorder.ts';
 import { multicamViewStore } from '../../multicam/state.ts';
 import { BrowserPictureChip } from '../../preview-engine/BrowserPictureChip.tsx';
 import { EngineFollower } from '../../preview-engine/follower.ts';
-import { previewEnginePossible, previewEngineSetting } from '../../preview-engine/settings.ts';
+import {
+	previewEnginePossible,
+	previewEngineSetting,
+	scrubCopiesSetting,
+} from '../../preview-engine/settings.ts';
 import { EngineCanvas, usePreviewEngine } from '../../preview-engine/use-engine.tsx';
+import { useScrubCopies } from '../../preview-engine/use-scrub-copies.ts';
 import { usePlaybackPreviews } from '../../previews/hooks.ts';
 import { registerProgramPerf } from '../../previews/perf.ts';
 import { useHeardDocument } from '../../proposals/state.ts';
@@ -288,6 +293,7 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 	const picture = usePreviewEngine({
 		doc,
 		media: drawn.media,
+		runtime: media,
 		scale: fxPreviewScale,
 		proxies: useProxies,
 		held,
@@ -342,6 +348,8 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 	const [buffering, setBuffering] = useState(false);
 	const [dropped, setDropped] = useState(0);
 	const extras = useStoreSelector(monitorExtras, (s) => s);
+	const scrubCopies = useStoreSelector(scrubCopiesSetting, (s) => s.enabled);
+	useScrubCopies(session);
 	const engineOn = useStoreSelector(previewEngineSetting, (s) => s.enabled) && previewEnginePossible();
 	useEffect(() => registerFullscreenTarget('program', () => viewportRef.current), [viewportRef]);
 	const driver = useMemo(
@@ -737,6 +745,12 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 							label: 'GPU Preview Engine',
 							checked: engineOn,
 							onToggle: () => previewEngineSetting.setState((s) => ({ enabled: !s.enabled })),
+						},
+						{
+							type: 'toggle',
+							label: 'Make Scrubbing Copies When Idle',
+							checked: scrubCopies,
+							onToggle: () => scrubCopiesSetting.setState((s) => ({ enabled: !s.enabled })),
 						},
 						{ type: 'separator' },
 						{
