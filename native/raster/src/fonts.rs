@@ -10,7 +10,7 @@ use skia_safe::{
 };
 use std::{
     cell::RefCell,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     sync::{Mutex, OnceLock},
 };
 
@@ -37,6 +37,13 @@ fn files() -> &'static Mutex<HashMap<String, Typeface>> {
 fn faces() -> &'static Mutex<HashMap<FaceKey, Face>> {
     static FACES: OnceLock<Mutex<HashMap<FaceKey, Face>>> = OnceLock::new();
     FACES.get_or_init(Default::default)
+}
+
+/// Every typeface made from a font file, also those the caches have dropped: a thread's font collection may still use one
+/// that another thread made at the same time, or before.
+fn ours() -> &'static Mutex<HashSet<u32>> {
+    static OURS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+    OURS.get_or_init(Default::default)
 }
 
 /// The bytes of a font file as plain sfnt.
@@ -66,6 +73,7 @@ fn file_typeface(path: &str) -> Result<Typeface, Refusal> {
     let t = mgr
         .new_from_data(Data::new_copy(&bytes), None)
         .ok_or_else(|| bad("not a readable font".into()))?;
+    ours().lock().unwrap().insert(t.unique_id());
     let mut map = files().lock().unwrap();
     if map.len() >= MAX_FACES {
         map.clear();
@@ -117,6 +125,7 @@ pub fn face(path: &str, weight: f32, size: f32, axes: &BTreeMap<String, f32>) ->
         base.clone_with_arguments(&args)
             .ok_or_else(|| Refusal::new("font-axes", format!("{} refused its axes", name_of(path))))?
     };
+    ours().lock().unwrap().insert(typeface.unique_id());
     let mut h = Sha256::new();
     h.update(format!("{key:?}"));
     let alias = format!("f{}", hex(&h.finalize()[..12]));
@@ -165,9 +174,9 @@ fn installed(t: &Typeface) -> String {
 pub const NO_FONT: &str = "#none";
 
 /// Remembers the font of a run when it is not one of the document's.
-pub fn note(list: &mut BTreeSet<String>, r: &GlyphRun, faces: &[Face]) {
+pub fn note(list: &mut BTreeSet<String>, r: &GlyphRun) {
     let t = r.font.typeface();
-    if !faces.iter().any(|f| f.typeface.unique_id() == t.unique_id()) {
+    if !ours().lock().unwrap().contains(&t.unique_id()) {
         list.insert(installed(&t));
     }
     if r.glyphs.contains(&0) {
@@ -223,4 +232,28 @@ pub fn is_silent(c: char) -> bool {
     c.is_whitespace()
         || c.is_control()
         || matches!(c as u32, 0x200b..=0x200f | 0x202a..=0x202e | 0x2060..=0x2064 | 0x2066..=0x2069 | 0xfe00..=0xfe0f | 0xfeff | 0xe0000..=0xe01ef)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_font_file_read_twice_is_no_font_of_the_computer() {
+        let file = concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/engine/fonts/display/orbitron/files/orbitron.ttf");
+        let item = serde_json::json!({"scene": {
+            "type": "text",
+            "fonts": ["f"],
+            "styles": [{"fonts": [0], "weight": 700, "size": 40, "spacing": 0, "lineHeight": 1.2, "fill": [1, 1, 1, 1]}],
+            "blocks": [{"text": "Twice", "style": 0, "width": 400, "wrap": true, "align": "left", "direction": "auto"}],
+        }});
+        let mut item: crate::measure::Item = serde_json::from_value(item).unwrap();
+        item.scene.locate(&HashMap::from([("f".to_string(), file.into())])).unwrap();
+        for _ in 0..2 {
+            assert!(crate::measure::measure(&item).unwrap().installed.is_empty());
+            // What two threads that ask at the same time do.
+            files().lock().unwrap().clear();
+            faces().lock().unwrap().clear();
+        }
+    }
 }

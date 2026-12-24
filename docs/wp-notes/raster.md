@@ -45,7 +45,8 @@ caption's box counts its end padding twice on the first line it wraps and covers
   matrix (0.953 for `camera-3d`; here they are where the matrix says).
 - Letters of an installed font in a bold text use that font's own bold face; Chrome may thicken the regular one.
 - A look sees the letters' own edges: lines that leave from the middle of the letters (`look.manga-impact`) stand up to a pixel
-  apart, because one faint edge pixel moves that middle. The other factory looks and flat templates measure 0.986 to 1.000 (75).
+  apart, because one faint edge pixel moves that middle. The other factory looks and flat templates measure 0.986 to 1.000
+  (75), the four 3D templates 0.943 to 0.979: their bevels are traced from the letters' edges, and polished metal shows it.
 - Some texts are only laid out in the browser (`layoutPending`); their box is the document's estimate, as in exports.
 
 ## Files
@@ -76,8 +77,7 @@ Texts: `vertical-text`, `small-caps` (letters whose capitals the font lacks), `o
 - `apps/engine/test/raster.test.ts`: goldens (`JASPER_BLESS=1` rewrites them), fuzzed scenes, a killed process, the routes.
 - `raster-text.test.ts`: expressions and installed fonts. `raster-media.test.ts`: files, from a project's clip to its refusal.
 - `JASPER_RASTER_ORACLE=1 pnpm exec vitest run apps/engine/test/raster-chrome.e2e.test.ts`: every case against Chrome.
-- `REMOTION_E2E=1 pnpm exec vitest run apps/engine/test/raster-looks.e2e.test.ts`: every factory look and flat title template,
-  letters from here and the look from the frame program, against Remotion stills. Titles in 3D with a look are refused by the
-  planner: their solid is traced from the finished look.
+- `REMOTION_E2E=1 pnpm exec vitest run apps/engine/test/raster-looks.e2e.test.ts`: every factory look and title template, letters
+  from here and the look from the frame program, against Remotion stills.
 - `cargo test --release` in `native/raster`.
 - After a change of `Cargo.lock`: `node scripts/crate-notices.mjs`, then `pnpm notices`.

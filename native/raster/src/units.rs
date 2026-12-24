@@ -73,7 +73,7 @@ fn shape(p: &Piece, s: &Style, f: &StyleFonts) -> Result<Shaped, Refusal> {
     let left = runs.iter().filter_map(|r| r.pos.first()).fold(f32::MAX, |m, q| m.min(q.x));
     runs.iter_mut().flat_map(|r| &mut r.pos).for_each(|q| q.x -= left);
     let mut installed = BTreeSet::new();
-    runs.iter().for_each(|r| fonts::note(&mut installed, r, &f.faces));
+    runs.iter().for_each(|r| fonts::note(&mut installed, r));
     Ok(Shaped { runs, installed })
 }
 

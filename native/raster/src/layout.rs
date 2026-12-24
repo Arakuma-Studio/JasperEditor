@@ -592,7 +592,7 @@ impl Flow<'_> {
         for mut r in runs {
             r.line = line;
             r.pos.iter_mut().for_each(|q| q.offset((dx, baseline)));
-            fonts::note(&mut self.out.installed, &r, &self.fonts[r.style].faces);
+            fonts::note(&mut self.out.installed, &r);
             self.out.runs.push(r);
         }
         if let Some(rows) = rows {

@@ -4,8 +4,14 @@
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { encodeRange, planRange } from '@jasper/frame-program';
-import { buildRenderSnapshot, FACTORY_LOOKS, FACTORY_TEMPLATES, type RenderSnapshot } from '@jasper/project';
+import { type BakeRequest, encodeRange, planRange } from '@jasper/frame-program';
+import {
+	buildRenderSnapshot,
+	FACTORY_LOOKS,
+	FACTORY_TEMPLATES,
+	type FxPixels,
+	type RenderSnapshot,
+} from '@jasper/project';
 import type { Rgba8 } from '@jasper/testkit';
 import { bundleForBrowser, findChrome, SWIFTSHADER_ARGS } from '@jasper/testkit/browser';
 import { decodePng } from '@jasper/testkit/png';
@@ -23,6 +29,8 @@ const EXECUTOR = '../../../packages/compositions/test/frame-program-gl/entry.ts'
 const BACKDROP = { type: 'clip.addSolid', at: 0, duration: 150, track: 'V1', color: [0.12, 0.14, 0.2, 1] };
 /** Its lines leave from the middle of the letters' alpha: one faint edge pixel moves all of them by up to a pixel. */
 const FLOORS: Record<string, number> = { 'look.manga-impact': 0.9 };
+/** A bevel traced from slightly other edge pixels has other facets, and polished metal shows them. */
+const SOLID = 0.94;
 
 /** A title whose letters rise. */
 function lookOn(lookId: string): DocBuilder {
@@ -104,14 +112,30 @@ describe.runIf(enabled)(
 			const raster = engine.app.jasper.services.raster as RasterService;
 			const bakes = await raster.planner(doc);
 			const drawn = new Map<string, { width: number; height: number; pixels: Uint8Array }[]>();
-			const range = planRange(doc, { start: frame, end: frame + 1, bakes });
+			const draw = (requests: BakeRequest[]) =>
+				raster.bake(requests, (i, frames) => {
+					if ('refused' in frames) throw new Error(frames.refused.detail);
+					drawn.set(requests[i]!.key, frames);
+				});
+			// Letters in 3D are traced from their pictures: planning asks for those, then starts again.
+			const wanted: BakeRequest[] = [];
+			const baked = (request: BakeRequest, index: number): FxPixels | null => {
+				const p = drawn.get(request.key)?.[index];
+				if (!p) wanted.push(request);
+				return p
+					? { width: p.width, height: p.height, data: new Uint8ClampedArray(p.pixels), key: request.key }
+					: null;
+			};
+			const plan = () => planRange(doc, { start: frame, end: frame + 1, bakes, assets: { baked } });
+			let range = plan();
+			if (wanted.length) {
+				await draw(wanted);
+				range = plan();
+			}
 			const { sources, unsupported } = range.frames[0]!;
 			if (unsupported.length) throw new Error(unsupported.map((u) => `${u.feature}: ${u.detail}`).join('; '));
 			const requests = range.tables.bakes;
-			await raster.bake(requests, (i, frames) => {
-				if ('refused' in frames) throw new Error(frames.refused.detail);
-				drawn.set(requests[i]!.key, frames);
-			});
+			await draw(requests);
 			const pictures: Record<string, { width: number; height: number; rgba: string }> = {};
 			for (const { source, index } of sources) {
 				const s = range.tables.sources[source]!;
@@ -126,19 +150,18 @@ describe.runIf(enabled)(
 			return { ...range.header, data: new Uint8Array(Buffer.from(image, 'base64')) };
 		}
 
-		// Their solid is traced from the finished look, which planning does not have.
-		const solid = FACTORY_TEMPLATES.filter((t) => t.category === '3d');
 		it.each([
-			...FACTORY_LOOKS.map((l) => ({ id: l.libraryId, make: lookOn, frame: 20 })),
-			...FACTORY_TEMPLATES.filter((t) => !solid.includes(t)).map((t) => ({
+			...FACTORY_LOOKS.map((l) => ({ id: l.libraryId, make: lookOn, frame: 20, floor: 0.985 })),
+			...FACTORY_TEMPLATES.map((t) => ({
 				id: t.id,
 				make: template,
 				frame: 45,
+				floor: t.category === '3d' ? SOLID : 0.985,
 			})),
-		])('$id', async ({ id, make, frame }) => {
+		])('$id', async ({ id, make, frame, floor }) => {
 			const doc = snapshotOf(make(id));
 			const d = compare(await program(doc, frame), await ours(doc, frame));
-			expect(d.ssim, JSON.stringify(d)).toBeGreaterThan(FLOORS[id] ?? 0.985);
+			expect(d.ssim, JSON.stringify(d)).toBeGreaterThan(FLOORS[id] ?? floor);
 		});
 	},
 );
