@@ -203,10 +203,11 @@ export class EffectChain {
 	/** The steps of `effects` (a subset of the clip's stack) and the canvas they need; null = nothing to run. */
 	plan(f: ChainFrame, effects: readonly ResolvedEffect[], masks: readonly ResolvedMask[]): ChainPlan | null {
 		const { props } = f;
-		const shown = this.shownScale(f);
+		const { doc, env, fps } = this.scene;
+		// At full size the effects see every pixel of their layer: drawn smaller, its edges came out softer.
+		const shown = env.scale < 1 ? this.shownScale(f) : 1;
 		const hit = this.last;
 		if (hit && hit.effects === effects && hit.box === props.box && hit.shown === shown) return hit.chain;
-		const { doc, env, fps } = this.scene;
 		const plan = planLayerFx(effects, {
 			registry: defaultEffectRegistry,
 			gpu: 'ok',
