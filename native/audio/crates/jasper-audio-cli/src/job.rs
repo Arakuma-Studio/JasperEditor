@@ -3,12 +3,14 @@
 //! not use (`limits`), so the rest of the program needs no checks of its own.
 use serde::{Deserialize, Serialize};
 
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 const MAX_RATE: u32 = 192_000;
 /// Longest programme: 24 h.
 const MAX_SECONDS: u64 = 24 * 3600;
 const MAX_CLIPS: usize = 200_000;
 const MAX_STRIPS: usize = 1024;
+/// Ranges of the sequence in one programme.
+const MAX_PARTS: usize = 4096;
 const MAX_FILES: usize = 2_000_000;
 const MAX_ITEMS: usize = 1_000_000;
 /// Samples kept in memory to run clip effects (`MAX_EFFECT_SAMPLES` of apps/engine/src/audio/native/job.ts: longer clips
@@ -24,9 +26,6 @@ pub struct Job {
     pub sample_rate: u32,
     /// Sequence frame rate: numerator, denominator.
     pub fps: [u32; 2],
-    /// First rendered sample (sequence time) and the number of samples.
-    pub start: i64,
-    pub length: u64,
     pub ffmpeg: String,
     /// Arguments in front of every ffmpeg run.
     pub ffmpeg_args: Vec<String>,
@@ -39,6 +38,18 @@ pub struct Job {
     pub fold: Matrix,
     pub clip_fold: Matrix,
     pub files: Vec<PcmFile>,
+    /// The ranges of the sequence that the programme plays, one after the other.
+    pub parts: Vec<Part>,
+    /// Samples of the equal-power fade out of every part and into the next.
+    pub join_fade: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Part {
+    /// First sample (sequence time) and the number of samples.
+    pub start: i64,
+    pub length: u64,
     /// Processing order: a strip feeds later ones only; the Mix is last.
     pub strips: Vec<Strip>,
     pub clips: Vec<Clip>,
@@ -47,7 +58,7 @@ pub struct Job {
 pub type Matrix = Vec<Vec<f64>>;
 
 /// Decoded audio on disk (`files.rs`), made when it is missing.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PcmFile {
     pub path: String,
@@ -57,7 +68,7 @@ pub struct PcmFile {
     pub make: Make,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Make {
     /// ffmpeg arguments that write interleaved f32le to stdout.
@@ -70,7 +81,7 @@ pub enum Make {
 
 /// Where a clip's samples are: sample `i` of its span is sample `from + i` of a run of files of `per` samples each,
 /// the first of which holds chunk `chunk`. Silence outside them.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Audio {
     pub file: usize,
@@ -83,7 +94,7 @@ pub struct Audio {
 }
 
 /// A keyframed or constant value; key times in flicks.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Lane {
     pub value: f64,
@@ -92,7 +103,7 @@ pub struct Lane {
 }
 
 /// A key and the shape of the segment that leaves it.
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Key {
     pub t: f64,
@@ -104,7 +115,7 @@ pub struct Key {
     pub ease: Option<[f64; 4]>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Strip {
     /// Channels of the bus: 1, 2 or 6.
@@ -132,7 +143,7 @@ pub enum InputMap {
     Mono,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Pan51 {
     pub x: Lane,
@@ -141,7 +152,7 @@ pub struct Pan51 {
     pub lfe: Lane,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Send {
     pub target: usize,
@@ -150,7 +161,7 @@ pub struct Send {
     pub pan: f64,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Clip {
     pub strip: usize,
@@ -169,16 +180,14 @@ pub struct Clip {
     /// Pan a mono clip with the constant-power law.
     pub constant_power: bool,
     /// Levels of the nested sequences it came from: `[first frame, end frame, dB]`.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub nest: Vec<[f64; 3]>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub fades: Vec<Fade>,
-    /// (not part of the clip's own name: `Programme::new` adds the files' paths)
-    #[serde(skip_serializing)]
     pub audio: Audio,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, Clone)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Fade {
     pub rises: bool,
@@ -202,7 +211,7 @@ pub enum Curve {
 }
 
 /// An effect with constant settings, as numbers its TypeScript twin worked out (`packages/audio-fx`, `kernel()`).
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
 pub enum Kernel {
     /// Biquads in series (`b0 b1 b2 a1 a2` each), then a gain; `blend`: a section's output is `x + (y - x)`.
@@ -426,7 +435,12 @@ impl Job {
         self.out.len()
     }
 
-    /// Samples per frame, and flicks per sample.
+    /// Samples of the programme.
+    pub fn length(&self) -> u64 {
+        self.parts.iter().fold(0, |n, p| n.saturating_add(p.length))
+    }
+
+    /// Samples per frame.
     pub fn samples_per_frame(&self) -> f64 {
         (self.sample_rate as f64 * self.fps[1] as f64) / self.fps[0] as f64
     }
@@ -442,13 +456,18 @@ impl Job {
             "bad frame rate".into()
         })?;
         check(
-            self.length <= MAX_SECONDS * self.sample_rate as u64 && position(self.start),
+            self.length() <= MAX_SECONDS * self.sample_rate as u64
+                && self.join_fade <= self.sample_rate
+                && self.parts.iter().all(|p| position(p.start)),
             || "bad range".into(),
         )?;
+        let clips = self.parts.iter().map(|p| p.clips.len());
+        let strips = self.parts.iter().map(|p| p.strips.len());
         check(
-            self.clips.len() <= MAX_CLIPS
+            clips.sum::<usize>() <= MAX_CLIPS
                 && self.files.len() <= MAX_FILES
-                && (1..=MAX_STRIPS).contains(&self.strips.len()),
+                && (1..=MAX_PARTS).contains(&self.parts.len())
+                && strips.sum::<usize>() <= MAX_ITEMS,
             || "too large".into(),
         )?;
         for f in &self.files {
@@ -479,8 +498,18 @@ impl Job {
                 }
             }
         }
-        let master = self.strips.len() - 1;
-        for (i, s) in self.strips.iter().enumerate() {
+        check(width(self.out.len()), || "bad output".into())?;
+        matrix("fold", &self.fold, 2, 6)?;
+        matrix("clipFold", &self.clip_fold, 2, 6)?;
+        self.parts.iter().try_for_each(|p| self.check_part(p))
+    }
+
+    fn check_part(&self, p: &Part) -> Result<(), String> {
+        check((1..=MAX_STRIPS).contains(&p.strips.len()), || {
+            "bad number of strips".into()
+        })?;
+        let master = p.strips.len() - 1;
+        for (i, s) in p.strips.iter().enumerate() {
             check(width(s.width), || "strip: bad channel count".into())?;
             for l in [
                 &s.volume_db,
@@ -509,12 +538,9 @@ impl Job {
                 })?;
             }
         }
-        check(width(self.out.len()), || "bad output".into())?;
-        matrix("out", &self.out, self.out.len(), self.strips[master].width)?;
-        matrix("fold", &self.fold, 2, 6)?;
-        matrix("clipFold", &self.clip_fold, 2, 6)?;
-        for c in &self.clips {
-            check(c.strip < self.strips.len(), || "clip: no such strip".into())?;
+        matrix("out", &self.out, self.out.len(), p.strips[master].width)?;
+        for c in &p.clips {
+            check(c.strip < p.strips.len(), || "clip: no such strip".into())?;
             check(position(c.s0) && position(c.s1) && c.s0 <= c.s1, || {
                 "clip: bad range".into()
             })?;

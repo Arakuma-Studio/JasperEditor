@@ -1,6 +1,21 @@
 //! ffmpeg as a child process: bytes in, bytes out, its messages on failure.
 use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static STOP: AtomicBool = AtomicBool::new(false);
+
+/// Nobody waits for results any more: everything under way ends with an error soon. What is finished stays.
+pub fn stop() {
+    STOP.store(true, Ordering::Relaxed);
+}
+
+pub fn go_on() -> Result<(), String> {
+    if STOP.load(Ordering::Relaxed) {
+        return Err("stopped".into());
+    }
+    Ok(())
+}
 
 /// How ffmpeg is started: the binary and the arguments in front of every run.
 pub struct Ffmpeg {
@@ -16,6 +31,7 @@ impl Ffmpeg {
         input: Option<&[u8]>,
         mut output: impl FnMut(&[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
+        go_on()?;
         let mut child = Command::new(&self.path)
             .args(&self.before)
             .args(args)
@@ -49,7 +65,12 @@ impl Ffmpeg {
                 loop {
                     match out.read(&mut buf) {
                         Ok(0) => break,
-                        Ok(n) if r.is_ok() => r = output(&buf[..n]),
+                        Ok(n) if r.is_ok() => {
+                            r = go_on().and_then(|_| output(&buf[..n]));
+                            if r.is_err() {
+                                child.kill().ok(); // (nothing reads the rest)
+                            }
+                        }
                         Ok(_) => {}
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(e) => {

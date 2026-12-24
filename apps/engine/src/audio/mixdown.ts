@@ -21,7 +21,6 @@ import {
 	type AudioStream,
 	fadeCurve,
 	frameToSample,
-	JOIN_FADE_MS,
 	OfflineMixer,
 	type RenderAudioClip,
 	type RenderSnapshot,
@@ -42,6 +41,7 @@ import {
 	solveDelivery,
 } from './deliver.ts';
 import { type MixClip, type NativeMix, type NativeUse, startNativeMix } from './native/mix.ts';
+import { joinFadeSamples, type MixPiece, piecesOf } from './pieces.ts';
 import { installRubberBand } from './rubberband.ts';
 
 // audio-fx: the audio effect processors (clip effects and track / submix / Mix inserts) for the offline mixer.
@@ -83,7 +83,14 @@ export type MixdownOptions = {
 	parallel?: number;
 	/** With `deliver`: the caller only needs the encoded audio; when the result has `encoded` it may have no `path`. */
 	encodedOnly?: boolean;
+	/**
+	 * Asked before the native engine writes a normalised mix, with a name of its samples: false = the caller does not
+	 * need the file (the result has no `path`).
+	 */
+	wanted?(content: string): Promise<boolean>;
 	scratchDir: string;
+	/** Work nobody waits for: the native engine renders at the lowest priority on this many threads. */
+	background?: number;
 	signal?: AbortSignal;
 	onSpawn?(child: import('node:child_process').ChildProcess): void;
 	onProgress?(fraction: number, stage: string): void;
@@ -125,8 +132,7 @@ export type MixdownOptions = {
 	runner?: DeliveryRunner;
 };
 
-/** One range of a joined mix (`MixdownOptions.pieces`). */
-export type MixPiece = { snapshot: RenderSnapshot; range: { start: number; end: number } };
+export type { MixPiece } from './pieces.ts';
 
 /**
  * Gain of sample `k` of a `length`-sample piece of a joined mix: the equal-power join fade Clean Up gives both sides
@@ -317,17 +323,8 @@ export async function renderPass1(o: MixdownOptions): Promise<MixPass1> {
 	if (!mix) throw new Error('render snapshot without audioMix');
 	const sr = mix.sampleRate;
 	const fps = snap.settings.fps;
-	const pieces: readonly MixPiece[] = o.pieces?.length ? o.pieces : [{ snapshot: snap, range: o.range }];
-	// each piece's first output sample: its first frame in the joined file (the pieces' lengths added up)
-	const bounds = [0];
-	for (const p of pieces) bounds.push(bounds[bounds.length - 1]! + p.range.end - p.range.start);
-	const outSample = bounds.map((f) => frameToSample(f, fps, sr));
-	const total =
-		o.length ??
-		(pieces.length > 1
-			? outSample[outSample.length - 1]!
-			: frameToSample(o.range.end, fps, sr) - frameToSample(o.range.start, fps, sr));
-	const joinFade = pieces.length > 1 ? Math.round((JOIN_FADE_MS / 1000) * sr) : 0;
+	const { pieces, outSample, total } = piecesOf(o, sr);
+	const joinFade = pieces.length > 1 ? joinFadeSamples(sr) : 0;
 	const soxr = await hasSoxr(o.ff);
 	const plays = (clip: RenderAudioClip) =>
 		(!o.onlyClips || o.onlyClips.has(clip.clipId)) && (!o.onlyTracks || o.onlyTracks.has(clip.trackId));
@@ -589,7 +586,7 @@ async function deliver(
 			soxr: await hasSoxr(o.ff),
 			scratchDir: o.scratchDir,
 			...(out ? { write, outPath: out } : {}),
-			...(native ? { engine: native.engine, encodedOnly: o.encodedOnly } : {}),
+			...(native ? { engine: native.engine, encodedOnly: o.encodedOnly, wanted: o.wanted } : {}),
 			contentHash: p1.contentHash ?? undefined,
 			...(o.parallel && out ? { parallel: o.parallel } : {}),
 			...(runner ? { runner } : {}),

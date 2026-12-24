@@ -632,6 +632,8 @@ export async function solveDelivery(o: {
 	runner?: DeliveryRunner | undefined;
 	/** With an `engine` and a checked encode: `outPath` is not written. */
 	encodedOnly?: boolean | undefined;
+	/** With an `engine`: asked with a name of the delivered samples before they are written to `outPath`; false = not. */
+	wanted?: ((content: string) => Promise<boolean>) | undefined;
 	/** Runs every pass, write and encode instead (`pass1`, `write`, `ff` and `runner` are then not used). */
 	engine?: DeliveryEngine | undefined;
 	signal?: AbortSignal | undefined;
@@ -650,19 +652,21 @@ export async function solveDelivery(o: {
 	const hops = Math.ceil(o.total / (sr * L.hopSec)) + 1;
 	const timings = { passesMs: 0, encodeMs: 0, decodeMs: 0 };
 	const parallel = Math.max(1, Math.floor(o.parallel ?? 3));
-	const keyFor = (contentHash: string) =>
+	const keyFor = (contentHash: string, total: number) =>
 		deliveryCacheKey({
 			contentHash,
 			sampleRate: sr,
 			channels: o.channels,
-			total: o.total,
+			total,
 			targetLufs: target,
 			truePeakDb: tpTarget,
 			codec: o.codec,
 			soxr: o.soxr,
 		});
-	const key = o.contentHash ? keyFor(o.contentHash) : null;
-	const last = engine ? readNote(await engine.note(keyFor('')), hops) : null;
+	const key = o.contentHash ? keyFor(o.contentHash, o.total) : null;
+	// (of any length: an edit may change it)
+	const noteName = keyFor('', 0);
+	const last = engine ? readNote(await engine.note(noteName), hops) : null;
 	const hit =
 		(key ? cacheGet(key) : undefined) ?? (last && last.contentHash === o.contentHash ? last : undefined);
 	let params: DeliveryParams = { gainDb: initialGainDb, ceilingDb: tpTarget - headroom, correction: null };
@@ -1150,10 +1154,15 @@ export async function solveDelivery(o: {
 	} else if (writes && writtenWith !== params) {
 		r = { ...r, pcm: await measure(params, true, undefined, 'rewrite') };
 	}
-	if (engine && o.outPath && !(o.encodedOnly && encoded)) await engine.write(params, o.outPath);
+	let left = !!engine && !!o.outPath && !!o.encodedOnly && !!encoded; // `outPath` not written
+	if (engine && o.outPath && !left) {
+		const content = o.contentHash && writeNote(o.contentHash, { params, aim: 0, limited: false });
+		left = !!content && !!o.wanted && !(await o.wanted(content));
+		if (!left) await engine.write(params, o.outPath);
+	}
 	const solved = { params: copyParams(params), aim: solvedAim, limited: r.limited };
 	if (key) cacheSet(key, solved);
-	if (engine && o.contentHash) await engine.note(keyFor(''), writeNote(o.contentHash, solved));
+	if (engine && o.contentHash) await engine.note(noteName, writeNote(o.contentHash, solved));
 	let corrHops = 0;
 	let corrMax = 0;
 	for (const v of params.correction ?? []) {
@@ -1172,7 +1181,7 @@ export async function solveDelivery(o: {
 		decoded,
 		truePeakMet,
 		corrections: { hops: corrHops, maxDb: corrMax },
-		written: writes && writtenWith === params && !(engine && o.encodedOnly && encoded),
+		written: writes && writtenWith === params && !left,
 		encoded,
 		cached: !!hit,
 		timings,

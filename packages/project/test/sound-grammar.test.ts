@@ -13,7 +13,7 @@ import {
 	isTypingCue,
 	loadProject,
 	materialBonusOf,
-	musicPlaysAt,
+	musicSpans,
 	offeredTakeIds,
 	paletteMaterials,
 	personalityScore,
@@ -334,8 +334,7 @@ describe('music carries the cuts', () => {
 
 	it('a cut inside music is dropped under balanced, with its reason; rich keeps it at half confidence', () => {
 		const h = edit();
-		expect(musicPlaysAt(h.seq, 90)).toBe(true);
-		expect(musicPlaysAt(h.seq, 180)).toBe(false);
+		expect(musicSpans(h.seq)).toEqual([[60, 150]]);
 		const balanced = deriveCues(h.doc, h.seqId, { sources: ['edits'], density: 'balanced' });
 		expect(balanced.cues.map((c) => c.frame)).toEqual([180]);
 		expect(balanced.stats.musicCarriesCuts).toBe(1);
@@ -354,7 +353,7 @@ describe('music carries the cuts', () => {
 		h.ok([{ type: 'soundDesign.setSettings', style: { musicCarriesCuts: false } }]);
 		expect(deriveCues(h.doc, h.seqId, { sources: ['edits'] }).cues.map((c) => c.frame)).toEqual([90, 180]);
 		const muted = edit({ mute: true });
-		expect(musicPlaysAt(muted.seq, 90)).toBe(false);
+		expect(musicSpans(muted.seq)).toEqual([]);
 		expect(deriveCues(muted.doc, muted.seqId, { sources: ['edits'] }).cues.map((c) => c.frame)).toEqual([
 			90, 180,
 		]);

@@ -45,6 +45,8 @@ export type StemsOptions = {
 	stems: readonly StemSpec[];
 	/** Output layout of every stem (default the Mix's own: mono, stereo or 5.1 — `mixLayoutOf`). */
 	outputLayout?: Layout;
+	/** `MixdownOptions.background`. */
+	background?: number;
 	signal?: AbortSignal;
 	onSpawn?(child: ChildProcess): void;
 	/** Each rendered block of stem `stem` (planar, `n` samples), from absolute sample `at` (awaited). */

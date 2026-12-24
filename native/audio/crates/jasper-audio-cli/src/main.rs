@@ -1,5 +1,6 @@
 //! `jasper-audio session`: the audio engine's render process. The first line of stdin is a job (`job.rs`), every other
-//! line a request, answered by one line of stdout: `{"id", "result"}` or `{"id", "error"}`. It ends when stdin does.
+//! line a request, answered by one line of stdout: `{"id", "result"}` or `{"id", "error"}`. When stdin ends it stops
+//! what it is doing, writes what later sessions can use, and ends.
 //! `apps/engine/src/audio/native/session.ts` is the other side.
 mod aac;
 mod files;
@@ -8,6 +9,7 @@ mod job;
 mod lane;
 mod mix;
 mod pack;
+mod plan;
 mod proc;
 mod programme;
 #[cfg(test)]
@@ -167,7 +169,7 @@ impl Session {
             }
             Op::Reduction { pass } => {
                 let s = self.pass(&pass)?;
-                Ok(json!({"hops": self.p.reduction(&s)}))
+                Ok(json!({"hops": self.p.reduction(&s)?}))
             }
             Op::Wav { pass, out } => {
                 let s = self.signal(pass.as_ref())?;
@@ -241,25 +243,43 @@ fn line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
     Ok((n > 0).then_some(b))
 }
 
+/// The lines of stdin as they come: its end is noticed while a request is worked on.
+fn lines() -> std::sync::mpsc::Receiver<Result<Vec<u8>, String>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(16);
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        while let Some(l) = line(&mut input).transpose() {
+            let bad = l.is_err();
+            if tx.send(l).is_err() || bad {
+                break;
+            }
+        }
+        proc::stop();
+    });
+    rx
+}
+
 fn session() -> Result<(), String> {
-    let mut input = std::io::stdin().lock();
+    let input = lines();
     let mut out = std::io::stdout().lock();
     let mut say = |v: Value| -> Result<(), String> {
         writeln!(out, "{v}")
             .and_then(|_| out.flush())
             .map_err(|e| format!("stdout: {e}"))
     };
-    let Some(job) = line(&mut input)? else {
+    let Ok(job) = input.recv() else {
         return Ok(());
     };
-    let mut s = Session::new(job::Job::parse(&job)?)?;
-    drop(job);
-    while let Some(l) = line(&mut input)? {
-        let r: Request = serde_json::from_slice(&l).map_err(|e| format!("request: {e}"))?;
-        say(match s.answer(r.op) {
+    let mut s = Session::new(job::Job::parse(&job?)?)?;
+    for l in input {
+        let r: Request = serde_json::from_slice(&l?).map_err(|e| format!("request: {e}"))?;
+        let said = say(match s.answer(r.op) {
             Ok(v) => json!({"id": r.id, "result": v}),
             Err(e) => json!({"id": r.id, "error": e}),
-        })?;
+        });
+        if said.is_err() {
+            break; // (nobody reads any more)
+        }
     }
     s.p.pack.save()
 }

@@ -34,7 +34,8 @@ export type StemMeterRequest = {
 				clipIds: string[] | null;
 				layout: Layout;
 		  }
-		| { kind: 'file'; path: string; headerBytes: number };
+		/** `content`: a name of its samples (its measurements are kept under it). */
+		| { kind: 'file'; path: string; headerBytes: number; content?: string };
 	/** The clicks too (`only`: and nothing else). */
 	clicks?: boolean | 'only';
 	presence?: boolean;
@@ -44,6 +45,8 @@ export type StemMeterRequest = {
 	truePeakHop?: number;
 	/** The delivered part `[from, to)`: its first and last samples, and its reference profile measurements. */
 	delivered?: { from: number; to: number; profile: { maxSeconds: number; picture: ProfilePicture } | null };
+	/** `MixdownOptions.background`. */
+	background?: number | undefined;
 };
 
 export type StemMeters = {
@@ -115,6 +118,7 @@ export async function measureStem(req: StemMeterRequest, env: RenderEnv): Promis
 			stems: [{ name: 'stem', clipIds: source.clipIds && new Set(source.clipIds) }],
 			...(env.signal ? { signal: env.signal } : {}),
 			...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),
+			...(req.background ? { background: req.background } : {}),
 			onProgress: (f) => env.onProgress?.(f, 'Rendering the mix and its stems'),
 			onBlock: (_i, planar, n, at) => push(planar, n, at),
 		});

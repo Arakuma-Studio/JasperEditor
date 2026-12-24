@@ -1,5 +1,5 @@
-//! BS.1770-4 / EBU R128 loudness (twin of `packages/audio-dsp/src/loudness.ts`). The programme is measured in pieces on
-//! the meter's own 100 ms grid (`energies`), put together by `summarize`. K-weighting state is recursive, so a piece
+//! BS.1770-4 / EBU R128 loudness (twin of `packages/audio-dsp/src/loudness.ts`). The programme is measured in pieces
+//! that divide the meter's 100 ms (`energies`), put together by `summarize`. K-weighting state is recursive, so a piece
 //! warms its filters up on the samples before it: the poles (|z| <= 0.995 at 48 kHz) shrink the missing history below
 //! 1e-100 of the signal in a second, and the energies differ from the sequential meter's by rounding only (~1e-16).
 const HIST_MIN: f64 = -70.0;
@@ -134,10 +134,9 @@ pub fn sub_block(sr: f64) -> usize {
     crate::limiter::js_round(sr * 0.1).max(1.0) as usize
 }
 
-/// The weighted energy of consecutive 100 ms sub-blocks: `planar` holds `warm` samples (the filters settle on them)
-/// and then whole sub-blocks.
-pub fn energies(sr: f64, planar: &[&[f32]], warm: usize) -> Vec<f64> {
-    let sub = sub_block(sr);
+/// The weighted energy of consecutive runs of `sub` samples: `planar` holds `warm` samples (the filters settle on them)
+/// and then whole runs.
+pub fn energies(sr: f64, planar: &[&[f32]], warm: usize, sub: usize) -> Vec<f64> {
     let k = k_weighting(sr);
     let w = weights(planar.len());
     let len = planar.iter().map(|c| c.len()).min().unwrap_or(0);

@@ -1,20 +1,25 @@
 //! Scoped worker threads over an index range. Results come back in index order, so nothing depends on scheduling.
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+/// `JASPER_AUDIO_THREADS`: threads, and child processes, at once.
+fn limit() -> Option<usize> {
+    let v = std::env::var("JASPER_AUDIO_THREADS").ok()?;
+    v.parse::<usize>().ok().filter(|n| *n > 0)
+}
+
 pub fn threads() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
-        std::env::var("JASPER_AUDIO_THREADS")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|n| *n > 0)
-            .unwrap_or_else(|| cores().unwrap_or(usize::MAX).min(processes()))
+        limit().unwrap_or_else(|| cores().unwrap_or(usize::MAX).min(processes()))
     })
 }
 
-/// Threads the system runs at once: how many single-threaded child processes are worth starting.
+/// How many single-threaded child processes are worth starting: the threads the system runs at once.
 pub fn processes() -> usize {
-    std::thread::available_parallelism().map_or(1, |n| n.get())
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        limit().unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    })
 }
 
 /// Physical cores (Linux): the loops here fill a core's vector units, a second thread on a core only slows them.
