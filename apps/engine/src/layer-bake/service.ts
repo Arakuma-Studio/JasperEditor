@@ -1514,11 +1514,13 @@ export class LayerBakeService {
 		const { fps } = doc.settings;
 		try {
 			await remotion.recordUsage('media', 'layer-bake');
+			const url = await remotion.renderServeUrl();
 			const { dir } = await webCapture.capture(
 				{
 					source: {
 						kind: 'remotion',
 						dir: await remotion.serveUrl(),
+						...(/^http:/.test(url) ? { url } : {}),
 						// The bake's key says what the picture shows; the document also has signed URLs.
 						contentHash: plan.key,
 						compositionId: composition.id,

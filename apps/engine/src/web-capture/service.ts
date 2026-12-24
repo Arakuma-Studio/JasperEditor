@@ -32,6 +32,8 @@ export type CaptureSource =
 			kind: 'remotion';
 			/** The bundle's directory and what identifies its content. */
 			dir: string;
+			/** Where the bundle is served already: at one address browsers keep its compiled scripts (half of a page load). */
+			url?: string;
 			contentHash: string;
 			compositionId: string;
 			inputProps: Record<string, unknown>;
@@ -489,11 +491,13 @@ async function serve(
 		});
 		return { program, close: served.close };
 	}
-	const served = await serveBundleForMeasuring(source.dir, {
-		bootstrap: false,
-		immutable: true,
-		withholdSourceMaps: true,
-	});
+	const served = source.url
+		? { url: source.url, close: async () => undefined }
+		: await serveBundleForMeasuring(source.dir, {
+				bootstrap: false,
+				immutable: true,
+				withholdSourceMaps: true,
+			});
 	const program = remotionProgram({
 		url: served.url,
 		compositionId: source.compositionId,
