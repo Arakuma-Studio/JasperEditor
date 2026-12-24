@@ -5,11 +5,11 @@ use crate::bakes::{Budget, Pixels, RasterSetup, Shelf};
 use crate::cuda::Cuda;
 use crate::demux::Video;
 use crate::error::{Error, Result};
-use crate::ff::{self, FileSource};
+use crate::ff::FileSource;
 use crate::gl::{Context, Device};
 use crate::nvdec::Nvdec;
 use crate::nvenc::{Encoder, Nvenc, Settings};
-use crate::output::{Files, Out, StillFormat, part, still};
+use crate::output::{Cuts, Files, Out, Piped, StillFormat, still};
 use crate::plan::{Plan, Planner};
 use crate::pool::{Config, Later, Media, Pool, Slot, Stats};
 use crate::render::{Grown, Job, Picture, Renderer, Timing};
@@ -64,7 +64,7 @@ pub struct Report {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Setup {
-    /// A file; with `chunkFrames` or `stills` a folder. Stills without it are sent back in messages.
+    /// A file; with `cuts` or `stills` a folder. Stills without it are sent back in messages.
     #[serde(default)]
     pub output: Option<PathBuf>,
     /// Pictures of single frames (`f000123.png`) of a range that may leave frames out.
@@ -72,9 +72,13 @@ pub struct Setup {
     pub stills: bool,
     #[serde(default)]
     pub picture: StillFormat,
-    /// A file (`c000123.mp4`) for every so many frames, each of which can be decoded on its own.
+    /// Sequence frames where a new file starts, which can be decoded on its own. A file has the name of its first frame:
+    /// `c000123.mp4`. The first file starts with the range.
     #[serde(default)]
-    pub chunk_frames: Option<u64>,
+    pub cuts: Option<Vec<i32>>,
+    /// Of the files an ffmpeg encoder writes between cuts (default mp4).
+    #[serde(default)]
+    pub extension: Option<String>,
     #[serde(default)]
     pub encoder: Settings,
     /// Encode with ffmpeg and these arguments, from 8-bit RGBA (`["-c:v","prores_ks","-profile:v","3"]`).
@@ -357,29 +361,28 @@ impl Machine {
         let h = reader.header.clone();
         let (size, fps) = ((h.width, h.height), (h.fps.num, h.fps.den));
         let even = setup.stills || setup.ffmpeg.is_some() || h.width % 2 == 0 && h.height % 2 == 0 && h.width >= 64 && h.height >= 64;
-        if !even || h.width > 8192 || h.height > 8192 || setup.chunk_frames == Some(0) {
-            return Err(Error::new("E_JOB_INVALID", format!("output size {}x{} or chunk length is out of range", h.width, h.height)));
+        if !even || h.width > 8192 || h.height > 8192 {
+            return Err(Error::new("E_JOB_INVALID", format!("output size {}x{} is out of range", h.width, h.height)));
         }
         let output = || setup.output.clone().ok_or_else(|| Error::new("E_JOB_INVALID", "the setup names no output"));
+        let cuts = setup.cuts.as_ref().map(|c| Cuts::new(c, h.start)).transpose()?;
+        let piped = |pixels, encoder: &[String]| -> Result<Out> {
+            let p = Piped { path: output()?, cuts: cuts.clone(), extension: setup.extension.clone().unwrap_or_else(|| "mp4".into()), size, fps, pixels, encoder: encoder.to_vec(), first: h.start.into(), events: events.clone(), now: None };
+            Ok(Out::Ffmpeg(p.open()?, vec![]))
+        };
         let mut out = match &self.nvenc {
             _ if self.opt.discard => Out::Nothing,
             _ if setup.stills => Out::Stills(setup.output.clone(), setup.picture, VecDeque::new()),
-            _ if setup.ffmpeg.is_some() => {
-                let to = output()?;
-                Out::Ffmpeg(ff::FileWriter::create(&part(&to), &to, size, fps, "rgba", setup.ffmpeg.as_deref().unwrap_or_default())?, vec![], to)
-            }
+            _ if setup.ffmpeg.is_some() => piped("rgba", setup.ffmpeg.as_deref().unwrap_or_default())?,
             Some(nv) => {
-                let files = Arc::new(Mutex::new(Files::new(output()?, setup.chunk_frames, setup.encoder.codec()?, size, fps, h.start.into(), events.clone())));
+                let files = Arc::new(Mutex::new(Files::new(output()?, cuts.clone(), setup.encoder.codec()?, size, fps, h.start.into(), events.clone())));
                 let f = files.clone();
                 let e = Encoder::new(nv, h.width, h.height, fps, &setup.encoder, move |p| f.lock().unwrap_or_else(PoisonError::into_inner).packet(&p))?;
                 files.lock().unwrap_or_else(PoisonError::into_inner).headers.clone_from(&e.headers);
                 Out::Nvenc(e, files)
             }
             None if setup.fallback_encoder.is_empty() => return Err(Error::new("E_NO_ENCODER", "no NVENC and the setup names no fallback encoder")),
-            None => {
-                let to = output()?;
-                Out::Ffmpeg(ff::FileWriter::create(&part(&to), &to, size, fps, "nv12", &setup.fallback_encoder)?, vec![], to)
-            }
+            None => piped("nv12", &setup.fallback_encoder)?,
         };
         let encoder = match out {
             Out::Nvenc(..) => "nvenc",
@@ -427,12 +430,7 @@ impl Machine {
                 e.finish()?;
                 w.lock().unwrap_or_else(PoisonError::into_inner).finish(count)?;
             }
-            Out::Ffmpeg(w, _, to) => {
-                w.finish()?;
-                std::fs::rename(part(&to), &to)?;
-                let bytes = std::fs::metadata(&to)?.len();
-                events.send(Event::File { path: to, first: h.start.into(), frames: count, bytes });
-            }
+            Out::Ffmpeg(mut w, _) => w.close(count)?,
             Out::Stills(_, _, writing) => writing.into_iter().try_for_each(|t| t.join().map_err(|_| Error::new("E_INTERNAL", "a picture writer panicked"))?)?,
             Out::Nothing => {}
         }
@@ -506,7 +504,7 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
         drop(jobs);
         match out {
             Out::Nvenc(e, files) => {
-                let every = files.lock().unwrap_or_else(PoisonError::into_inner).every;
+                let cuts = files.lock().unwrap_or_else(PoisonError::into_inner).cuts.clone();
                 let t = Instant::now();
                 let slots = (0..n).map(|_| e.acquire()).collect::<Result<Vec<_>>>()?;
                 let t2 = Instant::now();
@@ -515,7 +513,7 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
                 let t3 = Instant::now();
                 for (i, s) in slots.iter().enumerate() {
                     let n = count + i as u64;
-                    e.submit(s.0, n, every.is_some_and(|e| n % e == 0))?;
+                    e.submit(s.0, n, cuts.as_ref().is_some_and(|c| c.at(n)))?;
                 }
                 time.encode_wait += (t2 - t).as_secs_f64() + t3.elapsed().as_secs_f64();
                 time.download += (t3 - t2).as_secs_f64();
@@ -539,13 +537,13 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
                 }
             }
             Out::Nothing => count += n as u64,
-            Out::Ffmpeg(w, buf, _) => {
+            Out::Ffmpeg(w, buf) => {
                 for i in 0..n {
                     let t = Instant::now();
                     r.read_back(i, buf)?;
                     time.download += t.elapsed().as_secs_f64();
                     let t = Instant::now();
-                    w.frame(buf)?;
+                    w.frame(count, buf)?;
                     time.encode_wait += t.elapsed().as_secs_f64();
                     count += 1;
                 }

@@ -22,7 +22,7 @@ pub enum StillFormat {
 
 pub enum Out {
     Nvenc(Encoder, Arc<Mutex<Files>>),
-    Ffmpeg(ff::FileWriter, Vec<u8>, PathBuf),
+    Ffmpeg(Piped, Vec<u8>),
     /// Pictures being compressed, a few at a time.
     Stills(Option<PathBuf>, StillFormat, VecDeque<JoinHandle<Result<()>>>),
     Nothing,
@@ -35,11 +35,85 @@ pub fn part(path: &Path) -> PathBuf {
     p.into()
 }
 
+/// Where a new file starts, as numbers of output pictures.
+#[derive(Debug, Clone)]
+pub struct Cuts(Vec<u64>);
+
+impl Cuts {
+    /// From sequence frames in ascending order; those outside the range mean nothing.
+    pub fn new(frames: &[i32], start: i32) -> Result<Self> {
+        if frames.windows(2).any(|w| w[0] >= w[1]) {
+            return Err(Error::new("E_JOB_INVALID", "the cuts are not in ascending order"));
+        }
+        Ok(Self(frames.iter().filter(|f| **f > start).map(|f| u64::from(f.abs_diff(start))).collect()))
+    }
+    pub fn at(&self, picture: u64) -> bool {
+        self.0.binary_search(&picture).is_ok()
+    }
+}
+
+fn chunk(dir: &Path, frame: i64, extension: &str) -> PathBuf {
+    dir.join(format!("c{frame:06}.{extension}"))
+}
+
+/// Pictures into ffmpeg encoders, one after the other for each file.
+pub struct Piped {
+    /// A file; with `cuts` a folder.
+    pub path: PathBuf,
+    pub cuts: Option<Cuts>,
+    /// Of the files between cuts.
+    pub extension: String,
+    pub size: (u32, u32),
+    pub fps: (u32, u32),
+    /// "nv12" or "rgba".
+    pub pixels: &'static str,
+    pub encoder: Vec<String>,
+    pub first: i64,
+    pub events: Events,
+    pub now: Option<(ff::FileWriter, u64, PathBuf)>,
+}
+
+impl Piped {
+    /// Opens the first file, so that a wrong encoder fails before anything is drawn.
+    pub fn open(mut self) -> Result<Self> {
+        if self.extension.is_empty() || !self.extension.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return Err(Error::new("E_JOB_INVALID", "not a file extension"));
+        }
+        self.start(0)?;
+        Ok(self)
+    }
+
+    fn start(&mut self, n: u64) -> Result<()> {
+        let path = self.cuts.as_ref().map_or_else(|| self.path.clone(), |_| chunk(&self.path, self.first + n as i64, &self.extension));
+        self.now = Some((ff::FileWriter::create(&part(&path), &path, self.size, self.fps, self.pixels, &self.encoder)?, n, path));
+        Ok(())
+    }
+
+    /// Picture `n` of the output.
+    pub fn frame(&mut self, n: u64, data: &[u8]) -> Result<()> {
+        if n > 0 && self.cuts.as_ref().is_some_and(|c| c.at(n)) {
+            self.close(n)?;
+            self.start(n)?;
+        }
+        self.now.as_mut().map_or_else(|| Err(Error::new("E_INTERNAL", "no output file")), |w| w.0.frame(data))
+    }
+
+    /// Ends the file before picture `n`.
+    pub fn close(&mut self, n: u64) -> Result<()> {
+        let Some((w, start, path)) = self.now.take() else { return Ok(()) };
+        w.finish()?;
+        std::fs::rename(part(&path), &path)?;
+        let bytes = std::fs::metadata(&path)?.len();
+        self.events.send(Event::File { path, first: self.first + start as i64, frames: n - start, bytes });
+        Ok(())
+    }
+}
+
 /// Encoded packets into one file, or into a file per chunk. A file has its name only once it is complete.
 pub struct Files {
     pub path: PathBuf,
     /// `path` is a folder: `c000000.mp4` holds the frames from sequence frame 0 on.
-    pub every: Option<u64>,
+    pub cuts: Option<Cuts>,
     pub codec: Codec,
     pub size: (u32, u32),
     pub fps: (u32, u32),
@@ -52,15 +126,14 @@ pub struct Files {
 }
 
 impl Files {
-    pub fn new(path: PathBuf, every: Option<u64>, codec: Codec, size: (u32, u32), fps: (u32, u32), first: i64, events: Events) -> Self {
-        Self { path, every, codec, size, fps, headers: vec![], first, events, now: None, frames: 0 }
+    pub fn new(path: PathBuf, cuts: Option<Cuts>, codec: Codec, size: (u32, u32), fps: (u32, u32), first: i64, events: Events) -> Self {
+        Self { path, cuts, codec, size, fps, headers: vec![], first, events, now: None, frames: 0 }
     }
 
     pub fn packet(&mut self, p: &Packet) -> Result<()> {
-        let next = self.now.as_ref().is_none_or(|n| p.key && self.every.is_some_and(|e| p.ts >= n.1 + e));
-        if next {
+        if self.now.is_none() || self.cuts.as_ref().is_some_and(|c| c.at(p.ts)) {
             self.close()?;
-            let path = if self.every.is_some() { self.path.join(format!("c{:06}.mp4", self.first + p.ts as i64)) } else { self.path.clone() };
+            let path = self.cuts.as_ref().map_or_else(|| self.path.clone(), |_| chunk(&self.path, self.first + p.ts as i64, "mp4"));
             self.now = Some((Mp4Writer::create(&part(&path), self.codec, self.size, self.fps, self.headers.clone())?, p.ts, path));
         }
         match &mut self.now {

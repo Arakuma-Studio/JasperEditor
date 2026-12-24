@@ -16,6 +16,7 @@ dylib! {
         fn ctx_destroy = "cuCtxDestroy_v2"(ctx: CUcontext) -> c_int;
         fn ctx_set = "cuCtxSetCurrent"(ctx: CUcontext) -> c_int;
         fn mem_alloc_pitch = "cuMemAllocPitch_v2"(p: *mut CUdeviceptr, pitch: *mut usize, w: usize, h: usize, el: c_uint) -> c_int;
+        fn mem_info = "cuMemGetInfo_v2"(free: *mut usize, total: *mut usize) -> c_int;
         fn mem_free = "cuMemFree_v2"(p: CUdeviceptr) -> c_int;
         fn host_alloc = "cuMemHostAlloc"(p: *mut *mut c_void, bytes: usize, flags: c_uint) -> c_int;
         fn host_free = "cuMemFreeHost"(p: *mut c_void) -> c_int;
@@ -60,6 +61,15 @@ impl Cuda {
             ok((lib.ctx_create)(&mut ctx, 4, dev), "cuCtxCreate")?;
             Ok(Arc::new(Self { lib, ctx, name }))
         }
+    }
+
+    /// Free and total GPU memory in bytes.
+    pub fn memory(&self) -> Result<(usize, usize)> {
+        self.bind()?;
+        let (mut free, mut total) = (0, 0);
+        // SAFETY: valid out pointers.
+        self.check(unsafe { (self.lib.mem_info)(&mut free, &mut total) }, "cuMemGetInfo")?;
+        Ok((free, total))
     }
 
     pub fn raw_ctx(&self) -> CUcontext {
