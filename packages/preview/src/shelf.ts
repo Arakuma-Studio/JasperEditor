@@ -70,11 +70,6 @@ export class Shelf {
 		return e;
 	}
 
-	/** An entry that is not to be loaded after all. */
-	forget(key: string): void {
-		this.map.delete(key);
-	}
-
 	/** `rect` = where the pixels lie when they are not the whole picture; the rest is transparent. */
 	put(
 		e: Entry,

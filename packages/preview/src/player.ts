@@ -293,7 +293,6 @@ export class Player {
 		this.wantKey = '';
 		// A scrub goes back over what it decoded on the way.
 		this.pool.keepBefore = moving ? 1_000_000 : 0;
-		this.pages.hurried = moving;
 		this.wake();
 	}
 
@@ -303,7 +302,6 @@ export class Player {
 			this.counts.shown = 0;
 			this.counts.late = 0;
 			this.moving = false;
-			this.pages.hurried = false;
 			this.began = frame;
 			this.strain = 0;
 			this.copyOnly = false;
@@ -371,8 +369,7 @@ export class Player {
 	): Tex | null {
 		if (def.kind === 'baked') {
 			const b = range.tables.bakes[def.bake]!;
-			if (!showsPage(b)) return this.drawings.get(b, use.index);
-			return this.pages.get(b, use.index) ?? (standIn === 'near' ? this.pages.near(b, use.index) : null);
+			return (showsPage(b) ? this.pages : this.drawings).get(b, use.index);
 		}
 		if (def.kind === 'image') {
 			const m = this.media.get(def.mediaId);
@@ -693,9 +690,7 @@ export class Player {
 				if (!v) {
 					// Asking is enough: it is loaded.
 					const far =
-						i > (this.moving ? 0 : AHEAD_PAGES) &&
-						def.kind === 'baked' &&
-						showsPage(this.range!.tables.bakes[def.bake]!);
+						i > AHEAD_PAGES && def.kind === 'baked' && showsPage(this.range!.tables.bakes[def.bake]!);
 					if ((def.kind === 'baked' && !far) || def.kind === 'image') this.picture(def, use);
 					continue;
 				}
@@ -759,7 +754,6 @@ export class Player {
 			}
 			this.refusals!.learn(p.frame, rec, p);
 			this.check(p.frame, rec);
-			this.x.warm(this.state!, rec);
 		}
 		return true;
 	}

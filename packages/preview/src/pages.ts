@@ -17,9 +17,6 @@ import { type Entry, type Fetch, post, Shelf } from './shelf.ts';
 /** Pages of a request, and pixels: a moment of playback, so that the next answer is on its way meanwhile. */
 const ITEMS = 16;
 const PIXELS = 32 * 1024 * 1024;
-/** While the playhead is dragged: pictures away from the right one that may stand in for it, and requests worth waiting for. */
-const REACH = 90;
-const FRESH = 12;
 
 type Page = {
 	key: string;
@@ -37,9 +34,7 @@ export const showsPage = (b: Pick<BakeRequest, 'producer'>) => b.producer === 'h
 export class Pages {
 	private readonly shelf: Shelf;
 	private pages = new Map<string, Page>();
-	private queue: { page: Page; picture: number; entry: Entry; key: string }[] = [];
-	/** The playhead is dragged: what was asked last is loaded first, and what it has left behind not at all. */
-	hurried = false;
+	private queue: { page: Page; picture: number; entry: Entry }[] = [];
 	private sending = 0;
 
 	constructor(
@@ -133,7 +128,7 @@ export class Pages {
 		if (!e) {
 			e = this.shelf.ask(key);
 			if (!this.queue.length) queueMicrotask(() => this.send());
-			this.queue.push({ page, picture, entry: e, key });
+			this.queue.push({ page, picture, entry: e });
 		}
 		return e;
 	}
@@ -142,32 +137,16 @@ export class Pages {
 		return this.entry(b, index).tex;
 	}
 
-	/** The picture on the shelf that comes closest. */
-	near(b: BakeRequest, index: number): Tex | null {
-		const { page, pictureAt } = b.payload as Payload;
-		const picture = pictureAt(b.frames![index]!.content);
-		for (let i = 1; i <= REACH; i++)
-			for (const n of [picture - i, picture + i]) {
-				const tex = this.shelf.map.get(`${page.key}:${n}`)?.tex;
-				if (tex) return tex;
-			}
-		return null;
-	}
-
 	error(b: BakeRequest, index: number): string | null {
 		return this.entry(b, index).error;
 	}
 
 	private send(): void {
 		while (this.queue.length && this.sending < 2) {
-			if (this.hurried)
-				for (const q of this.queue.splice(0, Math.max(0, this.queue.length - FRESH)))
-					this.shelf.forget(q.key);
-			const next = this.hurried ? [...this.queue].reverse() : this.queue;
-			const { page } = next[0]!;
+			const { page } = this.queue[0]!;
 			const most = Math.max(1, Math.min(ITEMS, Math.floor(PIXELS / (page.page.width * page.page.height))));
-			const part = next.filter((q) => q.page === page).slice(0, most);
-			this.queue = this.queue.filter((q) => !part.includes(q));
+			const part: typeof this.queue = [];
+			this.queue = this.queue.filter((q) => q.page !== page || part.length >= most || !part.push(q));
 			this.sending++;
 			void this.fill(page.page, part).finally(() => {
 				this.sending--;

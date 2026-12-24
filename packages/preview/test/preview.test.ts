@@ -1,4 +1,3 @@
-import type { BakeRequest } from '@jasper/frame-program';
 import {
 	applyTransaction,
 	buildRenderSnapshot,
@@ -214,28 +213,6 @@ describe('web compositions', () => {
 		if ('refused' in got) throw new Error(got.refused);
 		const frames = [0, 1, 2, 3].map((n) => ({ content: (n * 705_600_000) / 30 }));
 		expect(p.distinct(got.payload, frames)).toEqual([0, 0, 0, 3]);
-	});
-
-	it('are loaded from the newest back while the playhead is dragged, and those left behind asked for again', async () => {
-		const asked: number[][] = [];
-		const fetcher = vi.fn(async (_path: string, init?: RequestInit) => {
-			const { pictures } = JSON.parse(String(init?.body)) as { pictures?: number[] };
-			if (!pictures) return Response.json({ frames: Array.from({ length: 60 }, (_, i) => i) });
-			asked.push(pictures);
-			return new Promise<Response>(() => {});
-		});
-		const p = new Pages({} as Executor, fetcher, { ready() {} }, 1);
-		const got = await p.picture(page, doc);
-		if ('refused' in got) throw new Error(got.refused);
-		const frames = Array.from({ length: 60 }, (_, n) => ({ content: (n * 705_600_000) / 30 }));
-		const bake = { payload: got.payload, frames } as unknown as BakeRequest;
-		p.hurried = true;
-		for (let n = 0; n < 40; n++) p.get(bake, n);
-		await Promise.resolve();
-		expect(asked).toEqual([Array.from({ length: 12 }, (_, i) => 39 - i)]);
-		p.get(bake, 0);
-		await Promise.resolve();
-		expect(asked[1]).toEqual([0]);
 	});
 });
 

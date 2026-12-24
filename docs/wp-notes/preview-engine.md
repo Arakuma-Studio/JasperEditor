@@ -27,8 +27,7 @@ refused stretches ◀───────────────────�
 
 - **Playing**: the frame of the Player's clock. Pictures are decoded and drawn ahead. One that is late is replaced by the
   scrubbing copy's, then by a finished older frame; after 45 late ones playback goes on with copies until it stops.
-- **Moving playhead**: the copy, or a decoded picture within 1.5 s; of a web composition the nearest picture that is here.
-  The newest requests go first, and what the playhead has left behind is not loaded.
+- **Moving playhead**: the copy, or a decoded picture within 1.5 s.
 - **Standing**: the copy at once, then the exact picture of the original. `shown.exact` says which one is on screen.
 - **An edit**: a new snapshot is prepared again; decoded frames, textures and compiled programs stay. A range plans one
   frame when it is asked for, so nothing else is planned again.
@@ -75,5 +74,6 @@ worker (`engine.view`): they share its decoded frames. The Source monitor has a 
   the export's.
 - The export and the preview execute the same programs but not the same decoder or scaler of the graphics card: they are
   held to the parity limits of `scripts/perf/x100/compare.ts`, not to equal bytes.
-- The first use of a program of the graphics card compiles it. Those a sequence needs are started when idle.
+- Tried for scrubbing over web compositions and not kept, as six alternating runs showed no gain: the newest requests
+  first, the nearest captured picture meanwhile, and compiling the programs of later clips when idle.
 - Every monitor pixel passes through the browser's GPU process: other work of the graphics card shows as late frames.
