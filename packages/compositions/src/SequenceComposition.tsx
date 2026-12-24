@@ -382,7 +382,6 @@ const ClipLayer = memo(function ClipLayer({
 		clip.kind === 'video' &&
 		!entry &&
 		!matteTap &&
-		!compositeTap &&
 		!tap3d &&
 		hiddenFor(
 			hiddenSpans(doc).get(clip),
