@@ -158,6 +158,29 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		expect(r.result.warnings ?? []).toEqual([]);
 	});
 
+	it('the chunks an edit changed are drawn in advance, with the settings of the last export', async () => {
+		const d = await doc();
+		d.tx([{ type: 'clip.addSolid', at: 0, duration: 100, track: 'V3', color: [0.4, 0.2, 0.4, 0.5] }]);
+		const { exports, queue } = coreServices(app);
+		const ask = () =>
+			exports.ahead.source.plan(
+				{ projectId: d.doc.projectId, document: d.doc, revision: d.revision, sequenceId: d.seqId, frame: 90 },
+				new AbortController().signal,
+			);
+		const settings = await run(d, 'auto');
+		expect(await ask()).toEqual([]);
+		d.tx([{ type: 'clip.addSolid', at: 80, duration: 10, track: 'V4', color: [0, 1, 0, 1] }]);
+		const tasks = await ask();
+		expect(tasks.length).toBeGreaterThan(0);
+		expect(tasks.length).toBeLessThan(settings.result.frames! / 15);
+		for (const t of tasks) {
+			const { state, error } = await queue.wait(queue.submit({ ...t.job, priority: 'background' }).id);
+			expect(state, JSON.stringify(error)).toBe('succeeded');
+		}
+		expect(await ask()).toEqual([]);
+		expect((await run(d, 'auto')).result.reusedFrames).toBe(100);
+	});
+
 	it('draws a still with text', async () => {
 		const d = await doc();
 		d.tx([{ type: 'clip.addText', at: 0, duration: 50, track: 'V3', content: { text: 'Hello' } }]);

@@ -300,6 +300,7 @@ export async function createCoreServices(
 		foreground: () => queue.foreground,
 		...(opts.log ? { log: opts.log } : {}),
 	});
+	idle.register(exportsSvc.ahead.source);
 	const offIdle = [
 		leases.onChange((c) => (c.kind === 'acquired' ? idle.opened(c.projectId) : idle.closed(c.projectId))),
 		projects.onChange((c) => {

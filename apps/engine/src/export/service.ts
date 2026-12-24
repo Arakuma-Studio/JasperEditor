@@ -108,6 +108,7 @@ import { type DeliveryDeps, type DeliveryFrames, runAlphaDelivery } from './deli
 import { runGamutCheck } from './delivery/gamut.ts';
 import { runPsdExport } from './delivery/psd-job.ts';
 import { planPsd } from './delivery/psd-plan.ts';
+import { ExportAhead, type KeyedChunk } from './ahead.ts';
 import { adoptDocument, DocumentStore, loadedDocument } from './documents.ts';
 import {
 	cudaErrorOf,
@@ -387,6 +388,7 @@ export class ExportService {
 		this.deps.queue.registerRunner('export', (ctx) =>
 			this.withRequestCleanup(ctx, () => this.runExport(ctx)),
 		);
+		this.deps.queue.registerRunner('export-chunk', this.ahead.run);
 		this.deps.queue.registerRunner('still', (ctx) => this.withRequestCleanup(ctx, () => this.runStill(ctx)));
 		this.deps.queue.registerRunner('still-sheet', (ctx) =>
 			this.withRequestCleanup(ctx, () => this.runStillSheet(ctx)),
@@ -534,7 +536,9 @@ export class ExportService {
 	 * same one. Made again when a media file, a font or the engine's capabilities changed, or after ten minutes.
 	 */
 	async planOnce(
-		req: Pick<ExportStartRequest, 'envelope' | 'sequenceId' | 'settings'>,
+		req: Pick<ExportStartRequest, 'sequenceId' | 'settings'> & {
+			envelope: { revision: number; document: unknown };
+		},
 	): Promise<PlannedExport> {
 		const { settings } = req;
 		// (render previews and proxies come and go while an export waits)
@@ -1313,6 +1317,8 @@ export class ExportService {
 		// touching ranges that merge into one are stored as the plain range export they are (fallbacks re-plan it)
 		req = asOneRange(req);
 		const planned = await this.planOnce(req);
+		if (planned.plan.path === 'gpu')
+			await this.ahead.remember(planned.document.projectId, req.sequenceId, req.settings).catch(() => {});
 		const file = await this.storeRequest({ kind: 'export', request: req });
 		const cores = this.deps.queue.totalSlots;
 		const seqName = sequenceName(planned);
@@ -3773,6 +3779,94 @@ export class ExportService {
 		return { frames: expected, parameters, reorder: packets.reorder };
 	}
 
+	/** Chunks of the next export, drawn while the editor is idle. */
+	readonly ahead: ExportAhead = new ExportAhead({
+		dir: () => join(this.deps.rendersDir, '.last'),
+		missing: async ({ document, revision, sequenceId, settings }) => {
+			const policy = segmentCachePolicyFromEnv();
+			const store = this.segmentStore();
+			if (!policy || !store || !this.deps.gpu || !(await this.deps.gpu.state()).ready) return null;
+			const envelope = { revision, document: adoptDocument(document) };
+			const planned = await this.planOnce({ envelope, sequenceId, settings });
+			if (!keepsGpuChunks(planned, policy)) return null;
+			const chunks = await this.keyedChunks(planned, this.gpuRanges, policy);
+			const there = await Promise.all(chunks.map((c) => store.get(c.key, c.end - c.start)));
+			return { planned, chunks: chunks.filter((_, i) => !there[i]) };
+		},
+		draw: async (ctx, planned, c) => {
+			const store = this.segmentStore();
+			if (!store) return;
+			const dir = store.partialDir(c.key);
+			await mkdir(dir, { recursive: true });
+			ctx.addPartial(dir);
+			const file = join(dir, `picture.${planned.output.encoder!.container}`);
+			try {
+				const refused = await this.gpuRanges.renderRanges(ctx, planned, [{ ...c, file }], async (p) => {
+					await this.keepChunk(planned, c, p, store, ctx.signal);
+				});
+				// (the export draws it on the other path; that takes every core, so not in advance)
+				for (const r of refused) ctx.log(`not drawn in advance: ${r.reasons.join('; ')}`);
+			} finally {
+				await rm(dir, { recursive: true, force: true });
+			}
+		},
+	});
+
+	private segmentStore(): SegmentStore | null {
+		return this.cache ? new SegmentStore(join(this.cache.cacheDir, 'export-segments')) : null;
+	}
+
+	/** The chunks of a planned export with their cache keys. `policy` null: they are not kept. */
+	private async keyedChunks(
+		planned: PlannedExport,
+		renderer: RangeRenderer,
+		policy: SegmentCachePolicy | null,
+	): Promise<KeyedChunk[]> {
+		const routes = (planned.routes ?? []).flatMap((r) =>
+			r.kind === 'render' && r.engine ? [{ ...r, engine: r.engine }] : [],
+		);
+		const chunks = exportChunks({
+			segments: previewSegments(planned.document, planned.sequenceId, {
+				...(planned.captions === undefined ? {} : { captions: planned.captions }),
+			}),
+			range: planned.range,
+			fps: planned.snapshot.settings.fps,
+			forced: routes.flatMap((r) => [r.start, r.end]),
+			policy: policy ?? DEFAULT_CUTS,
+		});
+		const input: ChunkKeyInput = {
+			renderer: await renderer.id(planned),
+			planned,
+			fonts: policy ? await this.segmentFonts(planned) : [],
+		};
+		return chunks.map((c) => {
+			const route = routes.find((r) => c.start >= r.start && c.start < r.end);
+			const key = chunkKey(c, {
+				...input,
+				...(route ? { route: canonicalJson([route.engine, route.layers ?? null]) } : {}),
+			});
+			return { ...c, ...(route ? { route } : {}), key };
+		});
+	}
+
+	/** A rendered chunk, checked and put into `store`; it stays where it is when a file of it changed meanwhile. */
+	private async keepChunk(
+		planned: PlannedExport,
+		c: KeyedChunk,
+		p: RangeOutput,
+		store: SegmentStore | null,
+		signal: AbortSignal,
+	): Promise<CachedSegment> {
+		const meta = await this.inspectSegment(planned, p, signal);
+		// (a file that changed since the plan drew this chunk under the old file's key)
+		const same = await Promise.all(
+			c.mediaIds.map((id) => (planned.media[id] ? fileMatches(planned.media[id].record) : true)),
+		);
+		return store && same.every(Boolean)
+			? store.commit(c.key, p.file, meta)
+			: { file: p.file, meta: { v: 1, bytes: 1, ...meta } };
+	}
+
 	/**
 	 * An export joined from encoded chunks (segment-cache.ts): those an earlier export left are copied, the others are
 	 * rendered (each kept as soon as it is complete, so a cancelled export continues where it stopped) and everything is
@@ -3792,39 +3886,13 @@ export class ExportService {
 		const o = planned.output;
 		const gpu = planned.plan.path === 'gpu';
 		const renderer = gpu ? this.gpuRanges : this.nativeRanges;
-		const store =
-			policy && this.cache ? new SegmentStore(join(this.cache.cacheDir, 'export-segments')) : null;
+		const store = policy ? this.segmentStore() : null;
 		const audioP = mix ?? (o.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx));
 		audioP.catch(() => {});
 		const endKeys = report.begin('keys');
-		const routes = (planned.routes ?? []).flatMap((r) =>
-			r.kind === 'render' && r.engine ? [{ ...r, engine: r.engine }] : [],
-		);
-		const chunks = exportChunks({
-			segments: previewSegments(planned.document, planned.sequenceId, {
-				...(planned.captions === undefined ? {} : { captions: planned.captions }),
-			}),
-			range: planned.range,
-			fps: planned.snapshot.settings.fps,
-			forced: routes.flatMap((r) => [r.start, r.end]),
-			policy: policy ?? DEFAULT_CUTS,
-		});
-		const input: ChunkKeyInput = {
-			renderer: await renderer.id(planned),
-			planned,
-			fonts: store ? await this.segmentFonts(planned) : [],
-		};
-		const routeOf = (c: { start: number }) => routes.find((r) => c.start >= r.start && c.start < r.end);
-		const keyed = chunks.map((c) => {
-			const route = routeOf(c);
-			const key = chunkKey(c, {
-				...input,
-				...(route ? { route: canonicalJson([route.engine, route.layers ?? null]) } : {}),
-			});
-			return { ...c, route, key };
-		});
+		const keyed = await this.keyedChunks(planned, renderer, policy);
 		const have = new Map<string, CachedSegment>();
-		const missing = new Map<string, (typeof keyed)[number]>();
+		const missing = new Map<string, KeyedChunk>();
 		const scratch = store?.root ?? join(await ctx.scratchDir(), 'pieces');
 		await mkdir(scratch, { recursive: true });
 		const pin = this.pinFor(ctx) ?? exists;
@@ -3851,18 +3919,12 @@ export class ExportService {
 			own.push(dir);
 			return { start: c.start, end: c.end, file: join(dir, `picture.${ext}`) };
 		};
-		const finish = async (c: (typeof keyed)[number], p: RangeOutput, exact: boolean): Promise<void> => {
-			const meta = await report.time('frameCheck', () => this.inspectSegment(planned, p, ctx.signal));
-			// (a file that changed since the plan drew this chunk under the old file's key)
-			const same = await Promise.all(
-				c.mediaIds.map((id) => (planned.media[id] ? fileMatches(planned.media[id].record) : true)),
+		const finish = async (c: KeyedChunk, p: RangeOutput, exact: boolean): Promise<void> => {
+			const done = await report.time('frameCheck', () =>
+				this.keepChunk(planned, c, p, exact ? store : null, ctx.signal),
 			);
-			const keep = exact && same.every(Boolean) ? store : null;
-			have.set(
-				c.key,
-				keep ? await keep.commit(c.key, p.file, meta) : { file: p.file, meta: { v: 1, bytes: 1, ...meta } },
-			);
-			if (keep) await pin(keep.dirOf(c.key));
+			have.set(c.key, done);
+			if (store && done.file !== p.file) await pin(store.dirOf(c.key));
 		};
 		const warnings: { code: string; message: string }[] = [];
 		const whole = async (why: string) => {
@@ -4100,7 +4162,7 @@ export class ExportService {
 		if (planned.routes) return this.renderRoutes(ctx, req, planned, output, planned.routes, mix);
 		if (planned.plan.path === 'gpu') {
 			const policy = segmentCachePolicyFromEnv();
-			const kept = policy && planned.output.durationSec >= policy.fromSec ? policy : null;
+			const kept = policy && keepsGpuChunks(planned, policy) ? policy : null;
 			return this.renderCached(ctx, req, planned, output, kept, mix);
 		}
 		const encoder = planned.output.encoder;
@@ -5107,6 +5169,15 @@ const PATH_ORDER = ['copy', 'gpu', 'native', 'hybrid', 'remotion'] as const;
 const slowerPath = <A extends (typeof PATH_ORDER)[number]>(a: A, b: (typeof PATH_ORDER)[number]): A =>
 	PATH_ORDER.indexOf(b) > PATH_ORDER.indexOf(a) ? (b as A) : a;
 
+/** Whether the chunks of an export on the GPU path go to the segment cache. */
+const keepsGpuChunks = (p: PlannedExport, policy: SegmentCachePolicy): boolean =>
+	p.plan.path === 'gpu' &&
+	!p.smart &&
+	!p.joined &&
+	!p.deliverable &&
+	p.output.durationSec >= policy.fromSec;
+
+/** Pieces of an export whose chunks are not kept. */
 const DEFAULT_CUTS = { minSec: 2, maxSec: 10 };
 
 const gpuRefusedWarning = (refused: readonly { start: number; end: number }[], why: string) => {
