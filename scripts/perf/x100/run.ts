@@ -10,6 +10,7 @@
 //   range:<name>  a 10 s H.264 + AAC export of a benchmark range: cold, warm (the same export again), edit (one subtitle
 //                 changed)
 //   export-24     the 24 middle frames of the first range, cold and warm
+//   full          the whole sequence like a range: cold, warm, edit (one subtitle in the middle changed); long
 //   still         one Program still in the middle of each of the first five ranges, one after another on one engine;
 //                 then the same five again
 //   mix           the whole sequence's sound as a WAV at −14 LUFS / −1 dBTP: cold, warm, edit (one clip 1 dB lower)
@@ -394,6 +395,7 @@ async function main() {
 	const names = [
 		...ranges.map((r) => `range:${r.name}`),
 		'export-24',
+		'full',
 		'still',
 		'frames',
 		'mix',
@@ -403,7 +405,7 @@ async function main() {
 	];
 	if (flag('list')) return console.log(names.join('\n'));
 	const wanted =
-		arg('scenario')?.split(',') ?? names.filter((n) => n !== 'sound-check-full' && n !== 'frames');
+		arg('scenario')?.split(',') ?? names.filter((n) => !['full', 'sound-check-full', 'frames'].includes(n));
 	const unknown = wanted.filter((n) => !names.includes(n));
 	if (unknown.length)
 		throw new Error(`Unknown scenario ${unknown.join(', ')}; there are: ${names.join(', ')}`);
@@ -473,6 +475,8 @@ async function main() {
 			};
 			const range = ranges.find((r) => `range:${r.name}` === name);
 			if (range) await exportScenario(env, name, range.start, range.end, ['cold', 'warm', 'edit']);
+			else if (name === 'full')
+				await exportScenario(env, name, 0, sequenceFrames(seq), ['cold', 'warm', 'edit']);
 			else if (name === 'export-24') {
 				const start = middleReference(ranges[0]!) - 12;
 				await exportScenario(env, name, start, start + 24, ['cold', 'warm']);
@@ -518,7 +522,7 @@ async function check(
 			ranges.find((r) => `range:${r.name}` === row.scenario) ??
 			(row.scenario === 'export-24' ? { ...ranges[0]!, start: middleReference(ranges[0]!) - 12 } : null);
 		const still = ranges.find((r) => `still:${r.name}` === row.scenario);
-		const all = row.scenario === 'frames';
+		const all = row.scenario === 'frames' || row.scenario === 'full';
 		if (!range && !still && !all) continue;
 		const name = row.scenario.replace(':', '-');
 		const sheet = join(out, `worst-${name}-${row.cache}.png`);
