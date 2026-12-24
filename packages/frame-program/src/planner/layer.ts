@@ -5,14 +5,16 @@ import {
 	defaultEffectRegistry,
 	fadeFactor,
 	layerMapOf,
+	lookKeepsAlpha,
 	type RenderVisualClip,
 	type ResolvedEffect,
 	type ResolvedLayerProps,
 	resolveCachedLayerProps,
 	sideCompToCanvas,
+	TITLE_LOOK_EFFECT_ID,
 	textContentPad,
 } from '@jasper/project';
-import { EMPTY, type ResourceRef } from '../contract.ts';
+import { type BakeRequest, EMPTY, type ResourceRef } from '../contract.ts';
 import { fxRemapFrame } from '../fx/time.ts';
 import { pictureLocalFrame } from '../layers/timing.ts';
 import { type ChainFrame, type ChainPlan, EffectChain, type SideTransition } from './chain.ts';
@@ -56,6 +58,8 @@ export class LayerPlanner {
 	private readonly remaps: boolean;
 	/** Effects that change neither the outline nor the alpha of the picture. */
 	private readonly plain: boolean;
+	/** The same, looks aside: what they do to the alpha depends on the frame. */
+	private readonly traceable: boolean;
 
 	constructor(
 		private readonly scene: SourceScene,
@@ -71,11 +75,15 @@ export class LayerPlanner {
 			.filter((e) => e.enabled)
 			.map((e) => ({ id: e.effectId, spec: defaultEffectRegistry.get(e.effectId, e.effectVersion), e }));
 		this.remaps = specs.some((s) => !!s.spec?.gpu?.time?.remap);
-		this.plain =
+		const plain = specs.map(
+			({ id, spec, e }) =>
+				spec?.appliesTo !== 'video' || (((spec.color && !spec.gpu) || FLIPS.has(id)) && !e.masks?.length),
+		);
+		this.plain = !clip.masks?.length && plain.every((p) => p);
+		this.traceable =
 			!clip.masks?.length &&
 			specs.every(
-				({ id, spec, e }) =>
-					spec?.appliesTo !== 'video' || (((spec.color && !spec.gpu) || FLIPS.has(id)) && !e.masks?.length),
+				({ id, e }, i) => (plain[i] && !FLIPS.has(id)) || (id === TITLE_LOOK_EFFECT_ID && !e.masks?.length),
 			);
 	}
 
@@ -96,6 +104,26 @@ export class LayerPlanner {
 		const m = sideCompToCanvas(layerMapOf(props), { padding: { left: 0, top: 0 }, pxScale: 1 });
 		const { width, height } = this.scene.doc.settings;
 		return !!m && mapsInside(m, [0, 0, width, height], [0, 0, props.box.width, props.box.height]);
+	}
+
+	/** What a 3D model shows of its layer: its opacity. */
+	opacityAt(frame: number): number {
+		return this.opacity(this.props(frame), frame);
+	}
+
+	/**
+	 * The baked picture whose alpha is the outline of the layer at a frame, and the rectangle of the layer it fills; null
+	 * = there is none, or effects or masks give the layer another outline.
+	 */
+	outline(frame: number): { bake: BakeRequest; index: number; rect: Rect; size: Size } | null {
+		const { clip, scene } = this;
+		if (!this.traceable) return null;
+		const shown = pictureLocalFrame(clip, frame - clip.start, scene.doc.settings.fps);
+		const looks = this.effects(this.props(frame)).flatMap((e) => (e.appearance ? [e.appearance] : []));
+		if (!looks.every((l) => lookKeepsAlpha(l, this.source.spans?.(shown)))) return null;
+		const src = this.source.at(shown);
+		const baked = src && scene.env.emit.bakedOf(src.ref);
+		return baked && { ...baked, rect: src.rect, size: src.size };
 	}
 
 	/** The picture at a sequence frame; null = it draws nothing there. */
