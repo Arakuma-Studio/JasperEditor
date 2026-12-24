@@ -27,6 +27,7 @@ import {
 	measuredTextIssues,
 	mergeProps,
 	overridesWithEdits,
+	type RenderSnapshot,
 	textLayerValue,
 } from '@jasper/project';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -390,6 +391,39 @@ describe('live host page and render keys (S08:MGC-021/031)', () => {
 			prerenderKey({ ...req, startFrame: 1 }, 'h1'),
 		])
 			expect(other).not.toBe(k);
+	});
+
+	it('asks an export only for the frames of a composition it shows, and a held clip for its whole span', () => {
+		const clip = {
+			...{
+				clipId: 'c',
+				kind: 'composition',
+				name: 'c',
+				start: 100,
+				duration: 300,
+				sourceIn: 0,
+				headHandle: 0,
+			},
+			source: {
+				composition: {
+					...{ compositionId: 'A', props: {}, canvas: { width: 640, height: 360 } },
+					...{ info: { fps: 30, durationInFrames: 400 }, bundle: { key: 'mk_1' } },
+				},
+			},
+		};
+		const ask = (range: { start: number; end: number }, extra = {}) => {
+			const snapshot = {
+				settings: { fps: { num: 30, den: 1 } },
+				videoTracks: [{ trackId: 't', clips: [{ ...clip, ...extra }] }],
+			} as unknown as RenderSnapshot;
+			const [r] = masterRequests(snapshot, { range });
+			return [r!.req.startFrame, r!.req.durationFrames, r!.layerStart];
+		};
+		expect(ask({ start: 250, end: 253 })).toEqual([150, 3, 250]);
+		expect(ask({ start: 0, end: 110 })).toEqual([0, 10, 100]);
+		// Most of it: the whole master, which later exports use too.
+		expect(ask({ start: 100, end: 390 })).toEqual([0, 300, 100]);
+		expect(ask({ start: 250, end: 253 }, { frameHold: { flicks: 0 } })).toEqual([0, 300, 100]);
 	});
 });
 
