@@ -92,8 +92,7 @@ export function featureSpans(seq: DocSequence): Span[] {
 }
 
 /**
- * At most `max` frames covering every (feature, phase) of the sequence, the rarest first, then as many further instances
- * of each as fit; ties go to the frame farthest from those already picked, so the picks spread over the sequence.
+ * At most `max` frames covering as many (feature, phase) pairs of the sequence as fit, then further instances of each; ties go to the frame farthest from those already picked, so the picks spread over the sequence.
  */
 export function pickFrames(seq: DocSequence, max = 60): PickedFrame[] {
 	const total = sequenceFrames(seq);
@@ -106,8 +105,6 @@ export function pickFrames(seq: DocSequence, max = 60): PickedFrame[] {
 				set.add(`${s.key}|${phase}`);
 				candidates.set(frame, set);
 			}
-	const instances = new Map<string, number>();
-	for (const set of candidates.values()) for (const k of set) instances.set(k, (instances.get(k) ?? 0) + 1);
 	const covered = new Map<string, number>();
 	const picked = new Set<number>();
 	const frames = [...candidates.keys()].sort((a, b) => a - b);
@@ -118,8 +115,9 @@ export function pickFrames(seq: DocSequence, max = 60): PickedFrame[] {
 		for (const f of frames) {
 			if (picked.has(f)) continue;
 			let score = 0;
+			// Every (feature, phase) counts once, then fast less; a combination of effects less than the effects themselves.
 			for (const k of candidates.get(f)!)
-				score += 1 / ((1 + (covered.get(k) ?? 0)) ** 3 * Math.sqrt(instances.get(k)!));
+				score += (k.startsWith('stack:') ? 0.25 : 1) / (1 + (covered.get(k) ?? 0)) ** 4;
 			if (score < bestScore - 1e-9) continue;
 			let gap = Number.POSITIVE_INFINITY;
 			for (const p of picked) gap = Math.min(gap, Math.abs(p - f));
@@ -145,10 +143,13 @@ export function pickFrames(seq: DocSequence, max = 60): PickedFrame[] {
 
 export type PickedRange = { name: string; start: number; end: number; why: string };
 
-/** What each benchmark range looks for: how much of the range (0…1 each) shows spans matching `want`, less `avoid`. */
-const RANGE_KINDS: { name: string; want: RegExp[]; avoid: RegExp[] }[] = [
+/**
+ * What each benchmark range looks for: how much of the range (0…1 each) shows spans matching `want` — or, with `count`,
+ * how many of them it has — less `avoid`.
+ */
+const RANGE_KINDS: { name: string; want: RegExp[]; avoid: RegExp[]; count?: true }[] = [
 	{ name: 'cuts-subtitles', want: [/^layer:video$/, /^layer:text$/], avoid: [/^layer:(?!video|text)/, /^transition:/, /ultra-key|damage|blur/] },
-	{ name: 'busy-adjustments', want: [/@adjustment$/, /^transition:/], avoid: [/^layer:(composition|still)$/, /ultra-key|damage/] },
+	{ name: 'busy-adjustments', count: true, want: [/^layer:adjustment$/, /^transition:/], avoid: [/^layer:composition$/, /ultra-key|damage/] },
 	{ name: 'composition-card', want: [/^layer:composition$/], avoid: [/ultra-key|damage/] },
 	{ name: 'stills', want: [/^layer:still$/, /@still$/], avoid: [/^layer:composition$/] },
 	{ name: 'ultra-key', want: [/ultra-key/], avoid: [/^layer:composition$/, /damage/] },
@@ -173,9 +174,10 @@ export function pickRanges(seq: DocSequence, frames: number): PickedRange[] {
 			for (const s of list) n += Math.max(0, Math.min(s.end, a + len) - Math.max(s.start, a));
 			return n / len;
 		};
+		const within = (list: Span[], a: number) => list.filter((s) => s.start >= a && s.end <= a + len).length;
 		let best = { start: 0, score: Number.NEGATIVE_INFINITY };
 		for (const start of new Set(starts)) {
-			const score = want.reduce((sum, w) => sum + covered(w, start), 0) - 4 * covered(avoid, start);
+			const score = want.reduce((sum, w) => sum + (kind.count ? within(w, start) : covered(w, start)), 0) - 4 * covered(avoid, start);
 			if (score > best.score + 1e-9) best = { start, score };
 		}
 		const end = best.start + len;
