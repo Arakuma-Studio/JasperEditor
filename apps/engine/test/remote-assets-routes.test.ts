@@ -154,9 +154,9 @@ describe('catalogue and routes', () => {
 				method: 'PUT',
 				url: '/api/settings/network',
 				headers: JSON_AUTH,
-				payload: { platformAssets: false },
+				payload: { platformAssets: false, captureBrowser: false },
 			});
-			expect(off.json()).toEqual({ platformAssets: false });
+			expect(off.json()).toEqual({ platformAssets: false, captureBrowser: false });
 			const r = await app.inject({ method: 'GET', url: '/fonts/emoji/apple/1/1f680.png', headers: AUTH });
 			expect(r.statusCode).toBe(409);
 			expect(r.json()).toMatchObject({ code: 'REMOTE_ASSETS_OFF', retryable: false });
@@ -177,12 +177,14 @@ describe('catalogue and routes', () => {
 				payload: { platformAssets: 'yes' },
 			});
 			expect(invalid.statusCode).toBe(400);
-			await app.inject({
+			const on = await app.inject({
 				method: 'PUT',
 				url: '/api/settings/network',
 				headers: JSON_AUTH,
 				payload: { platformAssets: true },
 			});
+			// (a client that does not know a switch does not turn it on)
+			expect(on.json()).toEqual({ platformAssets: true, captureBrowser: false });
 		}
 		// Fetches notify once; acknowledging the notice survives subsequent reads.
 		await coreServices(app).remoteAssets.flush();
@@ -276,18 +278,23 @@ describe('agents need the user to turn network use on', () => {
 			method: 'PUT',
 			url: '/api/settings/network',
 			headers: JSON_AUTH,
-			payload: { platformAssets: false },
+			payload: { platformAssets: false, captureBrowser: false },
 		});
 		expect(off.statusCode).toBe(200);
-		const on = await app.inject({
-			method: 'PUT',
-			url: '/api/settings/network',
-			headers: JSON_AUTH,
-			payload: { platformAssets: true },
+		for (const payload of [{ platformAssets: true }, { platformAssets: false, captureBrowser: true }]) {
+			const on = await app.inject({
+				method: 'PUT',
+				url: '/api/settings/network',
+				headers: JSON_AUTH,
+				payload,
+			});
+			expect(on.statusCode).toBe(409);
+			expect(on.json()).toMatchObject({ code: 'NO_SESSION' });
+		}
+		expect(await coreServices(app).remoteAssets.settings.get()).toEqual({
+			platformAssets: false,
+			captureBrowser: false,
 		});
-		expect(on.statusCode).toBe(409);
-		expect(on.json()).toMatchObject({ code: 'NO_SESSION' });
-		expect(await coreServices(app).remoteAssets.settings.get()).toEqual({ platformAssets: false });
 	});
 });
 

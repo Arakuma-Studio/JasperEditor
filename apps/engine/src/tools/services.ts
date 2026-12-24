@@ -33,6 +33,7 @@ import { RemotionService } from '../remotion/service.ts';
 import { UploadService } from '../uploads/service.ts';
 import { WebCaptureService } from '../web-capture/service.ts';
 import { captureBrowser } from '../web-capture/shell.ts';
+import { ShellDownload } from '../web-capture/shell-download.ts';
 import { type CapabilityProvider, CapabilityService } from './capabilities.ts';
 import { EncoderService } from './encoders.ts';
 import { Ffmpeg, resolveBinaries, selfCheck } from './ffmpeg.ts';
@@ -252,13 +253,24 @@ export async function createCoreServices(
 		log: opts.log,
 	});
 	exportsSvc.cache = cache;
+	const captureShell = (gl: string) =>
+		captureBrowser({ appdir: config.appdir, fallback: remotion.browserExecutable(), gl }, env);
+	const shellDownload = new ShellDownload({
+		dir: join(config.appdir, 'browsers'),
+		tmpDir: paths.tmpDir,
+		queue,
+		allowed: async () => (await remoteAssets.settings.get()).captureBrowser !== false,
+		onChange: () => capabilities.changed(),
+	});
+	capabilities.register(() => ({ render: { webCapture: shellDownload.state(captureShell('default')) } }));
 	const webCapture = new WebCaptureService({
 		dir: paths.mgDir,
-		browser: async () =>
-			captureBrowser(
-				{ appdir: config.appdir, fallback: remotion.browserExecutable(), gl: await remotion.renderGl() },
-				env,
-			),
+		browser: async () => {
+			const browser = captureShell(await remotion.renderGl());
+			if (!browser?.controlled && !env[ENV.CAPTURE_BROWSER])
+				void shellDownload.want().catch((e: Error) => opts.log?.(`[browser] ${e.message}`));
+			return browser;
+		},
 		onUse: (dir) => cache.touch(dir),
 		frames: {
 			start: () => remotion.startFrameServer(),

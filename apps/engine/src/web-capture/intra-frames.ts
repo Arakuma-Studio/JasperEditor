@@ -116,10 +116,7 @@ export class IntraFrames {
 			rate,
 			frames: s.nb_frames,
 			alpha: s.pix_fmt.startsWith('yuva'),
-			perSegment: Math.max(
-				2,
-				Math.min(SEGMENT_FRAMES, Math.floor(SEGMENT_BYTES / (s.width * s.height * 4))),
-			),
+			perSegment: Math.max(2, Math.min(SEGMENT_FRAMES, Math.floor(SEGMENT_BYTES / (s.width * s.height * 4)))),
 		};
 	}
 

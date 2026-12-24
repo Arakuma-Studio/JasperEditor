@@ -9,7 +9,9 @@ import { Ffmpeg, resolveBinaries } from '../src/tools/ffmpeg.ts';
 import { runTool } from '../src/tools/process.ts';
 import { IntraFrames } from '../src/web-capture/intra-frames.ts';
 
-const { RenderInternals } = createRequire(import.meta.url)('@remotion/renderer') as typeof import('@remotion/renderer');
+const { RenderInternals } = createRequire(import.meta.url)(
+	'@remotion/renderer',
+) as typeof import('@remotion/renderer');
 
 describe.runIf(process.env.REMOTION_E2E === '1')('frames of ProRes files', () => {
 	const ff = new Ffmpeg(resolveBinaries({}));

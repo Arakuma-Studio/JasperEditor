@@ -65,7 +65,8 @@ export function captureBrowser(
 	if (!executable) return null;
 	return {
 		executable,
-		controlled: /headless-shell/.test(basename(executable)),
+		// (Chrome refuses `beginFrame` on macOS)
+		controlled: process.platform !== 'darwin' && /headless-shell/.test(basename(executable)),
 		gl: o.gl === 'default' || o.gl === 'none' ? null : o.gl,
 	};
 }

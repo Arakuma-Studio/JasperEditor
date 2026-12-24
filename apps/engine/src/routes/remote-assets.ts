@@ -19,10 +19,21 @@ export default async function remoteAssetRoutes(app: FastifyInstance): Promise<v
 	app.put<PutQuery>(
 		'/api/settings/network',
 		guarded<PutQuery>(async (req) => {
-			const body = parseOr400(NetworkSettingsSchema, req.body ?? {});
+			const now = await remoteAssets.settings.get();
+			// (a client that does not know a setting leaves it as it is)
+			const body = { ...now, ...parseOr400(NetworkSettingsSchema, req.body ?? {}) };
 			// Allowing downloads is the user's decision: an agent that turns a network use on is asked about in the
 			// editor (switching it off needs no approval).
-			if (body.platformAssets && !(await remoteAssets.settings.get()).platformAssets)
+			if (now.captureBrowser === false && body.captureBrowser)
+				await requireUserApproval(app, req, {
+					label: 'Allow the browser download',
+					summary:
+						'lets the engine download the browser that captures web content (Settings ▸ Privacy & Network)',
+					reasons: ['turns on a network use (downloads Chrome for Testing from Google)'],
+					projectId: req.query.approvalProjectId ?? null,
+					noEditor: 'E_NO_SESSION',
+				});
+			if (body.platformAssets && !now.platformAssets)
 				await requireUserApproval(app, req, {
 					label: 'Allow platform fonts & emoji downloads',
 					summary:
