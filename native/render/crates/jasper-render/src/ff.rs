@@ -179,7 +179,8 @@ impl UnitDecoder {
         // instead of being guessed from the first frames (which loses frames).
         // Output corrupt: the last pictures after an open-group key frame are held back otherwise; they are intact.
         c.args(["-strict", "strict", "-flags", "+output_corrupt", "-f", f, "-i", "-"]);
-        c.args(["-vf", &format!("select=gte(n\\,{skip})"), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
+        // The code values as they are: the renderer knows the range, ffmpeg must not convert it.
+        c.args(["-vf", &format!("select=gte(n\\,{skip}),scale=in_range=tv:out_range=tv,format=nv12"), "-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", "nv12", "-"]);
         let (process, input, output) = Process::start(c, true, true)?;
         Ok(Self { input, process: Some(process), output })
     }
