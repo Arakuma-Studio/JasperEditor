@@ -1,0 +1,19 @@
+# jasper-render: JasperEditor's native GPU video renderer (spike). NVDEC -> OpenGL ES passes -> NVENC, no frame
+# leaves the GPU. NVIDIA, EGL and CUDA libraries are opened at run time: the binary starts without them.
+[workspace]
+resolver = "2"
+members = ["crates/jasper-render"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[profile.dev]
+opt-level = 1
+debug = 0
+
+[profile.release]
+lto = "thin"
+codegen-units = 16
