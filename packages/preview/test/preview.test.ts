@@ -17,6 +17,7 @@ import { SnapshotReceiver, SnapshotSender } from '../src/delta.ts';
 import type { Executor } from '../src/gl/executor.ts';
 import { Pages } from '../src/pages.ts';
 import { Refusals } from '../src/refusals.ts';
+import { patient } from '../src/shelf.ts';
 
 const ids = createCounterIdSource(1);
 function edit(doc: ProjectDocument, commands: Command[]): ProjectDocument {
@@ -213,4 +214,18 @@ describe('web compositions', () => {
 		const frames = [0, 1, 2, 3].map((n) => ({ content: (n * 705_600_000) / 30 }));
 		expect(p.distinct(got.payload, frames)).toEqual([0, 0, 0, 3]);
 	});
+});
+
+it('a request waits for an engine that restarts instead of giving the picture up', async () => {
+	const answers = [
+		() => Promise.reject(new TypeError('Failed to fetch')),
+		() => new Response('', { status: 503 }),
+	];
+	const waits: number[] = [];
+	const get = patient(
+		async () => (answers.shift() ?? (() => new Response('here')))(),
+		async (ms) => void waits.push(ms),
+	);
+	expect(await (await get('/x')).text()).toBe('here');
+	expect(waits).toEqual([500, 1000]);
 });

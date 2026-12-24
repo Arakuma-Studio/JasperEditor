@@ -4,6 +4,24 @@ import type { Tex } from './gl/textures.ts';
 
 export type Fetch = (path: string, init?: RequestInit) => Promise<Response>;
 
+/** Milliseconds before a request is made again, doubled up to `SLOWEST`. */
+const AGAIN = 500;
+const SLOWEST = 8000;
+
+/** Waits for an engine that does not answer: it restarts, or the network is gone for a moment. */
+export function patient(
+	fetcher: Fetch,
+	wait: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
+): Fetch {
+	return async (path, init) => {
+		for (let ms = AGAIN; ; ms = Math.min(SLOWEST, ms * 2)) {
+			const res = await fetcher(path, init).catch(() => null);
+			if (res && res.status !== 502 && res.status !== 503) return res;
+			await wait(ms);
+		}
+	};
+}
+
 export async function post(fetcher: Fetch, path: string, body: unknown): Promise<Response> {
 	const res = await fetcher(path, {
 		method: 'POST',

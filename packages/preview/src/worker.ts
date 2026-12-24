@@ -3,6 +3,7 @@ import './worker-globals.ts';
 import type { RenderSnapshot } from '@jasper/project';
 import { Player } from './player.ts';
 import type { FromWorker, ToWorker } from './protocol.ts';
+import { patient } from './shelf.ts';
 
 const scope = self as unknown as {
 	postMessage(m: FromWorker, transfer?: Transferable[]): void;
@@ -33,7 +34,9 @@ function handle(m: ToWorker): void {
 				{
 					post,
 					bind,
-					fetch: (path, init) => fetch(new URL(path, origin), { credentials: 'same-origin', ...init }),
+					fetch: patient((path, init) =>
+						fetch(new URL(path, origin), { credentials: 'same-origin', ...init }),
+					),
 				},
 				m.cache,
 			);
