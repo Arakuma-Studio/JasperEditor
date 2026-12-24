@@ -150,8 +150,9 @@ impl Files {
 
     fn close(&mut self) -> Result<()> {
         let Some((w, start, path)) = self.now.take() else { return Ok(()) };
-        let frames = w.finish()?;
-        std::fs::rename(part(&path), &path)?;
+        let frames = w.finish().and_then(|n| Ok(std::fs::rename(part(&path), &path).map(|()| n)?)).inspect_err(|_| {
+            let _ = std::fs::remove_file(part(&path));
+        })?;
         self.frames += frames;
         let bytes = std::fs::metadata(&path)?.len();
         self.events.send(Event::File { path, first: self.first + start as i64, frames, bytes });
@@ -196,8 +197,9 @@ pub fn still(dir: Option<&Path>, format: StillFormat, frame: i32, size: (u32, u3
     };
     let path = dir.join(format!("f{frame:06}.{}", if format == StillFormat::Png { "png" } else { "rgba" }));
     let p = part(&path);
-    std::fs::write(&p, &bytes)?;
-    std::fs::rename(p, &path)?;
+    std::fs::write(&p, &bytes).and_then(|()| std::fs::rename(&p, &path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&p);
+    })?;
     events.send(Event::File { path, first: frame.into(), frames: 1, bytes: bytes.len() as u64 });
     Ok(())
 }

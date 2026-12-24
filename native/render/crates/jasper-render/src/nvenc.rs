@@ -232,7 +232,13 @@ fn nv_error(nv: &Nvenc, enc: *mut c_void, what: &str, r: u32) -> Error {
     let text = unsafe {
         nv.f.nvEncGetLastErrorString.filter(|_| !enc.is_null()).map(|f| f(enc)).filter(|p| !p.is_null()).map(|p| CStr::from_ptr(p).to_string_lossy().into_owned())
     };
-    let code = if r == NV_ENC_ERR_OUT_OF_MEMORY as u32 { "E_ENCODER_SESSIONS" } else { "E_ENCODER" };
+    let code = match r {
+        NV_ENC_ERR_DEVICE_NOT_EXIST => "E_DEVICE_LOST",
+        // Without a session yet: also the answer when the driver allows no more of them on this machine.
+        NV_ENC_ERR_OUT_OF_MEMORY | NV_ENC_ERR_INCOMPATIBLE_CLIENT_KEY if enc.is_null() => "E_ENCODER_SESSIONS",
+        NV_ENC_ERR_OUT_OF_MEMORY => "E_GPU_MEMORY",
+        _ => "E_ENCODER",
+    };
     let e = Error::new(code, format!("{what} failed")).detail(format!("NVENC status {r} {}", text.unwrap_or_default()));
     if code == "E_ENCODER_SESSIONS" { e.retryable() } else { e }
 }

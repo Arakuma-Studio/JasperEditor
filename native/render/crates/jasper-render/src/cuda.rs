@@ -86,7 +86,13 @@ impl Cuda {
             (self.lib.error_name)(r, &mut s);
             if s.is_null() { format!("CUDA error {r}") } else { CStr::from_ptr(s).to_string_lossy().into_owned() }
         };
-        Err(Error::new(if r == 2 { "E_GPU_MEMORY" } else { "E_CUDA" }, format!("{what} failed")).detail(name))
+        let code = match r {
+            2 => "E_GPU_MEMORY",
+            // Unavailable, invalid or destroyed contexts, ECC and hardware faults, launches that killed the context, unknown.
+            46 | 201 | 214 | 220 | 226 | 700 | 702 | 709 | 714..=719 | 999 => "E_DEVICE_LOST",
+            _ => "E_CUDA",
+        };
+        Err(Error::new(code, format!("{what} failed")).detail(name))
     }
 
     /// Makes the context current on this thread.

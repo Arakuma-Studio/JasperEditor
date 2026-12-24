@@ -88,3 +88,12 @@ fn damaged_files_never_panic() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_full_disk_is_named() {
+    let mut w = Mp4Writer::create("/dev/full".as_ref(), Codec::H264, (64, 64), (60, 1), 8, &OutputColor::default(), vec![]).unwrap();
+    let unit = [vec![0, 0, 1], vec![1; 1 << 20]].concat();
+    let e = (0..4).find_map(|i| w.packet(&unit, i, false).err()).unwrap();
+    assert_eq!((e.code, e.retryable), ("E_DISK_FULL", false));
+}

@@ -2,7 +2,7 @@
 //! access units next to NVDEC, and encoding when there is no NVENC. Frames travel as raw video through pipes.
 use crate::color::OutputColor;
 use crate::demux::{Codec, Video};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, code_of};
 use crate::transport::{Matrix, Range, VideoColor};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -62,13 +62,14 @@ impl Process {
     pub fn finish(mut self) -> Result<()> {
         let status = self.child.wait()?;
         let log = self.log.take().and_then(|l| l.join().ok()).unwrap_or_default();
-        if status.success() { Ok(()) } else { Err(Error::new("E_FFMPEG", format!("ffmpeg ended with {status}")).detail(log)) }
+        if status.success() { Ok(()) } else { Err(Error::new(code_of(&log, "E_FFMPEG"), format!("ffmpeg ended with {status}")).detail(log)) }
     }
 
     fn failure(mut self, what: &str) -> Error {
         let _ = self.child.kill();
         let _ = self.child.wait();
-        Error::new("E_FFMPEG", what).detail(self.log.take().and_then(|l| l.join().ok()).unwrap_or_default())
+        let log = self.log.take().and_then(|l| l.join().ok()).unwrap_or_default();
+        Error::new(code_of(&log, "E_FFMPEG"), what).detail(log)
     }
 }
 
