@@ -13899,5 +13899,8 @@
   "Transcripts are made on this computer with NVIDIA Parakeet or OpenAI Whisper (ONNX Runtime); no audio leaves the machine. Models are downloaded once, on request.": "Las transcripciones se crean en este equipo con NVIDIA Parakeet u OpenAI Whisper (ONNX Runtime); ningún audio sale de la máquina. Los modelos se descargan una vez, bajo petición.",
   "Automatic Rendering and Cleaning": "Renderizado y limpieza automáticos",
   "Render in advance": "Renderizar por adelantado",
-  "While the editor is open and idle, so that exports start with renders ready": "Mientras el editor está abierto e inactivo, para que las exportaciones empiecen con los renders listos"
+  "While the editor is open and idle, so that exports start with renders ready": "Mientras el editor está abierto e inactivo, para que las exportaciones empiecen con los renders listos",
+  "Drawn by the browser": "Dibujado por el navegador",
+  "GPU Preview Engine": "Motor de vista previa por GPU",
+  "Make Scrubbing Copies When Idle": "Crear copias para arrastre en los ratos libres"
 }
