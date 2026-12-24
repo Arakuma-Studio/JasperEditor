@@ -562,11 +562,14 @@ export const NVENC_PRESETS = {
 	hevc_nvenc: { fast: 2, balanced: 4, best: 7 },
 } as const;
 
-/** Without a peak the level NVENC picks caps the bitrate of 1080p60 at ≈ 41 (H.264) and 17 Mbit/s (HEVC). */
+/**
+ * Without a peak the level NVENC picks caps the bitrate of 1080p60 at ≈ 41 (H.264) and 17 Mbit/s (HEVC). A buffer of two
+ * seconds of it would make that level 5.0.
+ */
 function nvencPeak(base: number, p: EncodeParams): string[] {
 	const size = (p.width * p.height * p.fps.num) / p.fps.den / (1920 * 1080 * 60);
 	const peak = Math.min(240, Math.round(base * Math.max(1, size)));
-	return ['-maxrate', `${peak}M`, '-bufsize', `${2 * peak}M`];
+	return ['-maxrate', `${peak}M`, '-bufsize', `${1.25 * peak}M`];
 }
 
 /** ffmpeg arguments for a chosen encoder (quality/speed mapped per encoder, D-13). */
