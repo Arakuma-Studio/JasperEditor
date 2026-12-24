@@ -601,12 +601,12 @@ export class Executor {
 	}
 
 	/** The pixels of a picture as RGBA8, rows from the top. */
-	read(x: Tex): Uint8Array<ArrayBuffer> {
+	read(x: Tex, r = { x: 0, y: 0, w: x.w, h: x.h }): Uint8Array<ArrayBuffer> {
 		const { gl } = this;
-		const out = new Uint8Array(x.w * x.h * 4);
+		const out = new Uint8Array(r.w * r.h * 4);
 		gl.bindFramebuffer(gl.FRAMEBUFFER, this.scratch);
 		gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, x.t, 0);
-		gl.readPixels(0, 0, x.w, x.h, gl.RGBA, gl.UNSIGNED_BYTE, out);
+		gl.readPixels(r.x, r.y, r.w, r.h, gl.RGBA, gl.UNSIGNED_BYTE, out);
 		return out;
 	}
 }

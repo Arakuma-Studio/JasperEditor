@@ -96,4 +96,19 @@ export class Display {
 		if (from !== tex) textures.give(from);
 		return { width, height, data: straight(px) };
 	}
+
+	/** `size` × `size` pixels around a point given in the units of `frame`; null = outside. */
+	block(
+		tex: Tex,
+		{ x, y, size }: { x: number; y: number; size: number },
+		frame: { width: number; height: number },
+	): ReadReply {
+		const px = Math.floor((x / frame.width) * tex.w);
+		const py = Math.floor((y / frame.height) * tex.h);
+		if (px < 0 || py < 0 || px >= tex.w || py >= tex.h) return null;
+		const n = Math.min(size, tex.w, tex.h);
+		const x0 = Math.min(Math.max(0, px - (n >> 1)), tex.w - n);
+		const y0 = Math.min(Math.max(0, py - (n >> 1)), tex.h - n);
+		return { width: n, height: n, data: straight(this.x.read(tex, { x: x0, y: y0, w: n, h: n })) };
+	}
 }

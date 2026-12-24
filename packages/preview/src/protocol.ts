@@ -64,7 +64,9 @@ export type ReadRequest =
 	/** The finished frame on screen (working signal), at most `max` wide. */
 	| { kind: 'frame'; max: number }
 	/** The graded picture of a clip at the frame on screen, before it is placed; whole. */
-	| { kind: 'layer'; clipId: string; max: number };
+	| { kind: 'layer'; clipId: string; max: number }
+	/** `size` × `size` pixels of the graded picture on screen around a point of the frame: this clip's, else the uppermost. */
+	| { kind: 'sample'; clipId: string | null; x: number; y: number; size: number };
 
 /** Straight RGBA, rows from the top. */
 export type ReadReply = { width: number; height: number; data: Uint8ClampedArray<ArrayBuffer> } | null;

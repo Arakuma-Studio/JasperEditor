@@ -78,6 +78,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		start: opts.start ?? doc.range.start,
 		end: opts.end ?? doc.range.end,
 	};
+	const clear = !!opts.transparent;
 	const behind: RGBA = [bg[0] * bg[3], bg[1] * bg[3], bg[2] * bg[3], 1];
 	const black = behind[0] === 0 && behind[1] === 0 && behind[2] === 0;
 	return {
@@ -85,12 +86,15 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 		tables: emit.tables,
 		frame(n) {
 			emit.begin(n);
-			const s = planner.compose(n, behind);
+			const s = planner.compose(n, clear ? null : behind);
 			let ref = s.ref;
 			if (ref === null)
-				ref = black && s.fill!.every((v, i) => v === behind[i]) ? EMPTY : planner.fill(s.fill!);
+				ref =
+					!s.fill || (black && !clear && s.fill.every((v, i) => v === behind[i]))
+						? EMPTY
+						: planner.fill(s.fill);
 			// Effects cut holes in the stack: the background shows through them. Black needs no pass (premultiplied).
-			else if (!s.opaque && !black)
+			else if (!s.opaque && !black && !clear)
 				ref = emit.pass({
 					label: 'background',
 					fragment: PLACE_FS,

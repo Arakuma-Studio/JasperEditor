@@ -23,6 +23,7 @@ import type { Tex } from './gl/textures.ts';
 import { Drawings, type Fetch, Stills } from './pictures.ts';
 import type { FromWorker, PreviewStats, ReadReply, ReadRequest, ToWorker, ViewOptions } from './protocol.ts';
 import { Refusals, type Verdicts } from './refusals.ts';
+import { clipsAt, soloDoc } from './solo.ts';
 
 const FLICKS_PER_US = 705.6;
 /** Frames decoded ahead while playing, and while standing still. */
@@ -74,6 +75,9 @@ export class Player {
 	private state: RangeState | null = null;
 	private planned = new Map<number, FrameRecord>();
 	private lastRecord: FrameRecord | null = null;
+	/** The clip read last, planned alone. */
+	private solo: { key: string; range: PreparedRange; state: RangeState; record: FrameRecord | null } | null =
+		null;
 	private media = new Map<string, MediaHandle>();
 	private refusals: Refusals | null = null;
 	private verdicts: Verdicts = new WeakMap();
@@ -180,17 +184,24 @@ export class Player {
 
 	private prepare(): void {
 		if (this.state) this.x.close(this.state);
-		this.range = prepareRange(this.doc!, {
+		if (this.solo) this.x.close(this.solo.state);
+		this.solo = null;
+		this.range = this.rangeOf(this.doc!);
+		this.state = new RangeState(this.range.tables);
+		this.planned = new Map();
+		this.lastRecord = null;
+		this.wantKey = '';
+	}
+
+	private rangeOf(doc: RenderSnapshot, transparent = false): PreparedRange {
+		return prepareRange(doc, {
 			scale: this.view.scale,
 			facts: (id) => this.facts[id] ?? null,
 			bakes: this.plans.planner,
 			assets: this.assets.forPlanner,
 			preview: true,
+			transparent,
 		});
-		this.state = new RangeState(this.range.tables);
-		this.planned = new Map();
-		this.lastRecord = null;
-		this.wantKey = '';
 	}
 
 	seek(frame: number, moving: boolean): void {
@@ -268,8 +279,13 @@ export class Player {
 	}
 
 	/** The texture of a source. */
-	private picture(def: SourceDef, use: SourceUse, standIn: StandIn = 'none'): Tex | null {
-		if (def.kind === 'baked') return this.drawings.get(this.range!.tables.bakes[def.bake]!, use.index);
+	private picture(
+		def: SourceDef,
+		use: SourceUse,
+		standIn: StandIn = 'none',
+		range = this.range!,
+	): Tex | null {
+		if (def.kind === 'baked') return this.drawings.get(range.tables.bakes[def.bake]!, use.index);
 		if (def.kind === 'image') {
 			const m = this.media.get(def.mediaId);
 			return m ? this.stills.get(m.url) : null;
@@ -436,16 +452,20 @@ export class Player {
 		this.put(frame, rec, state === 'ready' ? 'none' : standIn, playing);
 	}
 
-	private pictures(rec: FrameRecord, standIn: StandIn): 'ready' | 'close' | 'missing' {
-		const { sources } = this.range!.tables;
+	private pictures(
+		rec: FrameRecord,
+		standIn: StandIn,
+		range = this.range!,
+	): 'ready' | 'close' | 'missing' {
+		const { sources } = range.tables;
 		let ready = true;
 		let close = true;
 		for (const use of rec.sources) {
 			const def = sources[use.source]!;
 			if (def.kind === 'solid' || def.kind === 'texels' || def.kind === 'lut3d') continue;
-			if (this.picture(def, use)) continue;
+			if (this.picture(def, use, 'none', range)) continue;
 			ready = false;
-			if (!this.picture(def, use, standIn)) close = false;
+			if (!this.picture(def, use, standIn, range)) close = false;
 		}
 		return ready ? 'ready' : close ? 'close' : 'missing';
 	}
@@ -598,13 +618,49 @@ export class Player {
 	// --- reading back -----------------------------------------------------------------------------------------------
 
 	read(what: ReadRequest): ReadReply {
-		if (!this.doc || !this.range || this.shown === null || !this.exact) return null;
-		const rec = this.planned.get(this.shown);
-		if (!rec || this.refusals!.at(this.shown)) return null;
+		const { doc, shown } = this;
+		if (!doc || !this.range || shown === null || this.refusals!.at(shown)) return null;
 		if (what.kind === 'frame') {
+			const rec = this.planned.get(shown);
+			if (!rec || !this.exact) return null;
 			const tex = this.x.draw(this.state!, rec, { get: (def, use) => this.picture(def, use) });
 			return tex ? this.display.read(tex, what.max) : null;
 		}
+		const clips = clipsAt(doc, shown);
+		const asked = clips.find((c) => c.clipId === what.clipId);
+		if (what.kind === 'layer') {
+			const tex = asked ? this.alone(asked, shown, false) : null;
+			return tex ? this.display.read(tex, what.max) : null;
+		}
+		for (const c of asked ? [asked, ...clips.filter((o) => o !== asked)] : clips) {
+			const tex = this.alone(c, shown, true);
+			const px = tex ? this.display.block(tex, what, doc.settings) : null;
+			if (px?.data.some((v, i) => i % 4 === 3 && v > 0)) return px;
+		}
 		return null;
+	}
+
+	/** One clip's picture; null while something of it is missing. */
+	private alone(clip: RenderVisualClip, frame: number, placed: boolean): Tex | null {
+		const key = `${clip.clipId} ${placed}`;
+		if (this.solo?.key !== key) {
+			if (this.solo) this.x.close(this.solo.state);
+			const range = this.rangeOf(soloDoc(this.doc!, clip, placed), true);
+			this.solo = { key, range, state: new RangeState(range.tables), record: null };
+		}
+		const { solo } = this;
+		try {
+			const rec = solo.range.frame(frame);
+			if (!rec.same) solo.record = rec;
+		} catch (e) {
+			solo.record = null;
+			if (e instanceof NotReady) return null;
+			throw e;
+		}
+		const rec = solo.record;
+		if (!rec || rec.unsupported.length || this.pictures(rec, 'near', solo.range) === 'missing') return null;
+		return this.x.draw(solo.state, rec, {
+			get: (def, use) => this.picture(def, use, 'near', solo.range),
+		});
 	}
 }
