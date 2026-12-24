@@ -102,6 +102,24 @@ export function providerOption(
 /** A CUDA library's failure status in an ONNX Runtime error ("CUDNN failure 4: CUDNN_STATUS_INTERNAL_ERROR"). */
 export const CUDA_STATUS = /\b(?:CUDNN|CUBLAS|CUFFT|CURAND|CUDA) failure \d+: [^;]*[^;\s]/i;
 
+/** ONNX Runtime found too little memory on the GPU (its CUDA arena; Vulkan under WebGPU). */
+const OUT_OF_MEMORY = /failed to allocate m|out of memory|OUT_OF_(?:DEVICE_)?MEMORY/i;
+
+/** `run` on a batch; one that finds too little GPU memory runs again in halves (other programs use the card too). */
+export async function halvesWhenFull<T, R>(
+	group: readonly T[],
+	run: (some: readonly T[]) => Promise<R[]>,
+): Promise<R[]> {
+	try {
+		return await run(group);
+	} catch (e) {
+		if (group.length < 2 || !OUT_OF_MEMORY.test(e instanceof Error ? e.message : String(e))) throw e;
+		const half = group.length >> 1;
+		const first = await halvesWhenFull(group.slice(0, half), run);
+		return [...first, ...(await halvesWhenFull(group.slice(half), run))];
+	}
+}
+
 /** The longest reason (characters). */
 const REASON_MAX = 300;
 

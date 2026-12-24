@@ -6,8 +6,9 @@
 //   works in float32, so feeds and outputs are converted here (by the session's input/output metadata).
 // - WebGPU device-resident decoding (SG-004): with `preferredOutputLocation: 'gpu-buffer'` the key/value cache
 //   stays on the GPU between steps. onnxruntime-node 1.30.0 keeps such outputs bound to the session, which breaks
-//   its next call with other fetches, so the cached steps (fixed fetches) run on a second session of the same
-//   model and the first one only does the uncached passes. Stale cache tensors are disposed by the caller.
+//   its next call with other fetches, so each set of cache fetches has a session of its own (made when first used),
+//   and the passes without cache outputs (language, alignment) run on one without resident outputs. Stale cache
+//   tensors are disposed by the caller.
 import {
 	type Ort,
 	type OrtSession,
@@ -19,7 +20,7 @@ import {
 
 export type SessionFallback = { from: ProviderId; reason: string };
 
-/** What the Whisper code calls: `run` with feeds and fetches (one or two sessions underneath). */
+/** What the Whisper code calls: `run` with feeds and fetches (one or more sessions underneath). */
 export type PartSession = {
 	readonly provider: ProviderId;
 	readonly fallback: SessionFallback | null;
@@ -32,15 +33,8 @@ export type PartSession = {
 export type PartOptions = {
 	provider: ProviderId;
 	threads: number;
-	/** Decoder on WebGPU with the cache kept on the GPU (greedy only: beam search gathers rows on the CPU). */
+	/** Decoder on WebGPU with the cache (`present.*`) kept on the GPU (greedy only: beam search gathers rows on the CPU). */
 	deviceResident?: boolean;
-	/** Names of the outputs that stay on the GPU in device-resident mode. */
-	residentOutputs?: (name: string) => boolean;
-	/**
-	 * Device-resident mode: the session that runs passes without cache fetches (language detection, alignment) —
-	 * a third set of fetches on the GPU sessions would hit the binding bug, so these go to the CPU decoder.
-	 */
-	plain?: PartSession;
 };
 
 function sessionOptions(provider: ProviderId, threads: number, location?: Record<string, string>) {
@@ -153,11 +147,11 @@ export async function createPartSession(
 			return await createGpu(ort, path, opts);
 		} catch (e) {
 			const s = await createOn(ort, path, 'cpu', opts.threads);
-			return wrap(ort, s, null, 'cpu', { from: opts.provider, reason: shortReason(e) }, false);
+			return wrap(ort, s, 'cpu', { from: opts.provider, reason: shortReason(e) });
 		}
 	}
 	const s = await createOn(ort, path, 'cpu', opts.threads);
-	return wrap(ort, s, null, 'cpu', null, false);
+	return wrap(ort, s, 'cpu', null);
 }
 
 async function createGpu(
@@ -165,55 +159,45 @@ async function createGpu(
 	path: string,
 	opts: PartOptions,
 ): Promise<PartSession> {
-	if (!opts.deviceResident || opts.provider !== 'webgpu') {
-		const s = await createOn(ort, path, opts.provider, opts.threads);
-		return wrap(ort, s, null, opts.provider, null, false);
-	}
-	// probe the output names, then the two device-resident sessions (SG-004)
-	const probe = await createOn(ort, path, opts.provider, opts.threads);
-	const names = [...probe.outputNames];
-	await probe.release();
-	const resident = opts.residentOutputs ?? ((n: string) => n.startsWith('present.'));
+	const plain = await createOn(ort, path, opts.provider, opts.threads);
+	const part = wrap(ort, plain, opts.provider, null);
+	if (!opts.deviceResident || opts.provider !== 'webgpu') return part;
 	const location: Record<string, string> = {};
-	for (const n of names) location[n] = resident(n) ? 'gpu-buffer' : 'cpu';
-	const full = await createOn(ort, path, opts.provider, opts.threads, location);
-	let steps: OrtSession;
-	try {
-		steps = await createOn(ort, path, opts.provider, opts.threads, location);
-	} catch (e) {
-		await full.release();
-		throw e;
-	}
-	return wrap(ort, full, steps, opts.provider, null, true, opts.plain ?? null);
+	for (const n of plain.outputNames) location[n] = n.startsWith('present.') ? 'gpu-buffer' : 'cpu';
+	const resident = new Map<string, PartSession>();
+	return {
+		...part,
+		deviceResident: true,
+		async run(feeds, fetches) {
+			if (!fetches?.some((f) => f.startsWith('present.'))) return part.run(feeds, fetches);
+			// cached and uncached passes too: the model runs another branch
+			const key = `${Number((feeds.use_cache_branch?.data as ArrayLike<unknown> | undefined)?.[0])} ${fetches}`;
+			let s = resident.get(key);
+			if (!s) {
+				s = wrap(ort, await createOn(ort, path, opts.provider, opts.threads, location), opts.provider, null);
+				resident.set(key, s);
+			}
+			return s.run(feeds, fetches);
+		},
+		async release() {
+			for (const s of [part, ...resident.values()]) await s.release();
+		},
+	};
 }
 
 function wrap(
 	ort: Pick<Ort, 'Tensor'>,
-	main: OrtSession,
-	steps: OrtSession | null,
+	session: OrtSession,
 	provider: ProviderId,
 	fallback: SessionFallback | null,
-	deviceResident: boolean,
-	plain: PartSession | null = null,
 ): PartSession {
-	const runMain = withHalf(ort, main);
-	const runSteps = steps ? withHalf(ort, steps) : null;
+	const run = withHalf(ort, session);
 	return {
 		provider,
 		fallback,
-		deviceResident,
-		run(feeds, fetches) {
-			// cached decoder steps (use_cache_branch = true) go to the second session in device-resident mode
-			const flag = feeds.use_cache_branch?.data as ArrayLike<unknown> | undefined;
-			const cachedStep = !!runSteps && !!flag && Number(flag[0]) === 1;
-			if (deviceResident && !cachedStep && plain && !(fetches ?? []).some((f) => f.startsWith('present.')))
-				return plain.run(feeds, fetches);
-			const fn = cachedStep ? (runSteps as OrtSession['run']) : runMain;
-			return (fetches ? fn(feeds, fetches) : fn(feeds)) as Promise<Record<string, OrtTensor>>;
-		},
-		async release() {
-			await main.release();
-			if (steps) await steps.release();
-		},
+		deviceResident: false,
+		run: (feeds, fetches) =>
+			(fetches ? run(feeds, fetches) : run(feeds)) as Promise<Record<string, OrtTensor>>,
+		release: () => session.release(),
 	};
 }

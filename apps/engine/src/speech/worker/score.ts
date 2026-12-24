@@ -37,6 +37,7 @@ export const SCORE_LIMITS = {
 
 const ProviderSchema = z.enum(['cpu', 'cuda', 'webgpu', 'dml', 'coreml']);
 
+const FilesSchema = z.object({ encoder: z.string().optional(), decoder: z.string().optional() });
 export const ScoreJobSpecSchema = z.object({
 	modelDir: z.string().min(1),
 	modelId: z.string().min(1),
@@ -57,7 +58,8 @@ export const ScoreJobSpecSchema = z.object({
 			calibrate: ProviderSchema.nullable().optional(),
 		})
 		.optional(),
-	files: z.object({ encoder: z.string().optional(), decoder: z.string().optional() }).optional(),
+	files: FilesSchema.optional(),
+	gpu: z.object({ modelDir: z.string(), files: FilesSchema.optional() }).optional(),
 	scratch: z.string().optional(),
 	durationSec: z.number().min(0).optional(),
 	voiceAnalysis: z.object({ path: z.string(), fingerprint: z.string(), stream: z.number().int() }).optional(),

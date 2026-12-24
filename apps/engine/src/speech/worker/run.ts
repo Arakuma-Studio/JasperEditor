@@ -65,6 +65,8 @@ export type SpeechDevicePlan = {
 	calibrate?: ProviderId | null;
 };
 
+type ModelFiles = { encoder?: string; decoder?: string };
+
 export type SpeechJobSpec = {
 	modelDir: string;
 	modelId: string;
@@ -81,7 +83,9 @@ export type SpeechJobSpec = {
 	/** Providers per part (default CPU). */
 	device?: SpeechDevicePlan;
 	/** Model files (default `encoder_model.onnx` / `decoder_model_merged.onnx`). */
-	files?: { encoder?: string; decoder?: string };
+	files?: ModelFiles;
+	/** The same model's weights for a GPU encoder (half precision); on the CPU, `modelDir` and `files`. */
+	gpu?: { modelDir: string; files?: ModelFiles };
 	verbatim?: boolean;
 	initialPrompt?: string;
 	conditionOnPreviousText?: boolean;
@@ -142,7 +146,7 @@ export type SpeechJobOutput = {
 	words: SpeechJobWord[];
 	segments: WhisperSegment[];
 	timings: { decodeMs: number; loadMs: number; transcribeMs: number };
-	device: { encoder: ProviderId; decoder: ProviderId; threads: number; fallbacks: SpeechFallbackOut[] };
+	device: UsedProviders & { threads: number; fallbacks: SpeechFallbackOut[] };
 	calibration: {
 		provider: ProviderId;
 		cpuMsPerToken: number;
@@ -392,15 +396,26 @@ type Recogniser = {
 	readonly calibration: WhisperModel['calibration'];
 	readonly multilingual: boolean;
 	transcribe(input: SpeechInput, opts: WhisperOptions): Promise<WhisperResult>;
+	/** Several spans (10 ms frames), each decoded alone, side by side where the device gains from it. */
+	transcribeSpans(
+		input: SpeechInput,
+		spans: readonly Chunk[],
+		opts: WhisperOptions,
+		onDone?: (frames: number) => void,
+	): Promise<WhisperResult[]>;
 	release(): Promise<void>;
 };
+
+/** Where the model parts ran, and that they ran from the half-precision weights (`ModelSpec.gpu`). */
+export type UsedProviders = { encoder: ProviderId; decoder: ProviderId; halfPrecision?: boolean };
 
 /** What loading a model needs (transcription and scoring specs). */
 type ModelSpec = {
 	modelDir: string;
 	threads?: number;
 	device?: SpeechDevicePlan;
-	files?: { encoder?: string; decoder?: string };
+	files?: ModelFiles;
+	gpu?: { modelDir: string; files?: ModelFiles };
 };
 
 /**
@@ -416,7 +431,7 @@ export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>
 	load: (dir: string, opts: LoadOptions) => Promise<Recogniser> = WhisperModel.load,
 ): Promise<{
 	value: T;
-	providers: { encoder: ProviderId; decoder: ProviderId };
+	providers: UsedProviders;
 	multilingual: boolean;
 	calibration: WhisperModel['calibration'];
 	fallbacks: SpeechFallbackOut[];
@@ -430,24 +445,38 @@ export async function withDeviceFallback<T, M extends Recogniser = WhisperModel>
 	const attempt = async (p: SpeechDevicePlan, n: number) => {
 		const tl = Date.now();
 		opts.onProgress?.(progressAt, 'Loading the model');
-		const model = (await load(spec.modelDir, {
-			threads,
-			encoder: p.encoder,
-			decoder: p.decoder,
-			calibrate: p.calibrate ?? null,
-			...(opts.ort ? { ort: opts.ort } : {}),
-			...(spec.files?.encoder ? { encoderFile: spec.files.encoder } : {}),
-			...(spec.files?.decoder ? { decoderFile: spec.files.decoder } : {}),
-		})) as M;
+		const open = async ({ modelDir, files }: Pick<ModelSpec, 'modelDir' | 'files'>) =>
+			(await load(modelDir, {
+				threads,
+				encoder: p.encoder,
+				decoder: p.decoder,
+				calibrate: p.calibrate ?? null,
+				...(opts.ort ? { ort: opts.ort } : {}),
+				...(files?.encoder ? { encoderFile: files.encoder } : {}),
+				...(files?.decoder ? { decoderFile: files.decoder } : {}),
+			})) as M;
+		const half = p.encoder !== 'cpu' && spec.gpu;
+		let model = await open(half || spec);
+		const reloaded = half && model.fallbacks.length > 0;
+		if (reloaded) {
+			// a part that fell back to the CPU is several times slower there with half-precision weights
+			await model.release();
+			model = await open(spec);
+		}
 		loadMs += Date.now() - tl;
 		try {
 			for (const f of model.fallbacks)
 				fallbacks.push({ stage: 'session', part: f.part, from: f.from, to: 'cpu', reason: f.reason });
-			opts.onDevice?.({ ...model.providers, attempt: n });
+			// read again after the run: the calibration may move the decoder
+			const providers = (): UsedProviders => ({
+				...model.providers,
+				...(half && !reloaded ? { halfPrecision: true } : {}),
+			});
+			opts.onDevice?.({ ...providers(), attempt: n });
 			const value = await use(model);
 			return {
 				value,
-				providers: model.providers,
+				providers: providers(),
 				multilingual: model.multilingual,
 				calibration: model.calibration,
 			};
@@ -588,7 +617,7 @@ class ExtraDecodes {
  * order, never over an existing word). A decoder failure is thrown (the job fails or runs again on the CPU).
  */
 async function recoverWordlessSpans(
-	model: Pick<Recogniser, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe' | 'transcribeSpans'>,
 	input: SpeechInput,
 	r: WhisperResult,
 	mask: SpeechMask,
@@ -599,12 +628,9 @@ async function recoverWordlessSpans(
 	const report: RecoveredReport = { spans: spans.length, words: 0, skipped, ranges: [] };
 	const recovered: Array<{ start: number; end: number; words: WhisperWord[] }> = [];
 	const extra = new ExtraDecodes(r);
-	for (const span of spans) {
-		const got = await model.transcribe(input, {
-			...opts,
-			language: r.language,
-			span: { start: span.start, end: span.end },
-		});
+	const decoded = await model.transcribeSpans(input, spans, { ...opts, language: r.language });
+	for (const [k, span] of spans.entries()) {
+		const got = decoded[k]!;
 		const start = span.start * VAD_FRAME;
 		const end = Math.min(input.samples, span.end * VAD_FRAME);
 		const words = got.words.filter((w) => Math.round(w.start) < end);
@@ -627,7 +653,7 @@ async function recoverWordlessSpans(
  * `GAP_MAX_SPANS` decodes. A decoder failure is thrown.
  */
 async function recoverReplaced(
-	model: Pick<Recogniser, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe' | 'transcribeSpans'>,
 	input: SpeechInput,
 	r: WhisperResult,
 	mask: SpeechMask,
@@ -658,12 +684,15 @@ async function recoverReplaced(
 	const extra = new ExtraDecodes(r);
 	let words = r.words;
 	const mid = (x: { start: number; end: number }) => (x.start + x.end) / 2;
+	report.skipped = Math.max(0, targets.length - GAP_MAX_SPANS);
+	targets.length -= report.skipped;
+	const decoded = await model.transcribeSpans(
+		input,
+		targets.map((t) => t.span),
+		{ ...opts, language: r.language },
+	);
 	for (const [k, t] of targets.entries()) {
-		if (k >= GAP_MAX_SPANS) {
-			report.skipped++;
-			continue;
-		}
-		const got = await model.transcribe(input, { ...opts, language: r.language, span: t.span });
+		const got = decoded[k]!;
 		extra.add(got);
 		const inside = (w: { start: number; end: number }) => mid(w) >= t.region.start && mid(w) < t.region.end;
 		const before = words.filter(inside);
@@ -714,7 +743,7 @@ function mergeRecovered(a: RecoveredReport | null, b: RecoveredReport | null): R
  * judged by the same rule. A decoder failure is thrown.
  */
 async function redecodeSuspects(
-	model: Pick<Recogniser, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe' | 'transcribeSpans'>,
 	input: SpeechInput,
 	r: WhisperResult,
 	mask: SpeechMask,
@@ -745,8 +774,9 @@ async function redecodeSuspects(
 	// job's options — fragment E: chunks planned inside the window on the voice analysis, decoded verbatim, wrote 31
 	// words where the whole-file chunking wrote 80
 	let fileChunks: Chunk[] | null = null;
-	for (const win of windows) {
-		let got = await model.transcribe(input, { ...redecodeOpts, span: { start: win.start, end: win.end } });
+	const decoded = await model.transcribeSpans(input, windows, redecodeOpts);
+	for (const [k, win] of windows.entries()) {
+		let got = decoded[k]!;
 		extra.add(got);
 		const { start, end } = replaceRegion(words, win, input.samples);
 		const inside = (w: { start: number; end: number }) => mid(w) >= start && mid(w) < end;
@@ -814,7 +844,7 @@ type ChunkOptions = WhisperOptions & { singlePass?: boolean };
  * Progress `onProgress(0…1)`.
  */
 async function transcribeChunked(
-	model: Pick<Recogniser, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe' | 'transcribeSpans'>,
 	input: SpeechInput,
 	mask: SpeechMask,
 	opts: ChunkOptions,
@@ -823,29 +853,35 @@ async function transcribeChunked(
 ): Promise<{ result: WhisperResult; report: ChunkedReport }> {
 	const first = vadChunks(mask, range);
 	const shifted = opts.singlePass ? [] : mergedChunks(first, shiftedChunks(mask, first, range));
-	const total = first.length + shifted.length;
-	let language = opts.language ?? null;
+	const spans = [...first, ...shifted];
+	const total = spans.reduce((n, c) => n + (c.end - c.start), 0);
+	const chunkOpts = { ...opts, conditionOnPreviousText: false };
 	const results: WhisperResult[] = [];
-	const pass = async (chunks: readonly Chunk[]) => {
-		const words: WhisperWord[] = [];
-		const segments: WhisperSegment[] = [];
-		for (const c of chunks) {
-			const got = await model.transcribe(input, {
-				...opts,
-				language,
-				conditionOnPreviousText: false,
-				span: { start: c.start, end: c.end },
-			});
-			language = got.language;
-			results.push(got);
-			words.push(...got.words);
-			segments.push(...got.segments);
-			onProgress(results.length / Math.max(1, total));
-		}
-		return { words, segments };
+	let language = opts.language ?? null;
+	let done = 0;
+	const decode = async (some: readonly Chunk[]) => {
+		const before = done;
+		results.push(
+			...(await model.transcribeSpans(input, some, { ...chunkOpts, language }, (n) => {
+				done = before + n;
+				onProgress(done / Math.max(1, total));
+			})),
+		);
 	};
-	const a = await pass(first);
-	const b = await pass(shifted);
+	if (!language && !opts.singlePass && spans.length) {
+		// the first chunk says the language of the others
+		await decode(spans.slice(0, 1));
+		language = results[0]!.language;
+	}
+	await decode(spans.slice(results.length));
+	const a = {
+		words: results.slice(0, first.length).flatMap((r) => r.words),
+		segments: results.slice(0, first.length).flatMap((r) => r.segments),
+	};
+	const b = {
+		words: results.slice(first.length).flatMap((r) => r.words),
+		segments: results.slice(first.length).flatMap((r) => r.segments),
+	};
 	const report: ChunkedReport = {
 		chunks: first.length,
 		shiftedChunks: shifted.length,
@@ -893,7 +929,7 @@ async function transcribeChunked(
  * detected on the first range that has voice and kept for the others; the words whose midpoint lies inside their range.
  */
 async function transcribeSpans(
-	model: Pick<Recogniser, 'transcribe'>,
+	model: Pick<Recogniser, 'transcribe' | 'transcribeSpans'>,
 	input: SpeechInput,
 	spans: ReadonlyArray<{ start: number; end: number }>,
 	opts: ChunkOptions,

@@ -203,38 +203,36 @@ describe('sessions on a fake binding (SG-003, SG-004, fp16)', () => {
 		expect(f.sessions.map((x) => x.provider)).toEqual(['cpu']);
 	});
 
-	it('WebGPU device-resident decoding: cache outputs stay on the GPU, cached steps on a second session, other passes on the CPU', async () => {
+	it('WebGPU device-resident decoding: cache outputs stay on the GPU, each set of them on a session of its own', async () => {
 		const f = fakeOrt();
-		const plain = await createPartSession(f.ort, '/m/decoder_model_merged.onnx', {
-			provider: 'cpu',
-			threads: 2,
-		});
 		const s = await createPartSession(f.ort, '/m/decoder_model_merged.onnx', {
 			provider: 'webgpu',
 			threads: 2,
 			deviceResident: true,
-			plain,
 		});
 		expect(s.deviceResident).toBe(true);
-		// plain (cpu) + released probe + full + steps
-		const gpu = f.sessions.filter((x) => x.provider === 'webgpu');
-		expect(gpu).toHaveLength(3);
-		expect(gpu[0]!.released).toBe(true);
-		const [full, steps] = [gpu[1]!, gpu[2]!];
-		expect(full.location?.['present.0.decoder.key']).toBe('gpu-buffer');
-		expect(full.location?.logits).toBe('cpu');
-		expect(full.location?.['cross_attentions.0']).toBe('cpu');
 		const T = (f.ort as unknown as { Tensor: new (...a: unknown[]) => unknown }).Tensor;
 		const feeds = (cache: boolean) => ({
 			input_ids: new T('int64', BigInt64Array.from([1n]), [1, 1]) as never,
 			use_cache_branch: new T('bool', Uint8Array.from([cache ? 1 : 0]), [1]) as never,
 		});
-		await s.run(feeds(false), ['logits', 'present.0.decoder.key']);
+		await s.run(feeds(false), ['present.0.decoder.key']);
+		await s.run(feeds(true), ['logits', 'present.0.decoder.key']);
 		await s.run(feeds(true), ['logits', 'present.0.decoder.key']);
 		await s.run(feeds(false), ['logits', 'cross_attentions.0']);
-		expect(full.runs).toHaveLength(1);
-		expect(steps.runs).toEqual([{ cached: true, fetches: ['logits', 'present.0.decoder.key'] }]);
-		expect(f.sessions[0]!.runs).toHaveLength(1); // the alignment pass went to the CPU decoder
+		const [plain, prompt, steps, ...others] = f.sessions;
+		expect(others).toEqual([]);
+		expect(plain!.location).toBeUndefined();
+		expect(plain!.runs).toEqual([{ cached: false, fetches: ['logits', 'cross_attentions.0'] }]);
+		expect(prompt!.runs).toHaveLength(1);
+		expect(steps!.runs).toHaveLength(2);
+		expect(steps!.location).toMatchObject({
+			'present.0.decoder.key': 'gpu-buffer',
+			logits: 'cpu',
+			'cross_attentions.0': 'cpu',
+		});
+		await s.release();
+		expect(f.sessions.every((x) => x.released)).toBe(true);
 	});
 
 	it('greedy recognition with a device-resident decoder disposes the replaced cache tensors', async () => {
