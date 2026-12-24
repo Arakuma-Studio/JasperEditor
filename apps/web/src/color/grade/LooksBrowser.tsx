@@ -62,7 +62,8 @@ function Tile(props: {
 	id: string;
 	label: string;
 	description: string;
-	picture: Picture;
+	/** Null until it was read. */
+	picture: Picture | null;
 	intensity: number;
 	selected: boolean;
 	disabled: boolean;
@@ -72,7 +73,7 @@ function Tile(props: {
 	useEffect(() => {
 		const el = ref.current;
 		const g = el?.getContext('2d');
-		if (!el || !g) return;
+		if (!el || !g || !props.picture) return;
 		el.width = props.picture.width;
 		el.height = props.picture.height;
 		try {
@@ -136,7 +137,7 @@ export function LooksBrowser(props: {
 			>
 				{open ? 'Hide Looks' : 'Browse Looks…'}
 			</button>
-			{open && picture ? (
+			{open ? (
 				<div className="mt-1 flex gap-1 overflow-x-auto pb-1" role="listbox" aria-label="Built-in looks">
 					{CREATIVE_LOOKS.map((l) => (
 						<Tile
