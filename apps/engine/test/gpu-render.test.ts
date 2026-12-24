@@ -206,6 +206,23 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		expect(stdout.filter((v) => v > 250).length).toBeGreaterThan(1000);
 	});
 
+	it('draws the cells of a sheet, those it refuses on today’s path', async () => {
+		const d = await doc('imports-interlaced.mkv');
+		const cells = [5, 90, 30, 80, 60].map((frame) => ({ document: 0, sequenceId: d.seqId, frame }));
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/stills/sheet',
+			headers: JSON_H,
+			payload: { documents: [d.envelope()], cells, width: 320 },
+		});
+		expect(r.statusCode, r.body).toBeLessThan(300);
+		const done = await coreServices(app).queue.wait(r.json().id as string);
+		expect(done.result, JSON.stringify(done.error)).toMatchObject({
+			cells: cells.map(({ frame }, index) => ({ index, frame, renderPath: frame < 75 ? 'gpu' : 'native' })),
+			warnings: [{ code: 'GPU_REFUSED' }],
+		});
+	});
+
 	// Needs a browser that captures (MG_E2E=1, as the other tests of web pages).
 	it.runIf(process.env.MG_E2E === '1')('draws a captured web page, also at half size', async () => {
 		const page = await app.inject({

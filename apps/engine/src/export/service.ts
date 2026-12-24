@@ -3707,14 +3707,16 @@ export class ExportService {
 			const dir = await mkdtemp(join(dirname(dirname(ranges[0]!.file)), 'run.partial-'));
 			ctx.addPartial(dir);
 			try {
-				const refused = await this.deps.gpu!.pieces(ctx, planned, ranges, dir, {
-					file: async (p, file) => {
-						const r = byStart.get(p.start)!;
-						await rename(file, r.file);
-						await done(r, true);
-					},
-					progress: (n) => ctx.progress(n / total, { stage: `Rendering ${n} of ${total} frames` }),
-				});
+				const refused = await this.report(ctx).time('gpu', () =>
+					this.deps.gpu!.pieces(ctx, planned, ranges, dir, {
+						file: async (p, file) => {
+							const r = byStart.get(p.start)!;
+							await rename(file, r.file);
+							await done(r, true);
+						},
+						progress: (n) => ctx.progress(n / total, { stage: `Rendering ${n} of ${total} frames` }),
+					}),
+				);
 				return refused.map((p) => ({ start: p.start, end: p.end, reasons: refusalText([p]) }));
 			} finally {
 				await rm(dir, { recursive: true, force: true });
@@ -4710,7 +4712,8 @@ export class ExportService {
 		ctx: JobContext,
 		req: Pick<StillRequest, 'envelope' | 'sequenceId' | 'frame' | 'width' | 'alpha'>,
 		output: string,
-		withoutGpu = false,
+		/** `inTurn`: runs what is drawn on another path than the GPU's. */
+		o: { withoutGpu?: boolean; inTurn?: <T>(work: () => Promise<T>) => Promise<T> } = {},
 	): Promise<{
 		planned: PlannedExport;
 		path: PlannedExport['plan']['path'];
@@ -4731,7 +4734,7 @@ export class ExportService {
 			settings,
 			rangeOverride: { start: req.frame, end: req.frame + 1 },
 			still: true,
-			withoutGpu: withoutGpu || !!req.alpha,
+			withoutGpu: !!o.withoutGpu || !!req.alpha,
 		};
 		try {
 			planned = await planExport(input, {
@@ -4763,10 +4766,12 @@ export class ExportService {
 			const why = await this.gpuStill(ctx, planned, req.frame, output);
 			if (why === null) return { planned, path: 'gpu', warnings };
 			ctx.log(`still: the GPU renderer cannot draw frame ${req.frame}: ${why}`);
-			const other = await this.renderStillPng(ctx, req, output, true);
+			const again = () => this.renderStillPng(ctx, req, output, { withoutGpu: true });
+			const other = await (o.inTurn ? o.inTurn(again) : again());
 			const refusal = gpuRefusedWarning([planned.range], why);
 			return { ...other, warnings: [refusal, ...other.warnings] };
 		}
+		if (o.inTurn) return o.inTurn(() => this.renderStillPng(ctx, req, output, { withoutGpu: true }));
 		let path = planned.plan.path;
 		let masters = new Map<string, string>();
 		if (path === 'native' || path === 'hybrid') {
@@ -5089,30 +5094,36 @@ export class ExportService {
 		ctx.addPartial(dir);
 		const total = req.cells.length;
 		const cells: StillSheetResult['cells'] = [];
-		const warnings: { code: string; message: string }[] = [];
+		const warnings: { code: string; message: string }[][] = [];
 		let first: PlannedExport | null = null;
-		for (const [i, cell] of req.cells.entries()) {
-			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
-			ctx.progress(i / total, { stage: `Frame ${i + 1} of ${total}` });
+		let done = 0;
+		/** Of the cells drawn at once, the only one on another path than the GPU's: that one takes every core. */
+		let slow: Promise<unknown> = Promise.resolve();
+		const draw = async (i: number) => {
+			const cell = req.cells[i]!;
+			const still = {
+				envelope: withHiddenClips(req.documents[cell.document]!, cell.sequenceId, cell.hide),
+				sequenceId: cell.sequenceId,
+				frame: cell.frame,
+				...(req.width ? { width: req.width } : {}),
+			};
+			// (one after the other, a cell reports its own progress)
 			const part: JobContext = {
 				...ctx,
 				job: ctx.job,
-				progress: (p, extra) => ctx.progress(p === null ? null : (i + Math.min(1, p)) / total, extra),
+				progress: (p, extra) =>
+					lanes === 1 && ctx.progress(p === null ? null : (i + Math.min(1, p)) / total, extra),
+			};
+			const inTurn = <T>(work: () => Promise<T>): Promise<T> => {
+				const mine = slow.then(work);
+				slow = mine.catch(() => {});
+				return mine;
 			};
 			try {
-				const r = await this.renderStillPng(
-					part,
-					{
-						envelope: withHiddenClips(req.documents[cell.document]!, cell.sequenceId, cell.hide),
-						sequenceId: cell.sequenceId,
-						frame: cell.frame,
-						...(req.width ? { width: req.width } : {}),
-					},
-					join(dir, `cell-${i}.png`),
-				);
+				const r = await this.renderStillPng(part, still, join(dir, `cell-${i}.png`), { inTurn });
 				first ??= r.planned;
-				warnings.push(...r.warnings);
-				cells.push({
+				warnings[i] = r.warnings;
+				cells[i] = {
 					index: i,
 					url: `/renders/${ctx.job.id}/cells/${i}`,
 					document: cell.document,
@@ -5120,7 +5131,7 @@ export class ExportService {
 					frame: cell.frame,
 					...(cell.tag ? { tag: cell.tag } : {}),
 					renderPath: r.path,
-				});
+				};
 			} catch (e) {
 				if (ctx.signal.aborted || !(e instanceof JobError)) throw e;
 				throw new JobError(
@@ -5133,16 +5144,37 @@ export class ExportService {
 					},
 				);
 			}
-		}
+		};
+		const lanes = this.deps.gpu && (await this.deps.gpu.state()).ready ? SHEET_LANES : 1;
+		let next = 0;
+		let failed = false;
+		const lane = async () => {
+			while (next < total && !failed) {
+				if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
+				const i = next++;
+				ctx.progress(done / total, { stage: `Frame ${done + 1} of ${total}` });
+				await draw(i).catch((e) => {
+					failed = true;
+					throw e;
+				});
+				done++;
+			}
+		};
+		const ended = await Promise.allSettled(Array.from({ length: lanes }, lane));
+		const error = ended.find((r) => r.status === 'rejected');
+		if (error) throw error.reason;
 		if (first) this.commitRefs(ctx, first, 'still');
 		await rm((ctx.input as { request: string }).request, { force: true });
 		return {
 			cells,
 			...(req.meta ? { meta: req.meta } : {}),
-			...(warnings.length ? { warnings: dedupeWarnings(warnings) } : {}),
+			...(warnings.flat().length ? { warnings: dedupeWarnings(warnings.flat()) } : {}),
 		};
 	}
 }
+
+/** Cells of a sheet the GPU renderer draws at once. */
+const SHEET_LANES = 4;
 
 /** A still of `envelope` with `hide`'s clips off (the document given is not changed). */
 function withHiddenClips(
