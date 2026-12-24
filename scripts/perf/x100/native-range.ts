@@ -1,16 +1,21 @@
 // Writes what `native/render` reads (setup chunk, then a frame range) for frames of a project file:
 //   node --import tsx scripts/perf/x100/native-range.ts <project.jasper> <sequenceId> --out <video file | folder>
 //       --raster <jasper-raster> --fonts <copy of the font library folder> [--raster-cache <folder>]
+//       [--browser <chrome-headless-shell> --bundles <folder> --captures <folder>]
 //       (--frames 0,41,53 | --from A --to B) [--stills] [--preset 4] [--cq 18] [--codec h264] > range.bin
 //   jasper-render render [--lenient 1] < range.bin
-// Text is drawn by jasper-raster. Pictures it cannot draw yet are requested without a scene: the renderer refuses them, or
-// leaves them out with `--lenient 1`.
+// Text is drawn by jasper-raster. Compositions are captured by the browser of `--browser` into `--captures <folder>`, from
+// bundles in `--bundles <folder>`; without these, and for what neither can draw, a picture is requested and never given:
+// the renderer refuses it, or leaves it out with `--lenient 1`.
 import { existsSync, readFileSync, writeSync } from 'node:fs';
+import { join } from 'node:path';
 import { FontCatalogService } from '../../../apps/engine/src/fonts/catalog.ts';
 import { FontLibrary } from '../../../apps/engine/src/fonts/library.ts';
 import { FileHashCache } from '../../../apps/engine/src/layer-bake/key.ts';
 import { RasterFonts } from '../../../apps/engine/src/raster/fonts.ts';
 import { RasterService } from '../../../apps/engine/src/raster/service.ts';
+import { bakeFrames } from '../../../apps/engine/src/web-capture/baked.ts';
+import { type CaptureRequest, WebCaptureService } from '../../../apps/engine/src/web-capture/service.ts';
 import {
 	assumedVideoColor,
 	type BakePlanner,
@@ -69,12 +74,14 @@ const raster = new RasterService({
 const drawn = await raster.planner(doc);
 raster.close();
 const measured = performance.now() - t0;
+const pages = new Map<string, RenderVisualClip>();
 const bakes: BakePlanner = {
 	...drawn,
 	picture(clip: RenderVisualClip) {
 		const p = drawn.picture(clip);
 		if (!('refused' in p)) return p;
-		console.error(`clip ${clip.clipId}: ${p.refused}`);
+		if (!pages.has(clip.clipId)) console.error(`clip ${clip.clipId}: ${p.refused}`);
+		pages.set(clip.clipId, clip);
 		const { width, height } = clip.intrinsicBox;
 		return {
 			producer: 'html',
@@ -122,20 +129,93 @@ chunk(16, {
 	media,
 	raster: { binary, fonts: drawn.fonts, ...(cache ? { cache } : {}) },
 });
+const [browser, bundles, captures] = [text('--browser'), text('--bundles'), text('--captures')];
+const capture =
+	browser && bundles && captures
+		? new WebCaptureService({
+				dir: captures,
+				browser: async () => ({ executable: browser, controlled: true, gl: text('--gl') ?? null }),
+				log: (l) => console.error(l),
+			})
+		: null;
+/** What to capture for a requested picture; null = not a page. */
+const pageOf = (clip: RenderVisualClip | undefined): Omit<CaptureRequest, 'spans'> | null => {
+	const c = clip?.source.composition;
+	if (!c?.bundle || !c.info || !bundles) return null;
+	const dir = join(bundles, c.bundle.hash);
+	const fps = doc.fps.num / doc.fps.den;
+	return {
+		source: c.bundle.html
+			? { kind: 'html', dir, contentHash: c.bundle.hash, ...c.bundle.html }
+			: {
+					kind: 'remotion',
+					dir,
+					contentHash: c.bundle.hash,
+					compositionId: c.compositionId,
+					inputProps: c.props,
+				},
+		...c.canvas,
+		fps: doc.fps,
+		frameCount: Math.max(1, Math.round((c.info.durationInFrames * fps) / c.info.fps)),
+	};
+};
 const writer = new RangeWriter(range.tables);
 write(writer.head(range.header));
-let [same, told] = [0, 0];
-for (const n of list?.sort((a, b) => a - b) ?? Array.from({ length: end - start }, (_, i) => start + i)) {
+let [same, told, waited] = [0, 0, 0];
+/** Pictures being captured, by the sequence frame that shows them. */
+const missing = new Map<number, number>();
+const captured: Promise<void>[] = [];
+const frames = list?.sort((a, b) => a - b) ?? Array.from({ length: end - start }, (_, i) => start + i);
+const ready: ReturnType<typeof range.frame>[] = [];
+let wake = () => {};
+// Planning runs ahead of the captures; a frame goes to the renderer once its pictures can be read.
+const flush = () => {
+	while (ready.length && !missing.get(frames[waited]!)) {
+		for (const c of writer.frame(ready.shift()!)) write(c);
+		waited++;
+	}
+};
+for (const n of frames) {
 	const f = range.frame(n);
 	if (f.same) same++;
 	for (; told < range.tables.bakes.length; told++) {
 		const b = range.tables.bakes[told]!;
-		if (b.producer !== 'html') chunk(19, { key: b.key, ...raster.expand(b) });
+		if (b.producer !== 'html') {
+			chunk(19, { key: b.key, ...raster.expand(b) });
+			continue;
+		}
+		const clip = pages.get(b.clipId);
+		const page = pageOf(clip);
+		if (!capture || !page || !clip) continue;
+		const shown = (index: number) => clip.start + (b.frames?.[index]?.local ?? 0);
+		const left = new Set((b.frames ?? [0]).map((_, i) => i));
+		for (const i of left) missing.set(shown(i), (missing.get(shown(i)) ?? 0) + 1);
+		const arrived = (i: number) => {
+			if (left.delete(i)) missing.set(shown(i), missing.get(shown(i))! - 1);
+		};
+		captured.push(
+			bakeFrames(capture, b, page, (m) => {
+				chunk(18, m);
+				if ('error' in m) for (const i of [...left]) arrived(i);
+				else for (const p of m.pictures) arrived(p.index);
+				wake();
+			}),
+		);
 	}
-	for (const c of writer.frame(f)) write(c);
+	ready.push(f);
+	flush();
+	if (captured.length && n % 32 === 0) await new Promise((r) => setImmediate(r));
+}
+const planned = performance.now() - t0;
+while (ready.length) {
+	const more = new Promise<void>((r) => (wake = r));
+	flush();
+	if (ready.length) await more;
 }
 write(writer.end());
+await Promise.all(captured);
+await capture?.stop();
 const t = range.tables;
 console.error(
-	`programs ${t.programs.length}, shapes ${t.shapes.length}, sources ${t.sources.length}, bakes ${t.bakes.length}, repeated frames ${same}; texts measured in ${measured.toFixed(0)} ms`,
+	`programs ${t.programs.length}, shapes ${t.shapes.length}, sources ${t.sources.length}, bakes ${t.bakes.length}, repeated frames ${same}; texts measured in ${measured.toFixed(0)} ms, planned after ${planned.toFixed(0)} ms, all given after ${(performance.now() - t0).toFixed(0)} ms`,
 );
