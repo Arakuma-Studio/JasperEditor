@@ -168,65 +168,36 @@ fn abs_max_body(x: &[f32]) -> f32 {
     r
 }
 
-/// The true peak (linear) of a whole programme per channel, the points after the last sample included (silence
-/// follows). The programme's sample peak is a lower bound of the result, so only windows that can pass it are
-/// convolved.
-pub fn true_peak(sample_rate: f64, planar: &[&[f32]]) -> f64 {
-    let bank = Bank::new(true_peak_factor(sample_rate));
-    let len = planar.first().map_or(0, |c| c.len());
-    const B: usize = 1 << 16;
-    let nb = len.div_ceil(B).max(1);
-    let sample = crate::par::map(nb, |b| {
-        planar.iter().fold(0f32, |m, c| {
-            m.max(abs_max(&c[(b * B).min(len)..((b + 1) * B).min(len)]))
-        })
-    })
-    .into_iter()
-    .fold(0f32, f32::max) as f64;
-    let need = sample / bank.l1;
-    let tail = HALF;
-    let total = len + tail;
-    let best = crate::par::map(total.div_ceil(B), |b| {
-        let mut best = sample;
-        let mut x = Vec::new();
-        let mut pk = Vec::new();
-        for c in planar {
-            let mut t = b * B;
-            let end = ((b + 1) * B).min(total);
-            while t < end {
-                let e = (t + 256).min(end);
-                let lo = t.saturating_sub(TAPS - 1);
-                let hi = e.min(len);
-                if lo < hi && abs_max(&c[lo..hi]) as f64 * bank.l1 > sample && need > 0.0 {
-                    window(c, t, e, &mut x);
-                    pk.resize(e - t, 0.0);
-                    peaks(&bank, &x, &mut pk);
-                    for v in &pk {
-                        if *v > best {
-                            best = *v;
-                        }
-                    }
-                }
-                t = e;
+/// The largest true peak (linear, sample peaks included) of channel pieces that start with `TAPS - 1` samples of
+/// history, and the frame after that history where it is. Only windows that can pass the largest sample are convolved.
+pub fn true_peak(bank: &Bank, planar: &[&[f32]]) -> (f64, usize) {
+    let (mut best, mut at) = (0f64, 0);
+    for c in planar {
+        for (i, v) in c.iter().enumerate().skip(TAPS - 1) {
+            let v = v.abs() as f64;
+            if v > best {
+                (best, at) = (v, i + 1 - TAPS);
             }
         }
-        best
-    });
-    best.into_iter().fold(sample, f64::max)
-}
-
-/// `x` = the samples `[from - 31, to)` of `c` as f64, silence outside it.
-pub fn window(c: &[f32], from: usize, to: usize, x: &mut Vec<f64>) {
-    let n = to - from + TAPS - 1;
-    x.clear();
-    x.resize(n, 0.0);
-    let first = from as isize - (TAPS as isize - 1);
-    let lo = first.max(0) as usize;
-    let hi = to.min(c.len());
-    if hi > lo {
-        let at = (lo as isize - first) as usize;
-        for (d, s) in x[at..at + hi - lo].iter_mut().zip(&c[lo..hi]) {
-            *d = *s as f64;
+    }
+    let (mut x, mut pk) = (Vec::new(), [0f64; 256]);
+    for c in planar {
+        let n = c.len().saturating_sub(TAPS - 1);
+        for from in (0..n).step_by(pk.len()) {
+            let k = pk.len().min(n - from);
+            let part = &c[from..from + k + TAPS - 1];
+            if abs_max(part) as f64 * bank.l1 <= best {
+                continue;
+            }
+            x.clear();
+            x.extend(part.iter().map(|v| *v as f64));
+            peaks(bank, &x, &mut pk[..k]);
+            for (i, v) in pk[..k].iter().enumerate() {
+                if *v > best {
+                    (best, at) = (*v, (from + i).saturating_sub(HALF));
+                }
+            }
         }
     }
+    (best, at)
 }

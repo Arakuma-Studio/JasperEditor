@@ -8,8 +8,33 @@ pub fn threads() -> usize {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| *n > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .unwrap_or_else(|| cores().unwrap_or(usize::MAX).min(processes()))
     })
+}
+
+/// Threads the system runs at once: how many single-threaded child processes are worth starting.
+pub fn processes() -> usize {
+    std::thread::available_parallelism().map_or(1, |n| n.get())
+}
+
+/// Physical cores (Linux): the loops here fill a core's vector units, a second thread on a core only slows them.
+fn cores() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/cpuinfo").ok()?;
+    let mut seen = std::collections::HashSet::new();
+    let mut package = "";
+    for l in text.lines() {
+        let Some((k, v)) = l.split_once(':') else {
+            continue;
+        };
+        match k.trim() {
+            "physical id" => package = v,
+            "core id" => {
+                seen.insert((package, v));
+            }
+            _ => {}
+        }
+    }
+    Some(seen.len()).filter(|n| *n > 0)
 }
 
 /// `f(i)` for every `i < n` on at most `workers` threads; results in index order.

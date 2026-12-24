@@ -173,18 +173,19 @@ writeFileSync(
 );
 log(`staged ${deploy} (${packages} runtime packages, no optional dependencies)`);
 
-const mgExe = platform === 'win32' ? 'jasper-mg.exe' : 'jasper-mg';
-const mgBuilt = join(root, 'native', 'mg', 'target', 'release', mgExe);
 const binDir = join(root, 'native', 'bin', `${os}-${arch}`);
 rmSync(binDir, { recursive: true, force: true });
 mkdirSync(binDir, { recursive: true });
-if (key === `${process.platform}-${process.arch}` && existsSync(mgBuilt)) {
-	cpSync(mgBuilt, join(binDir, mgExe));
-	log(`staged ${mgExe}`);
-} else {
-	log(
-		`no ${mgExe} for ${key} (run \`pnpm mg:build\` on that platform): motion graphics fall back to Remotion`,
-	);
+for (const [crate, name, without] of [
+	['mg', 'jasper-mg', 'motion graphics fall back to Remotion'],
+	['audio', 'jasper-audio', 'sound is mixed by the slower JavaScript engine'],
+]) {
+	const exe = platform === 'win32' ? `${name}.exe` : name;
+	const built = join(root, 'native', crate, 'target', 'release', exe);
+	if (key === `${process.platform}-${process.arch}` && existsSync(built)) {
+		cpSync(built, join(binDir, exe));
+		log(`staged ${exe}`);
+	} else log(`no ${exe} for ${key} (run \`pnpm ${crate}:build\` on that platform): ${without}`);
 }
 
 const guard = join(root, 'scripts', 'ffmpeg', 'check-lgpl.mjs');

@@ -4,6 +4,7 @@
 //! recursive parts are run speculatively from a warm-up and verified against the true state (`limiter`, `loudness`).
 pub mod limiter;
 pub mod loudness;
+pub mod measure;
 pub mod oversample;
 pub mod par;
 

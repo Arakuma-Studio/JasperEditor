@@ -1,20 +1,12 @@
-//! BS.1770-4 / EBU R128 loudness (twin of `packages/audio-dsp/src/loudness.ts`). The programme is cut on the meter's
-//! own 100 ms grid; K-weighting state is recursive, so each block warms its filters up on the `WARMUP` samples before
-//! it. Its poles (|z| <= 0.995 at 48 kHz) shrink the missing history below 1e-100 of the signal there; a block whose
-//! filters still differ from the true state is counted (`Loudness::unmet`) and its energies differ by rounding only.
-use crate::oversample::true_peak;
-use crate::par;
-
+//! BS.1770-4 / EBU R128 loudness (twin of `packages/audio-dsp/src/loudness.ts`). The programme is measured in pieces on
+//! the meter's own 100 ms grid (`energies`), put together by `summarize`. K-weighting state is recursive, so a piece
+//! warms its filters up on the samples before it: the poles (|z| <= 0.995 at 48 kHz) shrink the missing history below
+//! 1e-100 of the signal in a second, and the energies differ from the sequential meter's by rounding only (~1e-16).
 const HIST_MIN: f64 = -70.0;
 const HIST_STEP: f64 = 0.01;
 const HIST_BINS: usize = 9000;
 const ST: usize = 30;
 const M: usize = 4;
-/// 100 ms sub-blocks per work item.
-const BLOCK_SUBS: usize = 20;
-/// Warm-up of the filters, in 100 ms sub-blocks.
-const WARMUP_SUBS: usize = 10;
-
 #[derive(Clone, Copy, Debug)]
 pub struct Biquad {
     b: [f64; 3],
@@ -52,12 +44,6 @@ pub struct Summary {
     pub sample_peak_db: f64,
     pub max_momentary: f64,
     pub max_short_term: f64,
-}
-
-pub struct Loudness {
-    pub summary: Summary,
-    /// Blocks whose warmed-up filter state was not bit-equal to the state the block before ended with.
-    pub unmet: usize,
 }
 
 fn lufs(e: f64) -> f64 {
@@ -143,60 +129,46 @@ fn feed(k: &[Biquad; 2], st: &mut State, l: &[f32], r: &[f32]) -> [f64; 2] {
     acc
 }
 
-/// Measures a whole programme. `with_true_peak` false: `true_peak_db` is NaN.
-pub fn measure(sr: f64, planar: &[&[f32]], with_true_peak: bool) -> Loudness {
-    let len = planar.first().map_or(0, |c| c.len());
-    let sub = crate::limiter::js_round(sr * 0.1).max(1.0) as usize;
+/// 100 ms sub-block of the meter, in samples.
+pub fn sub_block(sr: f64) -> usize {
+    crate::limiter::js_round(sr * 0.1).max(1.0) as usize
+}
+
+/// The weighted energy of consecutive 100 ms sub-blocks: `planar` holds `warm` samples (the filters settle on them)
+/// and then whole sub-blocks.
+pub fn energies(sr: f64, planar: &[&[f32]], warm: usize) -> Vec<f64> {
+    let sub = sub_block(sr);
     let k = k_weighting(sr);
     let w = weights(planar.len());
-    let subs = len / sub;
-    let blocks = subs.div_ceil(BLOCK_SUBS);
-    let pairs = planar.len().div_ceil(2);
-    let parts = par::map(blocks, |b| {
-        let s0 = b * BLOCK_SUBS;
-        let s1 = (s0 + BLOCK_SUBS).min(subs);
-        let from = s0.saturating_sub(WARMUP_SUBS);
-        let mut e = vec![0f64; s1 - s0];
-        let mut states = Vec::with_capacity(pairs);
-        let mut acc = vec![vec![0f64; planar.len()]; s1 - s0];
-        for p in 0..pairs {
-            let l = planar[2 * p];
-            let r = planar.get(2 * p + 1).copied().unwrap_or(l);
-            let mut st: State = [[0.0; 2]; 4];
-            feed(
-                &k,
-                &mut st,
-                &l[from * sub..s0 * sub],
-                &r[from * sub..s0 * sub],
-            );
-            let start = st;
-            for s in s0..s1 {
-                let a = feed(
-                    &k,
-                    &mut st,
-                    &l[s * sub..(s + 1) * sub],
-                    &r[s * sub..(s + 1) * sub],
-                );
-                acc[s - s0][2 * p] = a[0];
-                if 2 * p + 1 < planar.len() {
-                    acc[s - s0][2 * p + 1] = a[1];
-                }
-            }
-            states.push((start, st));
-        }
-        for (v, a) in e.iter_mut().zip(&acc) {
-            for c in 0..planar.len() {
-                *v += w[c] * a[c];
+    let len = planar.iter().map(|c| c.len()).min().unwrap_or(0);
+    let mut e = vec![0f64; len.saturating_sub(warm) / sub];
+    if e.is_empty() {
+        return e;
+    }
+    let mut acc = vec![vec![0f64; planar.len()]; e.len()];
+    for (p, pair) in planar.chunks(2).enumerate() {
+        let (l, r) = (pair[0], pair[pair.len() - 1]);
+        let mut st: State = [[0.0; 2]; 4];
+        feed(&k, &mut st, &l[..warm], &r[..warm]);
+        for (s, acc) in acc.iter_mut().enumerate() {
+            let at = warm + s * sub;
+            let a = feed(&k, &mut st, &l[at..at + sub], &r[at..at + sub]);
+            for (c, v) in a.iter().enumerate().take(pair.len()) {
+                acc[2 * p + c] = *v;
             }
         }
-        (e, states)
-    });
-    let unmet = parts
-        .windows(2)
-        .filter(|x| x[0].1.iter().zip(&x[1].1).any(|(a, b)| a.1 != b.0))
-        .count();
-    let e: Vec<f64> = parts.into_iter().flat_map(|p| p.0).collect();
+    }
+    for (v, a) in e.iter_mut().zip(&acc) {
+        for (w, a) in w.iter().zip(a) {
+            *v += w * a;
+        }
+    }
+    e
+}
 
+/// The measurements of a programme from the energies of its sub-blocks and its largest peaks (linear).
+pub fn summarize(sr: f64, e: &[f64], true_peak: f64, sample_peak: f64) -> Summary {
+    let sub = sub_block(sr);
     let (mut integ, mut lra) = (Hist::new(), Hist::new());
     let (mut max_m, mut max_s) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     for i in 0..e.len() {
@@ -240,30 +212,12 @@ pub fn measure(sr: f64, planar: &[&[f32]], with_true_peak: bool) -> Loudness {
         };
         (pct(0.95) - pct(0.1)).max(0.0)
     });
-    let nb = len.div_ceil(BIG).max(1);
-    let sample = par::map(nb, |b| {
-        planar.iter().fold(0f32, |m, c| {
-            m.max(crate::oversample::abs_max(
-                &c[(b * BIG).min(len)..((b + 1) * BIG).min(len)],
-            ))
-        })
-    })
-    .into_iter()
-    .fold(0f32, f32::max) as f64;
-    Loudness {
-        summary: Summary {
-            integrated,
-            lra: range,
-            true_peak_db: if with_true_peak {
-                20.0 * true_peak(sr, planar).log10()
-            } else {
-                f64::NAN
-            },
-            sample_peak_db: 20.0 * sample.log10(),
-            max_momentary: max_m,
-            max_short_term: max_s,
-        },
-        unmet,
+    Summary {
+        integrated,
+        lra: range,
+        true_peak_db: 20.0 * true_peak.log10(),
+        sample_peak_db: 20.0 * sample_peak.log10(),
+        max_momentary: max_m,
+        max_short_term: max_s,
     }
 }
-const BIG: usize = 1 << 18;

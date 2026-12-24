@@ -1,313 +1,268 @@
-//! `jasper-audio export <job.json> [--wav <path>]`: mixes a job, normalises it and writes the AAC deliverable;
-//! `jasper-audio pass <in.f32.wav> <gainDb> <ceilingDb> <out.wav>`: one delivery pass (for comparisons).
-//! `jasper-audio encode <ffmpeg> <in.f32.wav> <kbps> <out.m4a>`: the parallel AAC encode alone.
-//! `jasper-audio stems <job.json>`: the Mix and one stem per track from the same decodes, each measured.
-//! Prints one JSON line with the timings and measurements.
+//! `jasper-audio session`: the audio engine's render process. The first line of stdin is a job (`job.rs`), every other
+//! line a request, answered by one line of stdout: `{"id", "result"}` or `{"id", "error"}`. It ends when stdin does.
+//! `apps/engine/src/audio/native/session.ts` is the other side.
 mod aac;
-mod decode;
+mod files;
+mod fx;
 mod job;
+mod lane;
 mod mix;
-mod pipe;
-use jasper_audio_dsp::{limiter, loudness, par};
+mod pack;
+mod proc;
+mod programme;
+#[cfg(test)]
+mod tests;
+
+use jasper_audio_dsp::loudness::Summary;
+use programme::{Pass, Programme, Stream};
+use serde::Deserialize;
 use serde_json::{Value, json};
-use std::time::Instant;
+use std::io::{BufRead, Read, Write};
+use std::sync::Arc;
 
-const HEADER: usize = 68;
+/// Longest line of input.
+const MAX_LINE: u64 = 1 << 30;
 
-fn read_wav(path: &str) -> Result<[Vec<f32>; 2], String> {
-    let b = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let d = b.get(HEADER..).ok_or("not a mix file")?;
-    let n = d.len() / 8;
-    let mut out = [vec![0f32; n], vec![0f32; n]];
-    for (c, o) in out.iter_mut().enumerate() {
-        par::chunks_mut(o, 1 << 18, |i, s| {
-            for (k, v) in s.iter_mut().enumerate() {
-                let at = ((i << 18) + k) * 8 + c * 4;
-                *v = f32::from_le_bytes(d[at..at + 4].try_into().unwrap());
-            }
-        });
-    }
-    Ok(out)
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "camelCase", deny_unknown_fields)]
+enum Op {
+    /// Mixes the job's clips (or some of them) and measures the mix; the later requests are about it.
+    Mix {
+        #[serde(default)]
+        clips: Option<Vec<usize>>,
+    },
+    /// Measures a delivery pass.
+    Pass { pass: Pass },
+    /// The limiter's gain reduction in a delivery pass.
+    Reduction { pass: Pass },
+    /// Writes the mix, or a delivery pass over it, as a float32 WAV.
+    Wav {
+        #[serde(default)]
+        pass: Option<Pass>,
+        out: String,
+    },
+    /// Writes samples `[from, to)` of the mix of some clips as interleaved float32 (no header).
+    Stem {
+        clips: Vec<usize>,
+        from: usize,
+        to: usize,
+        out: String,
+    },
+    /// Encodes a delivery pass as AAC in an M4A and measures it decoded.
+    #[serde(rename_all = "camelCase")]
+    Aac {
+        pass: Pass,
+        codec: Vec<String>,
+        out: String,
+        /// Hops whose true peak passes this level are listed.
+        over_db: f64,
+    },
+    /// Measures what ffmpeg writes for `args`.
+    #[serde(rename_all = "camelCase")]
+    Decoded {
+        args: Vec<String>,
+        channels: usize,
+        sample_rate: u32,
+        over_db: f64,
+    },
+    /// Reads, and with `value` replaces, a text kept between runs.
+    Note {
+        name: String,
+        #[serde(default)]
+        value: Option<String>,
+    },
 }
 
-/// The float32 WAV every export path muxes (the header `wavHeaderF32` writes for stereo).
-fn write_wav(path: &str, sr: u32, l: &[f32], r: &[f32]) -> Result<(), String> {
-    use std::os::unix::fs::FileExt;
-    let data = l.len() * 8;
-    let mut h = Vec::with_capacity(HEADER);
-    h.extend(b"RIFF");
-    h.extend(((60 + data).min(u32::MAX as usize) as u32).to_le_bytes());
-    h.extend(b"WAVEfmt ");
-    h.extend(40u32.to_le_bytes());
-    h.extend(0xfffeu16.to_le_bytes());
-    h.extend(2u16.to_le_bytes());
-    h.extend(sr.to_le_bytes());
-    h.extend((sr * 8).to_le_bytes());
-    for v in [8u16, 32, 22, 32] {
-        h.extend(v.to_le_bytes());
-    }
-    h.extend(3u32.to_le_bytes());
-    h.extend([
-        3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
-    ]);
-    h.extend(b"data");
-    h.extend((data.min(u32::MAX as usize) as u32).to_le_bytes());
-    let f = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-    f.set_len((HEADER + data) as u64)
-        .map_err(|e| e.to_string())?;
-    f.write_all_at(&h, 0).map_err(|e| e.to_string())?;
-    const B: usize = 1 << 17;
-    par::map(l.len().div_ceil(B), |b| {
-        let (a, z) = (b * B, ((b + 1) * B).min(l.len()));
-        let x: Vec<f32> = l[a..z]
-            .iter()
-            .zip(&r[a..z])
-            .flat_map(|(a, b)| [*a, *b])
-            .collect();
-        f.write_all_at(pipe::bytes(&x), (HEADER + a * 8) as u64)
-            .map_err(|e| e.to_string())
-    })
-    .into_iter()
-    .collect()
+#[derive(Deserialize)]
+struct Request {
+    id: u64,
+    #[serde(flatten)]
+    op: Op,
 }
 
-fn summary(s: &loudness::Summary) -> Value {
+struct Session {
+    p: Programme,
+    mix: Option<Arc<Stream>>,
+    /// The last pass, by its settings: a pass is measured, written and encoded in separate requests.
+    pass: Option<(String, Arc<Stream>)>,
+}
+
+fn summary(s: &Summary) -> Value {
+    // (JSON has no infinity: null)
     json!({"integrated": s.integrated, "lra": s.lra, "truePeakDb": s.true_peak_db, "samplePeakDb": s.sample_peak_db,
-		"maxMomentary": s.max_momentary, "maxShortTerm": s.max_short_term})
+        "maxMomentary": s.max_momentary, "maxShortTerm": s.max_short_term})
 }
 
-fn limiter_params(ceiling_db: f64) -> limiter::Params {
-    limiter::Params {
-        ceiling_db,
-        lookahead_ms: 5.0,
-        release_ms: 100.0,
+fn decoded(d: &aac::Decoded) -> Value {
+    let hops: Vec<Value> = d
+        .hops
+        .iter()
+        .map(|(h, p)| json!([h, 20.0 * p.log10()]))
+        .collect();
+    json!({"loudness": summary(&d.loudness), "hops": hops, "samples": d.samples})
+}
+
+fn level(db: f64) -> f64 {
+    let v = 10f64.powf(db / 20.0);
+    if v.is_finite() { v } else { f64::MAX }
+}
+
+impl Session {
+    fn new(job: job::Job) -> Result<Session, String> {
+        Ok(Session {
+            p: Programme::new(job)?,
+            mix: None,
+            pass: None,
+        })
     }
-}
 
-struct Laps(Instant, Vec<(String, f64)>);
-impl Laps {
-    fn lap(&mut self, k: &str) {
-        let ms = self.0.elapsed().as_secs_f64() * 1000.0;
-        self.0 = Instant::now();
-        match self.1.iter_mut().find(|x| x.0 == k) {
-            Some(x) => x.1 += ms,
-            None => self.1.push((k.into(), ms)),
+    fn mix(&mut self) -> Result<Arc<Stream>, String> {
+        if let Some(m) = &self.mix {
+            return Ok(m.clone());
+        }
+        let m = Arc::new(self.p.mix(None)?);
+        self.mix = Some(m.clone());
+        Ok(m)
+    }
+
+    fn pass(&mut self, p: &Pass) -> Result<Arc<Stream>, String> {
+        let name = format!("{} {} {:?}", p.gain_db, p.ceiling_db, p.correction);
+        if let Some((n, s)) = &self.pass {
+            if *n == name {
+                return Ok(s.clone());
+            }
+        }
+        let mix = self.mix()?;
+        let s = Arc::new(self.p.pass(&mix, p)?);
+        self.pass = Some((name, s.clone()));
+        Ok(s)
+    }
+
+    fn answer(&mut self, op: Op) -> Result<Value, String> {
+        match op {
+            Op::Mix { clips } => {
+                self.pass = None;
+                let m = Arc::new(self.p.mix(clips.as_deref())?);
+                self.mix = Some(m.clone());
+                let (s, at) = self.p.summary(&m);
+                let id = format!("{:032x}", self.p.id(&m));
+                Ok(
+                    json!({"loudness": summary(&s), "truePeakAt": at, "id": id, "decoders": self.p.decoders()}),
+                )
+            }
+            Op::Pass { pass } => {
+                let s = self.pass(&pass)?;
+                Ok(json!({"loudness": summary(&self.p.summary(&s).0)}))
+            }
+            Op::Reduction { pass } => {
+                let s = self.pass(&pass)?;
+                Ok(json!({"hops": self.p.reduction(&s)}))
+            }
+            Op::Wav { pass, out } => {
+                let s = match pass {
+                    Some(p) => self.pass(&p)?,
+                    None => self.mix()?,
+                };
+                self.p.wav(&s, &out)?;
+                Ok(json!({"loudness": summary(&self.p.summary(&s).0)}))
+            }
+            Op::Stem {
+                clips,
+                from,
+                to,
+                out,
+            } => {
+                self.p.stem(&clips, from, to, &out)?;
+                Ok(json!({"decoders": self.p.decoders()}))
+            }
+            Op::Aac {
+                pass,
+                codec,
+                out,
+                over_db,
+            } => {
+                let s = self.pass(&pass)?;
+                let t = std::time::Instant::now();
+                let e = aac::encode(&self.p, &s, &codec)?;
+                let encode_ms = t.elapsed().as_millis() as u64;
+                let d = aac::check(&self.p, &e, level(over_db))?;
+                let file = aac::m4a(&e, self.p.job.sample_rate, self.p.len())?;
+                std::fs::write(&out, file).map_err(|e| format!("{out}: {e}"))?;
+                let mut v = decoded(&d);
+                v["joins"] = json!(e.joins.len());
+                v["merged"] = json!(e.merged);
+                v["encodeMs"] = json!(encode_ms);
+                Ok(v)
+            }
+            Op::Decoded {
+                args,
+                channels,
+                sample_rate,
+                over_db,
+            } => aac::measure_output(&self.p.ff, &args, channels, sample_rate, level(over_db))
+                .map(|d| decoded(&d)),
+            Op::Note { name, value } => {
+                let key = pack::hash(("note", &name));
+                let old = self
+                    .p
+                    .pack
+                    .get(key)
+                    .map(|v| String::from_utf8_lossy(&v).into_owned());
+                if let Some(v) = value {
+                    self.p.pack.put(key, v.into_bytes());
+                }
+                Ok(json!({ "value": old }))
+            }
         }
     }
-    fn json(&self) -> Value {
-        Value::Object(
-            self.1
-                .iter()
-                .map(|(k, v)| (k.clone(), json!((v * 10.0).round() / 10.0)))
-                .collect(),
-        )
-    }
 }
 
-fn pass(a: &[String]) -> Result<Value, String> {
-    let num = |i: usize| {
-        a.get(i)
-            .and_then(|v| v.parse::<f64>().ok())
-            .ok_or("usage: pass <in> <gainDb> <ceilingDb> <out>")
+fn line(input: &mut impl BufRead) -> Result<Option<Vec<u8>>, String> {
+    let mut b = Vec::new();
+    let n = input
+        .take(MAX_LINE)
+        .read_until(b'\n', &mut b)
+        .map_err(|e| format!("stdin: {e}"))?;
+    if n as u64 == MAX_LINE {
+        return Err("stdin: line too long".into());
+    }
+    Ok((n > 0).then_some(b))
+}
+
+fn session() -> Result<(), String> {
+    let mut input = std::io::stdin().lock();
+    let mut out = std::io::stdout().lock();
+    let mut say = |v: Value| -> Result<(), String> {
+        writeln!(out, "{v}")
+            .and_then(|_| out.flush())
+            .map_err(|e| format!("stdout: {e}"))
     };
-    let mut t = Laps(Instant::now(), vec![]);
-    let x = read_wav(&a[0])?;
-    t.lap("read");
-    let before = loudness::measure(48000.0, &[&x[0], &x[1]], true);
-    t.lap("measureInput");
-    let y = limiter::limit(
-        48000.0,
-        &[&x[0], &x[1]],
-        10f64.powf(num(1)? / 20.0),
-        limiter_params(num(2)?),
-    );
-    t.lap("limit");
-    let m = loudness::measure(48000.0, &[&y.planar[0], &y.planar[1]], true);
-    t.lap("measureOutput");
-    write_wav(
-        a.get(3).ok_or("no output")?,
-        48000,
-        &y.planar[0],
-        &y.planar[1],
-    )?;
-    t.lap("write");
-    Ok(
-        json!({"timings": t.json(), "before": summary(&before.summary), "after": summary(&m.summary),
-		"repaired": y.repaired, "unmet": [before.unmet, m.unmet]}),
-    )
-}
-
-fn encode(a: &[String]) -> Result<Value, String> {
-    let mut t = Laps(Instant::now(), vec![]);
-    let x = read_wav(&a[1])?;
-    t.lap("read");
-    let e = aac::encode(
-        &a[0],
-        48000,
-        &x[0],
-        &x[1],
-        a[2].parse().map_err(|_| "bad bit rate")?,
-    )?;
-    t.lap("encode");
-    std::fs::write(&a[3], aac::m4a(&e, 48000, x[0].len())).map_err(|e| e.to_string())?;
-    Ok(
-        json!({"timings": t.json(), "frames": e.frames.len(), "joins": e.joins, "roughJoins": e.rough}),
-    )
-}
-
-/// The delivery search of `solveDelivery` (`apps/engine/src/audio/deliver.ts`): the gain that lands the PCM aim under
-/// the ceiling, then the encode, its decoded check, and lower ceilings while the codec's overshoot passes the target.
-fn deliver(
-    job: &job::Job,
-    d: &job::Delivery,
-    x: &[Vec<f32>; 2],
-    before: &loudness::Summary,
-    t: &mut Laps,
-) -> Result<Value, String> {
-    let sr = job.sample_rate as f64;
-    let input = [&x[0][..], &x[1][..]];
-    let plain = d.target_lufs - before.integrated;
-    let mut aim = d.target_lufs + d.loss_lu;
-    let mut ceiling = d.true_peak_db - d.headroom_db;
-    let (mut passes, mut encodes, mut rough, mut unmet, mut repaired) = (0, 0, 0, 0, 0);
-    let mut points: Vec<(f64, f64)> = Vec::new(); // the limiter's scale-free curve: gain - ceiling, loudness - ceiling
-    loop {
-        // converge on the aim
-        let mut gain = plain + (aim - d.target_lufs);
-        let mut best: Option<(f64, limiter::Limited, loudness::Summary)> = None;
-        for _ in 0..8 {
-            if !points.is_empty() {
-                let want = aim - ceiling;
-                let mut p = points.clone();
-                p.sort_by(|a, b| (a.1 - want).abs().total_cmp(&(b.1 - want).abs()));
-                let a = p[0];
-                let s = p
-                    .iter()
-                    .find(|b| (b.0 - a.0).abs() > 1e-6)
-                    .map_or(1.0, |b| (a.1 - b.1) / (a.0 - b.0));
-                gain =
-                    (a.0 + (want - a.1) / s.clamp(0.1, 1.0)).min(plain + 6.0 - ceiling) + ceiling;
-            }
-            let y = limiter::limit(sr, &input, 10f64.powf(gain / 20.0), limiter_params(ceiling));
-            t.lap("limit");
-            let m = loudness::measure(sr, &[&y.planar[0], &y.planar[1]], false);
-            t.lap("measure");
-            passes += 1;
-            unmet += m.unmet;
-            repaired += y.repaired;
-            let m = m.summary;
-            points.push((gain - ceiling, m.integrated - ceiling));
-            let err = (aim - m.integrated).abs();
-            if best
-                .as_ref()
-                .is_none_or(|b| err < (aim - b.2.integrated).abs())
-            {
-                best = Some((gain, y, m));
-            }
-            if err <= 0.02 || gain >= plain + 6.0 {
-                break;
-            }
-        }
-        let (gain, y, pcm) = best.unwrap();
-        let e = aac::encode(
-            &job.ffmpeg,
-            job.sample_rate,
-            &y.planar[0],
-            &y.planar[1],
-            d.bitrate_kbps,
-        )?;
-        encodes += 1;
-        rough += e.rough;
-        t.lap("aacEncode");
-        let dec = aac::decode(&job.ffmpeg, &e, x[0].len())?;
-        t.lap("aacDecode");
-        let m = loudness::measure(sr, &[&dec[0], &dec[1]], true).summary;
-        t.lap("measureDecoded");
-        let over = m.true_peak_db - (d.true_peak_db - 0.1);
-        let err = d.target_lufs - m.integrated;
-        let met = over <= 0.0 && err.abs() <= 0.2;
-        if met || encodes >= 8 {
-            std::fs::write(&d.out, aac::m4a(&e, job.sample_rate, x[0].len()))
-                .map_err(|e| e.to_string())?;
-            t.lap("writeM4a");
-            return Ok(
-                json!({"met": met, "gainDb": gain, "ceilingDb": ceiling, "passes": passes, "encodes": encodes,
-				"roughJoins": rough, "unmet": unmet, "repaired": repaired, "pcm": summary(&pcm), "decoded": summary(&m)}),
-            );
-        }
-        if over > 0.0 {
-            ceiling -= 0.5;
-        }
-        if err.abs() > 0.2 {
-            aim += err;
-        }
-    }
-}
-
-fn export(a: &[String]) -> Result<Value, String> {
-    let t0 = Instant::now();
-    let mut t = Laps(t0, vec![]);
-    let job: job::Job = serde_json::from_slice(&std::fs::read(&a[0]).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    t.lap("job");
-    let pcm = decode::decode(&job)?;
-    t.lap("decode");
-    let x = mix::mix(&job, &pcm, |_| true);
-    let processes = pcm.processes;
-    drop(pcm);
-    t.lap("mix");
-    let before = loudness::measure(job.sample_rate as f64, &[&x[0], &x[1]], true);
-    t.lap("measureMix");
-    if a.get(1).is_some_and(|v| v == "--wav") {
-        write_wav(&a[2], job.sample_rate, &x[0], &x[1])?;
-        t.lap("writeWav");
-    }
-    let d = match &job.delivery {
-        Some(d) => deliver(&job, d, &x, &before.summary, &mut t)?,
-        None => Value::Null,
+    let Some(job) = line(&mut input)? else {
+        return Ok(());
     };
-    Ok(
-        json!({"totalMs": t0.elapsed().as_secs_f64() * 1000.0, "threads": par::threads(), "decoders": processes,
-		"timings": t.json(), "mix": summary(&before.summary), "delivery": d}),
-    )
-}
-
-fn stems(a: &[String]) -> Result<Value, String> {
-    let t0 = Instant::now();
-    let mut t = Laps(t0, vec![]);
-    let job: job::Job = serde_json::from_slice(&std::fs::read(&a[0]).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
-    let pcm = decode::decode(&job)?;
-    t.lap("decode");
-    let mut out = Vec::new();
-    for s in 0..=job.tracks.len() {
-        // stem 0 is the Mix
-        let x = mix::mix(&job, &pcm, |c| s == 0 || c.track + 1 == s);
-        t.lap("mix");
-        let m = loudness::measure(job.sample_rate as f64, &[&x[0], &x[1]], true);
-        t.lap("measure");
-        out.push(summary(&m.summary));
+    let mut s = Session::new(job::Job::parse(&job)?)?;
+    drop(job);
+    while let Some(l) = line(&mut input)? {
+        let r: Request = serde_json::from_slice(&l).map_err(|e| format!("request: {e}"))?;
+        say(match s.answer(r.op) {
+            Ok(v) => json!({"id": r.id, "result": v}),
+            Err(e) => json!({"id": r.id, "error": e}),
+        })?;
     }
-    Ok(
-        json!({"totalMs": t0.elapsed().as_secs_f64() * 1000.0, "threads": par::threads(), "timings": t.json(),
-        "stems": out}),
-    )
+    s.p.pack.save()
 }
 
 fn main() {
-    let a: Vec<String> = std::env::args().skip(1).collect();
-    let r = match a.first().map(|s| s.as_str()) {
-		Some("pass") if a.len() == 5 => pass(&a[1..]),
-		Some("encode") if a.len() == 5 => encode(&a[1..]),
-		Some("stems") if a.len() == 2 => stems(&a[1..]),
-		Some("export") if a.len() >= 2 => export(&a[1..]),
-		_ => Err("usage: jasper-audio export <job.json> [--wav <path>] | stems <job.json> | pass <in> <gainDb> <ceilingDb> <out> | encode <ffmpeg> <in> <kbps> <out>".into()),
-	};
-    match r {
-        Ok(v) => println!("{v}"),
-        Err(e) => {
-            eprintln!("jasper-audio: {e}");
-            std::process::exit(1);
+    let r = match std::env::args().nth(1).as_deref() {
+        Some("session") => session(),
+        Some("version") => {
+            println!("{}", job::VERSION);
+            Ok(())
         }
+        _ => Err("usage: jasper-audio session | version".into()),
+    };
+    if let Err(e) = r {
+        eprintln!("jasper-audio: {e}");
+        std::process::exit(1);
     }
 }
