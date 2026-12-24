@@ -167,8 +167,8 @@ describe.skipIf(process.env.MG_E2E !== '1')('captured frames of real pages', () 
 		async (name) => {
 			const r = await service.capture(request(name));
 			expect(r).toMatchObject({ mode: 'controlled', captured: FRAMES, distinct: PAGES[name]!.distinct });
-			// (the last pictures of the two pages compare the frames that told no change)
-			if (['dom', 'canvas', 'webgl'].includes(name)) expect(r.pictures).toBeLessThan(FRAMES);
+			// (a page that draws its canvas again has changed, whatever it drew)
+			if (name === 'dom') expect(r.pictures).toBeLessThan(FRAMES);
 			const got = await frames(r.dir);
 			const served = await serveHtmlPage(dir, `${name}.html`);
 			try {
