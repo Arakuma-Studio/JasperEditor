@@ -1,6 +1,7 @@
 // Fonts by name, not by URL: a face is the path of its file in the engine's font routes (`inter/inter-latin-700-normal.
 // woff2`, `library/<id>.ttf`). Session URLs carry origins and signatures, which would change every key.
 import type { RenderSnapshot } from '@jasper/project';
+import { RasterRefusal } from './refusal.ts';
 
 export type FaceList = RenderSnapshot['fonts'];
 
@@ -37,6 +38,8 @@ export class FontTable {
 	/** The files a style draws with, best first: its face, the rest of that face's alphabet, the app's text font. */
 	list(fontId: string, weight: number, italic: boolean): number[] {
 		const face = faceFor(this.faces, fontId, weight, italic);
+		if (face && ((weight >= 600 && face.weight < 600) || (italic && face.style !== 'italic')))
+			throw new RasterRefusal('synthetic-face', 'a bold or italic the browser makes up from another face');
 		const ref = face ? fontRef(face.url) : null;
 		const names = [fallbackFont(weight, italic)];
 		if (ref) {

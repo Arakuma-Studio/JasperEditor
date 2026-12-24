@@ -23,6 +23,7 @@ export type OracleCase = {
 export type Cells = ([left: number, width: number, top: number, height: number] | null)[];
 
 export type ChromeOracle = {
+	page: import('@playwright/test').Page;
 	/** Straight-alpha RGBA of `rect` (layer px). */
 	picture(c: OracleCase, rect: [number, number, number, number]): Promise<Rgba8>;
 	cells(c: OracleCase): Promise<Cells>;
@@ -73,6 +74,7 @@ export async function startChromeOracle(args: string[] = []): Promise<ChromeOrac
 		if (errors.length) throw new Error(`${c.name}: ${errors.splice(0).join('; ')}`);
 	};
 	return {
+		page,
 		async picture(c, [x, y, width, height]) {
 			await show(c);
 			const shot = await cdp.send('Page.captureScreenshot', {

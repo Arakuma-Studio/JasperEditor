@@ -4,8 +4,7 @@
   "private": true,
   "type": "module",
   "exports": {
-    ".": "./src/index.ts",
-    "./expand": "./src/expand.ts"
+    ".": "./src/index.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.test.json --noEmit",
@@ -13,6 +12,7 @@
   },
   "dependencies": {
     "@jasper/frame-program": "workspace:*",
+    "@jasper/motion": "workspace:*",
     "@jasper/project": "workspace:*"
   },
   "devDependencies": {

@@ -2,7 +2,7 @@
 use crate::layout::{dress, layout, GlyphRun, Layout};
 use crate::paint::{self, Parts, Pass};
 use crate::scene::{Scene, Style, TextScene, MAX_PIXELS, MAX_SIDE};
-use crate::{draw, svg, units, Refusal};
+use crate::{draw, units, Refusal};
 use serde::Deserialize;
 use skia_safe::{
     surfaces, AlphaType, Canvas, ColorType, ImageInfo, PixelGeometry, RRect, Rect, SurfaceProps, SurfacePropsFlags,
@@ -48,10 +48,6 @@ pub fn draw(p: &Picture) -> Result<Drawn, Refusal> {
             Scene::Units(u) => units::draw(canvas, u)?,
             Scene::Draw(d) => {
                 draw::draw(canvas, d)?;
-                false
-            }
-            Scene::Svg(s) => {
-                svg::draw(canvas, s, p)?;
                 false
             }
         }

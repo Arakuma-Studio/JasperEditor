@@ -77,6 +77,8 @@ pub struct Line {
     pub block: usize,
     pub x: f32,
     pub width: f32,
+    /// The width it is aligned by.
+    pub taken: f32,
     pub top: f32,
     pub baseline: f32,
     pub height: f32,
@@ -312,7 +314,7 @@ impl Flow<'_> {
             let whole = Para { range: from..end, text, rtl, ends: true };
             let mut p = self.shape(&whole, &spans, &collection);
             let mut rows = Vec::new();
-            let cuts = if block.wrap { self.wrap(&mut p, &whole, &spans, avail) } else { vec![] };
+            let cuts = if block.wrap { self.wrap(&mut p, &whole, &spans, avail, boxed) } else { vec![] };
             if cuts.is_empty() {
                 self.line(&mut p, &whole, &spans, avail, boxed, asked.then_some(&mut rows))?;
             } else {
@@ -320,8 +322,8 @@ impl Flow<'_> {
                 let mut at = 0;
                 for cut in ends {
                     let part = Para { range: from + at..from + cut, text: &text[at..cut], rtl, ends: cut == text.len() };
-                    // The spaces a line ends in are not drawn, and nothing is kerned to them.
-                    let shown = if part.ends { part.text } else { part.text.trim_end_matches(' ') };
+                    // The spaces a line ends in are not drawn, and nothing is kerned to them, unless they are boxes too.
+                    let shown = if part.ends || block.apart { part.text } else { part.text.trim_end_matches(' ') };
                     let shown = Para { range: part.range.start..part.range.start + shown.len(), text: shown, ..part.clone() };
                     let mut p = self.shape(&shown, &spans, &collection);
                     self.line(&mut p, &part, &spans, avail, boxed, asked.then_some(&mut rows))?;
@@ -329,12 +331,12 @@ impl Flow<'_> {
                 }
             }
             if asked {
-                self.cells(rows, &whole, &pieces);
+                self.cells(rows, &whole, &pieces)?;
             }
             from = end + 1;
         }
         self.out.height += block.pad[1];
-        let widest = self.out.lines[first_line..].iter().fold(0f32, |m, l| m.max(l.width));
+        let widest = self.out.lines[first_line..].iter().fold(0f32, |m, l| m.max(l.taken));
         self.out.width = self.out.width.max(widest + inset);
         // A shrunk block is as wide as its longest line: it sits in the stack, and its lines are aligned inside it.
         let (within, items) = match (&self.scene.place, block.shrink) {
@@ -347,7 +349,7 @@ impl Flow<'_> {
                 if within >= block.width {
                     return block.pad[2];
                 }
-                let free = (within - line.width).max(0.0);
+                let free = (within - line.taken).max(0.0);
                 let inner = match block.align {
                     Align::Left | Align::Justify => 0.0,
                     Align::Center => free / 2.0,
@@ -447,7 +449,7 @@ impl Flow<'_> {
 
     /// Where the lines after the first begin (offsets in the paragraph): each line takes what fits. A word that is longer
     /// than any line starts on a line of its own and is cut between letters.
-    fn wrap(&self, p: &mut Paragraph, para: &Para, spans: &Spans, avail: f32) -> Vec<usize> {
+    fn wrap(&self, p: &mut Paragraph, para: &Para, spans: &Spans, avail: f32, boxed: f32) -> Vec<usize> {
         if p.longest_line() <= avail {
             return vec![];
         }
@@ -458,7 +460,7 @@ impl Flow<'_> {
             .chunk_by(|a, b| a.start == b.start)
             .map(|g| {
                 let w: f32 = g.iter().map(|c| c.x1 - c.x0).sum();
-                (g[0].start, w, if g.len() == 1 { g[0].alone } else { w })
+                (g[0].start, w, if g.len() == 1 && !self.block.apart { g[0].alone } else { w })
             })
             .collect();
         let opportunities = breaks::opportunities(para.text);
@@ -473,7 +475,9 @@ impl Flow<'_> {
                 next += 1;
             }
             let space = para.text[at..].starts_with(' ');
-            if !space && at > from && unit_up(width + alone) > avail {
+            // Chrome only counts the padding at the end of a line's box where the text ends.
+            let room = avail + if next < opportunities.len() { boxed } else { 0.0 };
+            if !space && at > from && unit_up(width + alone) > room {
                 from = if may > from { may } else { at };
                 cuts.push(from);
                 i = widths.partition_point(|c| c.0 < from);
@@ -500,6 +504,7 @@ impl Flow<'_> {
         let block = self.block;
         let base = para.range.start;
         let (mut runs, mut clusters) = self.visit(p, para, spans, rows.is_some());
+        let first = base == 0 || self.block.text.as_bytes()[base - 1] == b'\n';
         let strut = self.fonts[block.style].metrics;
         let (mut above, mut below) = (strut.above, strut.below);
         for (_, s) in spans.iter().filter(|(r, _)| r.start < para.range.end && r.end > base) {
@@ -519,14 +524,20 @@ impl Flow<'_> {
         }
         let mut width = unit_up(right - left);
         let mut tail = 0.0;
-        if para.ends && end < para.text.len() {
+        // What a line takes in its block beyond what it covers.
+        let mut more = 0.0;
+        if (para.ends || block.line_box.is_some()) && end < para.text.len() {
             tail = (end..para.text.len()).map(|i| self.space(style_at(spans, base + i))).sum();
-            if block.wrap {
+            if block.wrap && para.ends {
                 tail = tail.min((avail - width).max(0.0));
             }
             width = unit_up(width + tail);
+            if !para.ends {
+                // Chrome's box covers the spaces that hang; its padding at the end of the first line counts twice.
+                more = if first { boxed - tail } else { -tail };
+            }
         }
-        let mut free = avail - width;
+        let mut free = avail - width - more;
         let align = match block.align {
             Align::Justify if para.ends || !block.wrap => {
                 block.justify_last.unwrap_or(if para.rtl { Align::Right } else { Align::Left })
@@ -567,11 +578,10 @@ impl Flow<'_> {
             (Align::Center, true) => unit(free / 2.0).max(free.min(0.0)),
             (Align::Justify, true) => free,
         };
-        let first = base == 0 || self.block.text.as_bytes()[base - 1] == b'\n';
         let at = at + if first && !para.rtl { block.indent } else { 0.0 };
         let (top, line) = (self.out.height, self.out.lines.len());
         let baseline = top + above;
-        self.out.lines.push(Line { block: self.index, x: at, width: width + 2.0 * boxed, top, baseline, height: above + below });
+        self.out.lines.push(Line { block: self.index, x: at, width: width + 2.0 * boxed, taken: width + more + 2.0 * boxed, top, baseline, height: above + below });
         self.out.height = top + above + below;
         let dx = at + boxed - left + if para.rtl { tail } else { 0.0 };
         for mut r in runs {
@@ -596,7 +606,7 @@ impl Flow<'_> {
     }
 
     /// Cuts the clusters into the asked pieces: several pieces in one cluster (a ligature) share it evenly, as carets do.
-    fn cells(&mut self, mut rows: Vec<Row>, para: &Para, pieces: &[Range<usize>]) {
+    fn cells(&mut self, mut rows: Vec<Row>, para: &Para, pieces: &[Range<usize>]) -> Result<(), Refusal> {
         let base = para.range.start;
         rows.sort_by_key(|r| r.start);
         for i in 0..rows.len() {
@@ -629,12 +639,13 @@ impl Flow<'_> {
                         let x = o.x.min(c.x);
                         Cell { width: (o.x + o.width).max(c.x + c.width) - x, x, ink: union(o.ink, c.ink), ..o }
                     }
-                    Some(o) => o,
+                    Some(_) => return Err(Refusal::new("broken-word", "a word that moves as one is cut by the end of a line")),
                     None => c,
                 });
             }
             self.out.cells.push(cell);
         }
+        Ok(())
     }
 }
 

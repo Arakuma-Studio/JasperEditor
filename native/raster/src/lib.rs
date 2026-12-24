@@ -1,4 +1,4 @@
-//! jasper-raster: draws text, captions, shapes and vector stills as premultiplied RGBA pictures without a browser.
+//! jasper-raster: draws text, captions and shapes as premultiplied RGBA pictures without a browser.
 //!
 //! A picture is a pure function of its request: every glyph comes from a font file named in it, hinting and gamma are fixed
 //! here, and nothing reads the clock, the desktop or the GPU. The one exception is a character that none of the named fonts
@@ -14,7 +14,6 @@ pub mod paint;
 pub mod picture;
 pub mod protocol;
 pub mod scene;
-pub mod svg;
 pub mod units;
 
 use serde::Serialize;

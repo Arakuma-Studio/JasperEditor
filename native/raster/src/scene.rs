@@ -12,7 +12,6 @@ pub enum Scene {
     Text(TextScene),
     Units(UnitsScene),
     Draw(DrawScene),
-    Svg(SvgScene),
 }
 
 // --- text ------------------------------------------------------------------------------------------------------------
@@ -82,6 +81,9 @@ pub struct Block {
     pub pad: [f32; 4],
     #[serde(default)]
     pub indent: f32,
+    /// Every piece is a box of its own: the last letter of a line stays kerned to the space after it.
+    #[serde(default)]
+    pub apart: bool,
     /// A box behind each line (captions).
     #[serde(default)]
     pub line_box: Option<LineBox>,
@@ -358,14 +360,6 @@ pub enum Blend {
     PlusLighter,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-pub struct SvgScene {
-    pub path: String,
-    /// Size of the picture in layer pixels: the drawing is stretched to it.
-    pub width: f32,
-    pub height: f32,
-}
-
 // --- checks ----------------------------------------------------------------------------------------------------------
 
 /// Bounds that keep a request's work and memory finite, whatever it says.
@@ -373,6 +367,7 @@ pub const MAX_PIXELS: u64 = 64 * 1024 * 1024;
 pub const MAX_SIDE: u32 = 16_384;
 const MAX_TEXT: usize = 65_536;
 const MAX_ITEMS: usize = 16_384;
+const MAX_PATH: usize = 1 << 20;
 const MAX_STYLES: usize = 4_096;
 const MAX_COORD: f32 = 1.0e6;
 
@@ -438,7 +433,7 @@ impl Scene {
         let (fonts, styles) = match self {
             Scene::Text(t) => (&mut t.fonts, &mut t.styles),
             Scene::Units(u) => (&mut u.fonts, &mut u.styles),
-            Scene::Draw(_) | Scene::Svg(_) => return Ok(()),
+            Scene::Draw(_) => return Ok(()),
         };
         let found: Vec<Option<&std::path::PathBuf>> = fonts.iter().map(|f| files.get(f)).collect();
         for s in styles.iter_mut() {
@@ -506,10 +501,6 @@ impl Scene {
                 let mut left = MAX_ITEMS;
                 nodes(&d.nodes, 0, &mut left)
             }
-            Scene::Svg(s) => {
-                num("width", s.width, 0.0, MAX_SIDE as f32)?;
-                num("height", s.height, 0.0, MAX_SIDE as f32)
-            }
         }
     }
 }
@@ -534,6 +525,11 @@ fn nodes(list: &[Node], depth: usize, left: &mut usize) -> Result<(), Refusal> {
             Node::Path(p) => {
                 num("opacity", p.opacity, 0.0, 1.0)?;
                 coords("matrix", &p.matrix)?;
+                for d in [Some(&p.d), p.clip.as_ref(), p.cut.as_ref()].into_iter().flatten() {
+                    if d.len() > MAX_PATH || d.contains('\0') {
+                        return Err(bad("path data"));
+                    }
+                }
                 if let Some(s) = &p.stroke {
                     num("stroke width", s.width, 0.0, MAX_COORD)?;
                     num("miter limit", s.miter, 0.0, MAX_COORD)?;

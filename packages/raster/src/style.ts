@@ -1,27 +1,18 @@
 // A text style in the rasteriser's terms, and what the rasteriser refuses. Mirrors the CSS of
 // `packages/compositions/src/layers/text/typography.ts`: one setting there is one field here.
-import { drawnStrokes, resolveTextShadow, type TextContent, type TextStyle } from '@jasper/project';
+import {
+	drawnStrokes,
+	FAUX_ITALIC_SLANT,
+	fauxBoldWidth,
+	glyphSize,
+	resolveTextShadow,
+	rise,
+	type TextContent,
+	type TextStyle,
+} from '@jasper/project';
 import type { FontTable } from './fonts.ts';
+import { RasterRefusal } from './refusal.ts';
 import type { Rgba, StyleScene } from './scene.ts';
-
-export class RasterRefusal extends Error {
-	constructor(
-		readonly code: string,
-		message: string,
-	) {
-		super(message);
-	}
-}
-
-const SCRIPT_SIZE = 0.583;
-const SCRIPT_OFFSET = 0.333;
-const FAUX_ITALIC_SLANT = 0.21;
-
-/** Skia's fake-bold outline width for a text size. */
-function fauxBoldWidth(size: number): number {
-	const k = size <= 9 ? 1 / 24 : size >= 36 ? 1 / 32 : 1 / 24 + ((size - 9) / 27) * (1 / 32 - 1 / 24);
-	return size * k;
-}
 
 /** Keeps payloads free of float noise (and `-0`). */
 export const tidy = (v: number) => (Number.isFinite(v) ? Math.round(v * 1e5) / 1e5 + 0 : 0);
@@ -61,28 +52,19 @@ function refuse(s: TextStyle): void {
 	if (s.tsume) throw new RasterRefusal('tsume', 'tsume spacing');
 }
 
-/** Size a style is drawn at (superscript and subscript are smaller). */
-export const drawnSize = (s: Pick<TextStyle, 'sizePx' | 'script'>) =>
-	s.script && s.script !== 'normal' ? s.sizePx * SCRIPT_SIZE : s.sizePx;
-
-export const fauxBoldOf = (s: TextStyle) => (s.fauxBold ? fauxBoldWidth(drawnSize(s)) : 0);
-
-export function styleScene(s: TextStyle, fonts: FontTable): StyleScene {
-	refuse(s);
-	const size = drawnSize(s);
-	const rise =
-		(s.baselineShiftPx ?? 0) +
-		(s.script === 'superscript'
-			? s.sizePx * SCRIPT_OFFSET
-			: s.script === 'subscript'
-				? -s.sizePx * SCRIPT_OFFSET
-				: 0);
-	const strokes = drawnStrokes(s).map((k) => ({
+export const strokesOf = (s: Partial<Pick<TextStyle, 'strokes'>>) =>
+	drawnStrokes(s).map((k) => ({
 		slot: k.slot,
 		width: tidy(k.widthPx),
 		position: k.position,
 		color: rgba(k.color),
 	}));
+
+export function styleScene(s: TextStyle, fonts: FontTable): StyleScene {
+	refuse(s);
+	const size = glyphSize(s);
+	const up = rise(s);
+	const strokes = strokesOf(s);
 	const shadow = resolveTextShadow(s.shadow);
 	const f = features(s);
 	const axes = Object.fromEntries(
@@ -111,7 +93,7 @@ export function styleScene(s: TextStyle, fonts: FontTable): StyleScene {
 			: {}),
 		...(Object.keys(f).length ? { features: f } : {}),
 		...(Object.keys(axes).length ? { axes } : {}),
-		...(rise ? { rise: tidy(rise) } : {}),
+		...(up ? { rise: tidy(up) } : {}),
 		...(s.fauxBold ? { embolden: tidy(fauxBoldWidth(size)) } : {}),
 		...(s.fauxItalic ? { slant: FAUX_ITALIC_SLANT } : {}),
 	};
@@ -148,12 +130,6 @@ export function styledPieces(content: Pick<TextContent, 'text' | 'style' | 'runs
 export class StyleTable {
 	readonly list: StyleScene[] = [];
 	private readonly seen = new Map<string, number>();
-
-	constructor(private readonly fonts: FontTable) {}
-
-	index(s: TextStyle): number {
-		return this.add(styleScene(s, this.fonts));
-	}
 
 	add(scene: StyleScene): number {
 		const key = JSON.stringify(scene);
