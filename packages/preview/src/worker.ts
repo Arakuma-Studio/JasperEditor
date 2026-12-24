@@ -34,9 +34,12 @@ function handle(m: ToWorker): void {
 				{
 					post,
 					bind,
-					fetch: patient((path, init) =>
-						fetch(new URL(path, origin), { credentials: 'same-origin', ...init }),
-					),
+					// (read to the end here: an engine that stops in the middle of an answer is asked again as well)
+					fetch: patient(async (path, init) => {
+						const res = await fetch(new URL(path, origin), { credentials: 'same-origin', ...init });
+						const body = await res.arrayBuffer();
+						return new Response(body.byteLength ? body : null, res);
+					}),
 				},
 				m.cache,
 			);

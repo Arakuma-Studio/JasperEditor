@@ -220,6 +220,8 @@ it('a request waits for an engine that restarts instead of giving the picture up
 	const answers = [
 		() => Promise.reject(new TypeError('Failed to fetch')),
 		() => new Response('', { status: 502 }),
+		// Fastify while it closes; the engine's own refusals have a code.
+		() => Response.json({ error: 'Service Unavailable' }, { status: 503 }),
 	];
 	const waits: number[] = [];
 	const get = patient(
@@ -227,5 +229,7 @@ it('a request waits for an engine that restarts instead of giving the picture up
 		async (ms) => void waits.push(ms),
 	);
 	expect(await (await get('/x')).text()).toBe('here');
-	expect(waits).toEqual([500, 1000]);
+	expect(waits).toEqual([500, 1000, 2000]);
+	const missing = async () => Response.json({ error: { code: 'BINARY_MISSING' } }, { status: 503 });
+	expect((await patient(missing)('/x')).status).toBe(503);
 });

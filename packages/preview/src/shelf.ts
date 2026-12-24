@@ -6,12 +6,19 @@ export type Fetch = (path: string, init?: RequestInit) => Promise<Response>;
 
 /** Milliseconds before a request is made again, doubled up to `SLOWEST`. */
 const AGAIN = 500;
-const SLOWEST = 8000;
+const SLOWEST = 2000;
 
-/**
- * Waits for an engine that does not answer: it restarts, or the network is gone for a moment. What the engine answers, a
- * 503 for a missing program included, is an answer; 502 is a proxy that did not reach it.
- */
+/** A proxy that does not reach the engine, or an engine on its way out: its own refusals name a code. */
+async function away(res: Response): Promise<boolean> {
+	if (res.status !== 503) return res.status === 502;
+	const body = (await res
+		.clone()
+		.json()
+		.catch(() => null)) as { error?: { code?: string } } | null;
+	return !body?.error?.code;
+}
+
+/** Waits for an engine that does not answer: it restarts, or the network is gone for a moment. */
 export function patient<P>(
 	fetcher: (path: P, init?: RequestInit) => Promise<Response>,
 	wait: (ms: number) => Promise<void> = (ms) => new Promise((done) => setTimeout(done, ms)),
@@ -19,7 +26,7 @@ export function patient<P>(
 	return async (path, init) => {
 		for (let ms = AGAIN; ; ms = Math.min(SLOWEST, ms * 2)) {
 			const res = await fetcher(path, init).catch(() => null);
-			if (res && res.status !== 502) return res;
+			if (res && !(await away(res))) return res;
 			init?.signal?.throwIfAborted();
 			await wait(ms);
 		}
