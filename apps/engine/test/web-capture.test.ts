@@ -10,7 +10,7 @@ import { writeStoredZip } from '../src/imports/zip.ts';
 import { JobQueue } from '../src/jobs/queue.ts';
 import { CborSplitter, type CdpValue, decodeCbor, encodeCbor } from '../src/web-capture/cdp.ts';
 import { PicturePacker } from '../src/web-capture/pack.ts';
-import { normaliseSpans } from '../src/web-capture/service.ts';
+import { normaliseSpans, WebCaptureService } from '../src/web-capture/service.ts';
 import { findHeadlessShell } from '../src/web-capture/shell.ts';
 import { ShellDownload } from '../src/web-capture/shell-download.ts';
 import { decodeIndex, encodeIndex, FrameStore, NO_PICTURE } from '../src/web-capture/store.ts';
@@ -126,6 +126,28 @@ describe('stored pictures', () => {
 		await expect(packer.pack(png(rgb, 5, 4, [0], 3), 6, 4)).rejects.toThrow(/5x4, not 6x4/);
 		await expect(packer.pack(Buffer.from('<html>'), 5, 4)).rejects.toThrow(/not a PNG/);
 	});
+});
+
+it('finds the frames of a baked layer again although its document has other signed addresses', async () => {
+	const service = new WebCaptureService({
+		dir: join(tempAppdir(), 'frames'),
+		browser: async () => ({ executable: process.execPath, controlled: true, gl: null }),
+	});
+	const key = (url: string, keyProps?: null) =>
+		service.keyOf({
+			source: {
+				...{ kind: 'remotion', dir: '/bundle', contentHash: 'bake', compositionId: 'Sequence' },
+				inputProps: { url },
+				...(keyProps === null ? { keyProps } : {}),
+			},
+			...{ width: 8, height: 8, fps: { num: 30, den: 1 }, frameCount: 1, spans: [] },
+		});
+	try {
+		expect(await key('/m?sig=1', null)).toBe(await key('/m?sig=2', null));
+		expect(await key('/m?sig=1')).not.toBe(await key('/m?sig=2'));
+	} finally {
+		await service.stop();
+	}
 });
 
 describe('the frame store', () => {

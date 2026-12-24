@@ -82,10 +82,18 @@ old edges stay beside new ones: `compositions/src/repaint.tsx`), and before a pi
 drawn at. Pages that use `IntersectionObserver` or are scrolled would notice, and are captured without this.
 
 Drawing on the GPU breaks the rule from outside the page: Skia keeps glyphs and blurred masks between frames and pages.
-Measured (user's PC, shell 149, `angle-egl`): the same card after another one in the same browser differed in 39 of 40
-frames by 1-2/255, and by nothing after itself or in a fresh browser; on the CPU by nothing in any order. Eleven cards at
-once, 66 captures of 64 frames: 727 frames differed on the GPU, none on the CPU. The Program monitor draws on the GPU, so
-its edges differ slightly from an export's.
+Measured (user's PC, shell 149, `angle-egl`):
+
+| | GPU | CPU |
+|---|---|---|
+| a card after another one in the same browser, 40 frames | 39 differ by 1-2/255 | equal |
+| text in a 2D canvas after another page, 24 frames | 8 differ, 14 with a shadow | equal |
+| whole cold exports, 11 cards at once, card's memory almost full (11.6 of 12.3 GB) | 38 of 44 captures differ, 5 have frames without a shadow | 44 of 44 equal |
+
+Why a shadow gets lost was not traced inside Chrome; it was only seen with the card's memory almost full. The CPU costs a
+baked layer with GPU effects most, because the canvases in front of WebGL are drawn there too: 64 frames of one took 20.2 s
+instead of 5.7 s; a text layer 5.5 s instead of 3.6 s; the cards nothing measurable. The Program monitor draws on the GPU:
+growing letters stand up to about half a pixel higher or lower there, as in the exports made with Remotion.
 
 ## Lanes
 

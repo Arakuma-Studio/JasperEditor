@@ -358,7 +358,7 @@ export class WebCaptureService {
 							kind: 'remotion',
 							content: source.contentHash,
 							compositionId: source.compositionId,
-							props: source.keyProps ?? source.inputProps,
+							props: source.keyProps === undefined ? source.inputProps : source.keyProps,
 						},
 			size: [req.width, req.height],
 			fps: [req.fps.num, req.fps.den],
