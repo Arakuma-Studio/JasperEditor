@@ -114,6 +114,7 @@ export * from './text-animators/index.ts';
 export * from './text-runs.ts';
 export * from './text-style.ts';
 export * from './text-styles/index.ts';
+export * from './text-typography.ts';
 export * from './text-writing.ts';
 export * from './three-d/index.ts';
 export * from './time.ts';

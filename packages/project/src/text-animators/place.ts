@@ -152,6 +152,12 @@ export function cssMatrix3d(m: Mat4): string {
 	return `matrix3d(${v.map((x) => (Math.abs(x) < 1e-12 ? 0 : Number(x.toPrecision(12)))).join(',')})`;
 }
 
+/** CSS `matrix(…)` of a matrix that stays in the plane. */
+export function cssMatrix2d(m: Mat4): string {
+	const v = [m[0]!, m[4]!, m[1]!, m[5]!, m[3]!, m[7]!];
+	return `matrix(${v.map((x) => (Math.abs(x) < 1e-12 ? 0 : Number(x.toPrecision(12)))).join(',')})`;
+}
+
 /** The character's own matrix (pivot at the origin): rotations, skew, scale, anchor. */
 export function charMatrix(x: CharXf): Mat4 {
 	return mul4(

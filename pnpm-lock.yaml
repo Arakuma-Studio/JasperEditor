@@ -134,6 +134,9 @@ importers:
       '@jasper/expressions':
         specifier: workspace:*
         version: link:../../packages/expressions
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../../packages/frame-program
       '@jasper/interchange':
         specifier: workspace:*
         version: link:../../packages/interchange
@@ -146,6 +149,9 @@ importers:
       '@jasper/project':
         specifier: workspace:*
         version: link:../../packages/project
+      '@jasper/raster':
+        specifier: workspace:*
+        version: link:../../packages/raster
       '@modelcontextprotocol/sdk':
         specifier: ^1.31.0
         version: 1.31.0(zod@4.6.5)
@@ -286,6 +292,9 @@ importers:
       '@jasper/project':
         specifier: workspace:*
         version: link:../../packages/project
+      '@jasper/raster':
+        specifier: workspace:*
+        version: link:../../packages/raster
       '@jasper/session':
         specifier: workspace:*
         version: link:../../packages/session
@@ -580,6 +589,22 @@ importers:
       zod:
         specifier: ^4.1.0
         version: 4.6.5
+    devDependencies:
+      '@jasper/testkit':
+        specifier: workspace:*
+        version: link:../testkit
+
+  packages/raster:
+    dependencies:
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../frame-program
+      '@jasper/motion':
+        specifier: workspace:*
+        version: link:../motion
+      '@jasper/project':
+        specifier: workspace:*
+        version: link:../project
     devDependencies:
       '@jasper/testkit':
         specifier: workspace:*
