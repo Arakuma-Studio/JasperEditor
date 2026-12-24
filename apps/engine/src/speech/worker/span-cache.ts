@@ -16,6 +16,8 @@ import { N_FRAMES, type WhisperOptions, type WhisperResult } from './whisper.ts'
 const VERSION = 1;
 /** The file is cut to its newest half beyond this (≈ 15 h of speech). */
 const MAX_BYTES = 16 * 1024 * 1024;
+/** Chunks decoded before their results are written: a run that breaks off goes on from there. */
+const KEEP_EVERY = 64;
 /** Voice this far around a chunk (10 ms frames) takes part in where its words end. */
 const MARGIN_FRAMES = 300;
 
@@ -76,19 +78,17 @@ export class SpanCache {
 			const todo = spans.map((_, i) => i).filter((i) => !results[i]);
 			this.hits += spans.length - todo.length;
 			const frames = (list: readonly Chunk[]) => list.reduce((n, s) => n + s.end - s.start, 0);
-			const known = frames(spans) - frames(todo.map((i) => spans[i]!));
+			let known = frames(spans) - frames(todo.map((i) => spans[i]!));
 			if (known) onDone(known);
-			if (todo.length) {
-				const got = await decode(
-					input,
-					todo.map((i) => spans[i]!),
-					opts,
-					(n) => onDone(known + n),
-				);
-				todo.forEach((i, k) => {
+			for (let at = 0; at < todo.length; at += KEEP_EVERY) {
+				const some = todo.slice(at, at + KEEP_EVERY);
+				const chunks = some.map((i) => spans[i]!);
+				const got = await decode(input, chunks, opts, (n) => onDone(known + n));
+				known += frames(chunks);
+				some.forEach((i, k) => {
 					results[i] = got[k]!;
 				});
-				this.put(todo.map((i, k) => [keys[i]!, moved(got[k]!, -spans[i]!.start * VAD_FRAME)]));
+				this.put(some.map((i, k) => [keys[i]!, moved(got[k]!, -spans[i]!.start * VAD_FRAME)]));
 			}
 			return results as WhisperResult[];
 		};

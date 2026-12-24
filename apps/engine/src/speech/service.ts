@@ -152,6 +152,8 @@ const SCORE_KILL_GRACE_MS = 1000;
 const RESULTS_VERSION = 1;
 
 type SpeechWorker = ChildProcessByStdio<Writable, Readable, Readable>;
+/** Runs on a GPU after one that found no room there, before the CPU does it. */
+const GPU_RETRIES = 3;
 /** A worker waits this long for the next job before it frees the model's memory (the desktop uses the GPU too). */
 const IDLE_WORKER_MS = 60_000;
 
@@ -1119,13 +1121,14 @@ export class SpeechService {
 			needMb,
 		};
 		let run = await this.runWorker<SpeechJobOutput>(host, 'transcribe', spec, scratch, span, env, gpuName);
-		if (!run.out && run.code === GPU_FULL && !ctx.signal.aborted) {
-			// another program took the memory meanwhile: once more with what is free now, in a process that starts empty
-			const left = await this.devicePlan(entry, request, beamSize);
+		// another program took the memory meanwhile: again with what is free now, in a process that starts empty and
+		// goes on after the chunks that are done
+		for (let left = GPU_RETRIES; !run.out && run.code === GPU_FULL && !ctx.signal.aborted; left--) {
 			ctx.log(`The graphics card ran out of memory (${run.error}); running again`);
-			hint = left.hint;
-			if (left.hint) ctx.log(left.hint);
-			if (left.plan.encoder === 'cpu')
+			const next = await this.devicePlan(entry, request, beamSize);
+			hint = next.hint;
+			if (hint) ctx.log(hint);
+			if (next.plan.encoder === 'cpu')
 				fallbacks.push({
 					stage: 'job',
 					part: 'both',
@@ -1133,18 +1136,19 @@ export class SpeechService {
 					to: 'cpu',
 					reason: run.error ?? 'out of memory',
 				});
-			const { gpu: _gpu, batch: _batch, planAgain: _again, ...same } = spec;
+			const { gpu: _gpu, batch: _batch, ...same } = spec;
 			run = await this.runWorker<SpeechJobOutput>(
-				{ ...host, needMb: left.needMb },
+				{ ...host, needMb: next.needMb },
 				'transcribe',
 				{
 					...same,
-					device: { encoder: left.plan.encoder, decoder: left.plan.decoder, calibrate: left.plan.calibrate },
-					...left.weights,
+					device: { encoder: next.plan.encoder, decoder: next.plan.decoder, calibrate: next.plan.calibrate },
+					...next.weights,
+					planAgain: left > 1,
 				},
 				scratch,
 				span,
-				left.env,
+				next.env,
 				gpuName,
 			);
 		}

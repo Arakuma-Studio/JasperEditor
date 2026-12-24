@@ -300,8 +300,8 @@ whisper evaluation (53 configurations; the numbers of spec 16 §0). This section
   job on the GPU) hit `CUDNN failure` mid-job and fell back to the CPU, 249 s instead of ≈ 5 s. *Assumption*: such
   failures under contention are transient (not measured; the retry costs one model load, ≈ 3.5 s for turbo). When
   another program takes the graphics memory before or during a transcription, the run ends (`SPEECH_GPU_FULL`) and the
-  engine plans it once more, in a new process, with what is free then; with too little for the model it runs on the CPU
-  and the result's `hint` says what to do. Every
+  engine plans it again, up to three times, in a new process and with what is free then; it goes on after the last 64
+  chunks that were kept (§16). With too little for the model, or after the third time, it runs on the CPU and the result's `hint` says what to do. Every
   failed GPU attempt is written in full (stack, ≤ 8000 characters) to the worker's stderr, which the job log keeps;
   the fallback reason (`shortReason`, `tools/ort.ts`, ≤ 300 characters) drops ONNX Runtime's source locations and the
   C++ signature it prints before a CUDA status, and keeps the status when it shortens (run 5's reason was 300
