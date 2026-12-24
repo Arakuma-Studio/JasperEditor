@@ -14,7 +14,8 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-pub const VERSION: u32 = 1;
+/// The newest version read. Version 2 adds meshes and draw lists.
+pub const VERSION: u32 = 2;
 /// Flicks per second.
 pub const FLICKS: i64 = 705_600_000;
 
@@ -24,6 +25,8 @@ const MAX_DATA: usize = 1 << 30;
 const MAX_FRAME: usize = 64 << 20;
 const MAX_SIZE: u32 = 16384;
 const MAX_LUT: u32 = 256;
+/// Indices one draw list may draw.
+const MAX_INDICES: u64 = 1 << 27;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Program {
@@ -38,6 +41,8 @@ pub enum Store {
     Rgba8,
     Rgba16f,
     Rgba32f,
+    /// The depth of a draw list without colour.
+    Depth24,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -48,6 +53,7 @@ pub enum UniformType {
     Vec3,
     Vec4,
     Mat3,
+    Mat4,
     Int,
     Bool,
     Ivec2,
@@ -64,6 +70,7 @@ impl UniformType {
             Self::Vec3 | Self::Ivec3 => 3,
             Self::Vec4 | Self::Ivec4 => 4,
             Self::Mat3 => 9,
+            Self::Mat4 => 16,
         }
     }
 }
@@ -94,6 +101,15 @@ pub enum Filter {
     Nearest,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Wrap {
+    #[default]
+    Clamp,
+    RepeatX,
+    Repeat,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Sampler {
     pub name: String,
@@ -104,6 +120,8 @@ pub struct Sampler {
     pub mips: bool,
     #[serde(default)]
     pub layers: u32,
+    #[serde(default)]
+    pub wrap: Wrap,
 }
 
 impl Sampler {
@@ -122,13 +140,44 @@ pub enum Blend {
     Min,
 }
 
+/// A pass that draws meshes into one target.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct List {
+    pub samples: u32,
+    pub depth: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DepthUse {
+    None,
+    Test,
+    Write,
+}
+
+/// How a draw of a list meets the depth buffer.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Drawing {
+    pub depth: DepthUse,
+    #[serde(default)]
+    pub offset: Option<[f32; 2]>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Shape {
-    pub program: usize,
+    /// -1 for a draw list.
+    pub program: i64,
     pub format: Store,
     pub blend: Blend,
     pub samplers: Vec<Sampler>,
     pub uniforms: Vec<Uniform>,
+    /// The pass only copies its first input.
+    #[serde(default)]
+    pub copy: bool,
+    #[serde(default)]
+    pub list: Option<List>,
+    #[serde(default)]
+    pub draw: Option<Drawing>,
     pub label: String,
     #[serde(skip)]
     pub inputs: usize,
@@ -306,6 +355,23 @@ pub struct Data {
     pub transient: bool,
 }
 
+/// `size` floats of a vertex, from `offset`, for the input `location`.
+#[derive(Debug, Clone, Copy, Deserialize)]
+pub struct Attribute {
+    pub location: u32,
+    pub size: u32,
+    pub offset: u32,
+}
+/// Triangles: a block of float32 vertices, `stride` floats each, and a block of `count` uint32 indices.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Mesh {
+    pub vertices: usize,
+    pub stride: u32,
+    pub attributes: Vec<Attribute>,
+    pub indices: usize,
+    pub count: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct Tables {
     pub programs: Vec<Program>,
@@ -314,6 +380,7 @@ pub struct Tables {
     /// A transient block is forgotten after its frame.
     pub data: Vec<Option<Data>>,
     pub bakes: Vec<Bake>,
+    pub meshes: Vec<Mesh>,
     refusals: Vec<Refusal>,
 }
 
@@ -351,8 +418,22 @@ pub struct Pass {
     pub base: Ref,
     pub draw: (u32, u32),
     pub key: u64,
+    /// Of a draw list: those of all its draws, one after another.
     pub inputs: Vec<Ref>,
     /// Uniform words, integers as their bits.
+    pub values: Vec<u32>,
+    pub draws: Vec<Draw>,
+}
+
+/// One draw of a list.
+#[derive(Debug, Clone)]
+pub struct Draw {
+    pub shape: usize,
+    /// `None`: the covering triangle.
+    pub mesh: Option<usize>,
+    pub viewport: [i32; 4],
+    /// Where its inputs begin in those of the pass.
+    pub first: usize,
     pub values: Vec<u32>,
 }
 
@@ -400,6 +481,38 @@ fn reference(r: i32, passes: usize, sources: usize) -> Result<Ref> {
 
 fn size_ok(w: u32, h: u32) -> bool {
     (1..=MAX_SIZE).contains(&w) && (1..=MAX_SIZE).contains(&h)
+}
+
+/// The blocks of a mesh exist, every attribute lies in its vertex and every index names a vertex.
+fn mesh_ok(m: &Mesh, data: &[Option<Data>]) -> bool {
+    let block = |d: usize| data.get(d).and_then(Option::as_ref).map(|d| &d.bytes);
+    let (Some(v), Some(i)) = (block(m.vertices), block(m.indices)) else { return false };
+    let stride = m.stride as usize * 4;
+    if !(1..=64).contains(&m.stride) || v.len() % stride != 0 || i.len() as u64 != u64::from(m.count) * 4 || m.count % 3 != 0 {
+        return false;
+    }
+    let inside = |a: &Attribute| a.location < 16 && (1..=4).contains(&a.size) && a.offset.checked_add(a.size).is_some_and(|e| e <= m.stride);
+    let vertices = (v.len() / stride) as u64;
+    m.attributes.len() <= 16 && m.attributes.iter().all(inside) && i.chunks_exact(4).all(|b| u64::from(u32::from_le_bytes([b[0], b[1], b[2], b[3]])) < vertices)
+}
+
+/// Reads the resources of a pass or a draw of shape `s` in pass `i`; an error without text is the stream's own.
+fn read_inputs(w: &mut Words, s: &Shape, i: usize, sources: &[Use], passes: &[Pass], t: &Tables, to: &mut Vec<Ref>) -> std::result::Result<(), std::result::Result<Error, &'static str>> {
+    for sampler in &s.samplers {
+        for _ in 0..sampler.inputs() {
+            let x = w.i().and_then(|x| reference(x, i, sources.len())).map_err(Ok)?;
+            let volume = matches!(x, Ref::Source(n) if matches!(t.sources[sources[n].source].kind, SourceKind::Lut3d { .. }));
+            if x != Ref::Empty && volume != (sampler.dim == Dim::D3) {
+                return Err(Err("a table and a picture are mixed up"));
+            }
+            let depth = matches!(x, Ref::Pass(p) if t.shapes[passes[p].shape].format == Store::Depth24);
+            if depth && (sampler.dim != Dim::D2 || sampler.filter != Filter::Nearest || sampler.mips) {
+                return Err(Err("a depth buffer is read texel by texel"));
+            }
+            to.push(x);
+        }
+    }
+    Ok(())
 }
 
 /// A picture a producer made.
@@ -469,8 +582,8 @@ impl<R: Read> Reader<R> {
             return Err(bad("no header"));
         }
         let header: Header = serde_json::from_slice(&head).map_err(|e| bad(format!("header: {e}")))?;
-        if header.version != VERSION {
-            return Err(bad(format!("version {} (this build reads {VERSION})", header.version)));
+        if !(1..=VERSION).contains(&header.version) {
+            return Err(bad(format!("version {} (this build reads up to {VERSION})", header.version)));
         }
         if !size_ok(header.width, header.height) || header.fps.num == 0 || header.fps.den == 0 || header.end < header.start {
             return Err(bad("size, frame rate or frames out of range"));
@@ -545,6 +658,7 @@ impl<R: Read> Reader<R> {
             shapes: Vec<Shape>,
             sources: Vec<Source>,
             bakes: Vec<Bake>,
+            meshes: Vec<Mesh>,
             refusals: Vec<Refusal>,
         }
         let f: Fresh = serde_json::from_slice(json).map_err(|e| bad(format!("tables: {e}")))?;
@@ -557,9 +671,27 @@ impl<R: Read> Reader<R> {
             }
         }
         t.bakes.extend(f.bakes);
+        let lists = self.header.version >= 2;
+        for m in f.meshes {
+            if !lists || !mesh_ok(&m, &t.data) {
+                return Err(bad(format!("mesh {} is not valid", t.meshes.len())));
+            }
+            t.meshes.push(m);
+        }
         for mut s in f.shapes {
-            if s.program >= t.programs.len() {
+            if s.list.is_none() && usize::try_from(s.program).ok().is_none_or(|p| p >= t.programs.len()) {
                 return Err(bad(format!("{}: unknown program", s.label)));
+            }
+            let fits = match (s.list, s.draw) {
+                (None, None) => s.format != Store::Depth24,
+                (Some(l), None) => lists && matches!(l.samples, 1 | 2 | 4) && s.samplers.is_empty() && s.uniforms.is_empty() && (s.format != Store::Depth24 || l.samples == 1 && l.depth),
+                // The layers of an array are copied when a pass begins: a draw has none.
+                (None, Some(d)) => lists && d.offset.is_none_or(|o| o.iter().all(|v| v.is_finite())) && s.samplers.iter().all(|x| x.dim != Dim::Array),
+                (Some(_), Some(_)) => false,
+            };
+            let new = |x: &Sampler| x.wrap != Wrap::Clamp;
+            if !fits || !lists && (s.samplers.iter().any(new) || s.uniforms.iter().any(|u| u.kind == UniformType::Mat4)) || s.samplers.iter().any(|x| new(x) && x.dim != Dim::D2) {
+                return Err(bad(format!("{}: a draw list, a format or a sampler that does not exist", s.label)));
             }
             if s.samplers.len() > 32 || s.uniforms.len() > 1024 || s.samplers.iter().any(|x| x.layers > 8) || s.uniforms.iter().any(|u| u.count == 0 || u.count > 4096) {
                 return Err(bad(format!("{}: samplers or uniforms out of range", s.label)));
@@ -572,13 +704,13 @@ impl<R: Read> Reader<R> {
             let block = |d: usize, bytes: u64| t.data.get(d).and_then(Option::as_ref).is_some_and(|d| d.bytes.len() as u64 == bytes);
             let ok = size_ok(s.width, s.height)
                 && match &s.kind {
-                    SourceKind::Video { color, rotation, store, .. } => matches!(rotation, 0 | 90 | 180 | 270) && matches!(color.bit_depth, 8 | 10 | 12 | 14 | 16) && *store != Store::Rgba32f,
+                    SourceKind::Video { color, rotation, store, .. } => matches!(rotation, 0 | 90 | 180 | 270) && matches!(color.bit_depth, 8 | 10 | 12 | 14 | 16) && !matches!(store, Store::Rgba32f | Store::Depth24),
                     SourceKind::Baked { bake, frames, .. } => t.bakes.get(*bake).is_some_and(|b| (b.width, b.height) == (s.width, s.height)) && *frames > 0,
                     SourceKind::Solid { color } => color.iter().all(|c| c.is_finite()),
                     SourceKind::Texels { format, data } => match format {
                         Store::Rgba8 => block(*data, u64::from(s.width) * u64::from(s.height) * 4),
                         Store::Rgba32f => block(*data, u64::from(s.width) * u64::from(s.height) * 16),
-                        Store::Rgba16f => false,
+                        Store::Rgba16f | Store::Depth24 => false,
                     },
                     SourceKind::Lut3d { size, data } => (2..=MAX_LUT).contains(size) && block(*data, u64::from(*size).pow(3) * 12),
                     SourceKind::Image { .. } => true,
@@ -622,7 +754,7 @@ impl<R: Read> Reader<R> {
         let mut passes: Vec<Pass> = Vec::with_capacity(np);
         for i in 0..np {
             let shape = w.u()? as usize;
-            let Some(s) = t.shapes.get(shape) else { return Err(bad(format!("frame {frame}: unknown pass shape"))) };
+            let Some(s) = t.shapes.get(shape).filter(|s| s.draw.is_none()) else { return Err(bad(format!("frame {frame}: unknown pass shape"))) };
             let wrong = |m: &str| bad(format!("frame {frame}, pass {i} ({}): {m}", s.label));
             let (width, height) = (w.u()?, w.u()?);
             let r = [w.i()?, w.i()?, w.i()?, w.i()?];
@@ -649,18 +781,41 @@ impl<R: Read> Reader<R> {
                 return Err(bad("truncated frame"));
             }
             let mut inputs = Vec::with_capacity(s.inputs);
-            for sampler in &s.samplers {
-                for _ in 0..sampler.inputs() {
-                    let x = reference(w.i()?, i, ns)?;
-                    let volume = matches!(x, Ref::Source(n) if matches!(t.sources[sources[n].source].kind, SourceKind::Lut3d { .. }));
-                    if x != Ref::Empty && volume != (sampler.dim == Dim::D3) {
-                        return Err(wrong("a table and a picture are mixed up"));
+            read_inputs(&mut w, s, i, &sources, &passes, t, &mut inputs).map_err(|e| e.unwrap_or_else(|m| wrong(m)))?;
+            let values = (0..s.words).map(|_| w.u()).collect::<Result<Vec<_>>>()?;
+            let mut draws = vec![];
+            if s.list.is_some() {
+                if base != Ref::Empty || [x, y, rw, rh] != [0, 0, width, height] {
+                    return Err(wrong("a draw list has no base and no region"));
+                }
+                let mut left = MAX_INDICES;
+                for _ in 0..w.count(6)? {
+                    let shape = w.u()? as usize;
+                    let Some(d) = t.shapes.get(shape).filter(|d| d.draw.is_some() && d.format == s.format) else { return Err(wrong("a draw of another kind of shape")) };
+                    let mesh = match w.i()? {
+                        -1 => None,
+                        m => Some(m as usize),
+                    };
+                    let indices = match mesh.map(|m| t.meshes.get(m)) {
+                        None => 3,
+                        Some(Some(m)) if t.data[m.vertices].is_some() && t.data[m.indices].is_some() => m.count.into(),
+                        Some(_) => return Err(wrong("a mesh that is not there")),
+                    };
+                    left = left.checked_sub(indices).ok_or_else(|| wrong("more triangles than allowed"))?;
+                    let viewport = [w.i()?, w.i()?, w.i()?, w.i()?];
+                    if viewport.iter().any(|v| v.unsigned_abs() > MAX_SIZE) || viewport[2] < 0 || viewport[3] < 0 {
+                        return Err(wrong("a viewport out of range"));
                     }
-                    inputs.push(x);
+                    if (d.inputs + d.words) * 4 > w.0.len() {
+                        return Err(bad("truncated frame"));
+                    }
+                    let first = inputs.len();
+                    read_inputs(&mut w, d, i, &sources, &passes, t, &mut inputs).map_err(|e| e.unwrap_or_else(|m| wrong(m)))?;
+                    let values = (0..d.words).map(|_| w.u()).collect::<Result<Vec<_>>>()?;
+                    draws.push(Draw { shape, mesh, viewport, first, values });
                 }
             }
-            let values = (0..s.words).map(|_| w.u()).collect::<Result<Vec<_>>>()?;
-            passes.push(Pass { shape, width, height, region: [x, y, rw, rh], base, draw, key, inputs, values });
+            passes.push(Pass { shape, width, height, region: [x, y, rw, rh], base, draw, key, inputs, values, draws });
         }
         if nr > 0 {
             let list = (0..nr).map(|_| t.refusals.get(w.u()? as usize).ok_or_else(|| bad("unknown refusal"))).collect::<Result<Vec<_>>>()?;
@@ -676,6 +831,9 @@ impl<R: Read> Reader<R> {
         }
         // A repeated frame keeps the reference of the frame it repeats, which means nothing here.
         let output = if same { Ref::Empty } else { reference(output, np, ns)? };
+        if matches!(output, Ref::Pass(p) if t.shapes[passes[p].shape].format == Store::Depth24) {
+            return Err(bad(format!("frame {frame} shows a depth buffer")));
+        }
         self.frames += 1;
         self.last = Some(frame);
         Ok(Frame { frame, same, sources, passes, output })

@@ -62,7 +62,8 @@ export class Textures {
 		if (o.target) {
 			fbo = gl.createFramebuffer();
 			gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
-			gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
+			const at = format === gl.DEPTH_COMPONENT24 ? gl.DEPTH_ATTACHMENT : gl.COLOR_ATTACHMENT0;
+			gl.framebufferTexture2D(gl.FRAMEBUFFER, at, gl.TEXTURE_2D, t, 0);
 		}
 		const bytes = Math.round(w * h * this.pixelBytes(format) * (levels > 1 ? 4 / 3 : 1));
 		return { t, w, h, format, levels, fbo, mipped: false, bytes };

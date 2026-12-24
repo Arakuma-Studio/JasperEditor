@@ -37,6 +37,7 @@ const range: FrameRange = {
 			{ kind: 'baked', bake: 0, key: 'k', frames: 2, width: 8, height: 8, opaque: false },
 		],
 		data: [{ bytes: new Uint8Array(96).fill(7) }, { bytes: Uint8Array.of(1, 2, 3, 4, 5, 6, 7, 8), transient: true }],
+		meshes: [],
 		bakes: [{ key: 'k', producer: 'text', clipId: 'c', width: 8, height: 8, rect: [0, 0, 8, 8], scale: 1, frames: null, payload: { a: [1] } }],
 	},
 	frames: [

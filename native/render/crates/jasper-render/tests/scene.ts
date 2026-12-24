@@ -83,7 +83,7 @@ frame([], sourceRef(0), { sources: [use(2)] }); // 7
 frame([], EMPTY); // 8
 frame([pass(7, gray(0.3)), pass(7, gray(0.8), { base: 0, region: [0, 0, 32, S] }), pass(7, gray(0.1), { base: 1 })], 2); // 9
 
-const tables: RangeTables = { programs, shapes, sources, data, bakes: [] };
+const tables: RangeTables = { programs, shapes, sources, data, meshes: [], bakes: [] };
 const writer = new RangeWriter(tables);
 process.stdout.write(
 	writer.head({ version: 1, width: S, height: S, scale: 1, sequence: { id: 's', width: S, height: S }, fps: { num: 25, den: 1 }, start: 0, end: frames.length }),
