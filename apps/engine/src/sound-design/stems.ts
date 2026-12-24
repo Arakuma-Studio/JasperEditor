@@ -230,7 +230,7 @@ export async function renderStems(o: StemsOptions): Promise<StemsResult> {
 	const channels = layout === 'mono' ? 1 : layout === '5.1' ? 6 : 2;
 	const plays = o.stems.flatMap((s, index) => (s.clipIds?.size === 0 ? [] : [index]));
 	const result = { sampleRate: sr, channels, startSample: start, samples: total };
-	if (o.ff.bins.audio && plays.length > 0 && total > 0) {
+	if (o.ff.bins.audio?.binary && plays.length > 0 && total > 0) {
 		let given = false;
 		try {
 			const decoders = await renderNativeStems({

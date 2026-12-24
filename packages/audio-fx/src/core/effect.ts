@@ -6,6 +6,7 @@
 // (tested for every registered effect). Recursive state is flushed to zero below ~1e-30, so tails end in exact
 // silence. Parameter names, ranges and defaults come from the effect's `EffectSpec` (`@jasper/project/audio`).
 import { audioEffectSpec, type EffectSpec, type ParamSpec, type ParamValue } from '@jasper/project/audio';
+import type { Smoothed } from './smooth.ts';
 
 /** A parameter value as stored in documents (numbers, booleans, enum option ids) or a numeric index. */
 export type ParamInput = ParamValue;
@@ -52,7 +53,9 @@ export type AudioKernel =
 			makeup: number;
 	  }
 	/** Output channels from input channels. */
-	| { kind: 'matrix'; rows: number[][] };
+	| { kind: 'matrix'; rows: number[][] }
+	/** One gain, ramped (`Smoothed`) over `ramp` samples to each target from its sample on. */
+	| { kind: 'gain'; value: number; ramp: number; steps: [sample: number, target: number][] };
 
 export interface AudioProcessor {
 	/** Registry id (`jasper.audio.*`). */
@@ -76,6 +79,8 @@ export interface AudioProcessor {
 	meters?(): readonly number[];
 	/** What `process` does while no parameter moves, from a reset state; null or absent = only `process` can say. */
 	kernel?(): AudioKernel | null;
+	/** Of an effect that is one gain for every channel: the smoother `process` multiplies by. */
+	onlyGain?(): Smoothed;
 }
 
 export type ProcessorFactory = (sampleRate: number, channels: number) => AudioProcessor;

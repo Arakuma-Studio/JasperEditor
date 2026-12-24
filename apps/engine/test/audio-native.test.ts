@@ -3,7 +3,7 @@
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FLICKS_PER_SECOND } from '@jasper/project';
+import { type AudioClip, FLICKS_PER_SECOND } from '@jasper/project';
 import { measureLoudness } from '@jasper/testkit/oracle';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -95,6 +95,16 @@ async function busyDoc(): Promise<DocBuilder> {
 		const clipId = place(i % 2 ? 'noise.wav' : 'chirp.mp3', 'A2', i * 24, i, 0.8);
 		const effectId = `jasper.audio.${id}`;
 		b.tx([{ type: 'effect.add', target: { clipId }, effectId, params }]);
+		// a mute that comes and goes
+		if (id === 'mute')
+			b.tx(
+				[true, false, true].map((value, k) => ({
+					type: 'keyframe.add',
+					target: ['effect', (b.doc.sequences[b.seqId]!.clips[clipId] as AudioClip).effects[0]!.id, 'mute'],
+					at: { frames: k * 8 },
+					value,
+				})),
+			);
 	});
 	// A3: other speeds, backwards, six channels, through a submix and a send
 	const fast = place('chirp.mp3', 'A3', 0, 5, 3);
@@ -175,15 +185,15 @@ describe.skipIf(!binary)('native audio engine', () => {
 
 	it('delivers the same loudness-normalised sound, and mixes on after its files were damaged', async () => {
 		const b = await busyDoc();
-		const o: Partial<MixdownOptions> = {
-			normalize: { targetLufs: -14, truePeakDb: -1 },
-			deliver: { codec: 'aac', bitrateKbps: 192, sampleRate: 48_000, channels: 2, bits: 16 } as never,
-		};
-		const js = await render(b, 'js', o);
+		const normalize = { targetLufs: -14, truePeakDb: -1 };
 		const cache = join(dir, 'pcm-2');
+		const js = await render(b, 'js', { normalize });
+		const same = await render(b, 'native', { normalize }, cache);
+		expect(same.normalized!.gainDb).toBeCloseTo(js.normalized!.gainDb, 3);
+		expect(worst(pcm(same.path!), pcm(js.path!))).toBeLessThan(1e-4);
+		const deliver = { codec: 'aac', bitrateKbps: 192, sampleRate: 48_000, channels: 2 };
+		const o = { normalize, deliver };
 		const native = await render(b, 'native', o, cache);
-		expect(native.normalized!.gainDb).toBeCloseTo(js.normalized!.gainDb, 3);
-		expect(worst(pcm(native.path!), pcm(js.path!))).toBeLessThan(1e-4);
 		// (what another program hears in the file is what the delivery says of it)
 		const { decoded, encoded } = native.normalized!.delivery;
 		const heard = measureLoudness(encoded!);
@@ -195,6 +205,27 @@ describe.skipIf(!binary)('native audio engine', () => {
 			if (statSync(join(cache, f)).isFile()) writeFileSync(join(cache, f), 'damaged');
 		const again = await render(b, 'native', o, cache);
 		expect(worst(pcm(again.path!), pcm(native.path!))).toBe(0);
+	}, 240_000);
+
+	it('delivers an edited programme with the gain it had, as the encoded file alone', async () => {
+		const b = await busyDoc();
+		const deliver = { codec: 'aac', bitrateKbps: 192, sampleRate: 48_000, channels: 2 };
+		const o = { normalize: { targetLufs: -24, truePeakDb: -1 }, deliver, encodedOnly: true };
+		const cache = join(dir, 'pcm-3');
+		const before = (await render(b, 'native', o, cache)).normalized!.delivery;
+		const clip = Object.values(b.doc.sequences[b.seqId]!.clips).find((c) => c.start === 100)!;
+		b.tx([{ type: 'audio.setGain', clipIds: [clip.id], mode: 'set', db: -0.3 }]);
+		const after = await render(b, 'native', o, cache);
+		const { delivery } = after.normalized!;
+		expect(delivery).toMatchObject({ passes: 1, encodePasses: 1, truePeakMet: true, cached: false });
+		expect(delivery.params.gainDb).toBe(before.params.gainDb);
+		expect(after.path).toBeNull();
+		expect(Math.abs(measureLoudness(after.encoded!.file).integrated + 24)).toBeLessThan(0.2);
+		// without a delivery target the mix itself is encoded
+		const mixed = await render(b, 'native', { deliver, encodedOnly: true }, cache);
+		expect(mixed.path).toBeNull();
+		const heard = measureLoudness(mixed.encoded!.file).integrated;
+		expect(Math.abs(heard - mixed.encoded!.loudness.integrated)).toBeLessThan(0.11);
 	}, 240_000);
 });
 

@@ -37,24 +37,53 @@ while the document's revision does not.
 - **JavaScript fallback for the whole mix**: no binary, `JASPER_AUDIO=off`, several ranges joined, effects on a strip,
   expressions or roving keyframes on a lane, measurements under 10 s, or any failure of the process.
 - **JavaScript stem for one clip**: generated sounds, effects without an `AudioKernel` (`audio-fx/core/effect.ts`) or
-  with keyframes, and effects on more than 64 M samples. The clip is rendered alone, once, and its file is kept.
+  with keyframes (a `mute` that comes and goes is native: `onlyGain`), and effects on more than 64 M samples. The clip
+  is rendered alone, once, and its file is kept.
 - **Bounded memory.** The mix is computed in blocks of 65 536 samples; at most 500 MB of computed blocks are kept and
   the others are computed again. Decoded audio is in files the process reads by position.
 - **Exact blocks.** The limiter runs blocks side by side from a guessed state and repeats a block whose real start
   state differs, until every block starts from the state the one before it ended in: the output equals one run.
-- **AAC in pieces.** AAC-LC in stereo or mono at up to 48 kHz is encoded in pieces of 375 frames side by side, each
+- **AAC in pieces.** AAC-LC in stereo or mono at up to 48 kHz is encoded in pieces of 188 frames (4 s) side by side, each
   with 24 frames of lead-in and 8 of overlap. Two pieces join only at a frame where both encodes chose the same window
   sequence and shape; else they are encoded again as one. Every decoded block outside a join is bit-identical to its
   piece's own decode, and the error in the join block is not larger than in its neighbours (`joins_are_exact`). Other
   codecs, 5.1 and resampled deliveries go through one ffmpeg.
 - **Untrusted input.** The job is checked before anything runs (`Job::check`): sizes, indices, finite numbers, strip
   order. `hostile_jobs` mutates thousands of jobs; each is refused or renders.
-- **Waveforms stay in ffmpeg and the worker.** A waveform is one ffmpeg run at 8 kHz; reducing 8 000 samples a second to
-  peaks is a negligible part of it, so a native reducer would not make an import faster.
+- **Waveforms stay in ffmpeg and the worker.** 20 minutes of stereo AAC: ffmpeg alone 1.4 s, the whole waveform 2.0 s
+  (best of three, shared 16-core host at load 16). A native reducer could save a part of the last 0.6 s, once per import.
+
+## Decoded audio on disk
+
+`<cache>/audio-pcm/<key>/<k>.f32` (`audio/pcm-files.ts`, `files.rs`): 30 s of interleaved float samples each, named by
+the source's path, size, time, stream and rate, with a footer that tells a file cut short. Both engines read and write
+them; without the binary the JavaScript mixer uses them too.
+
+- Limit 8 GB (`PCM_CACHE_BYTES`, the kind's own default in the cache settings), least recently used first.
+- An import fills them after the waveform (`fillPcm`): at most 1 GB per file, only with 10 GB of disk left, and not once
+  the folder holds twice its limit. The first export then decodes nothing.
+- A clip with effects is kept as rendered, named by what it plays and the numbers of its effects.
+
+## What a render leaves for the next
+
+A render that asks for it (`keep`) leaves `audio-pcm/<programme>/mix.pack` (`pack.rs`): loudness blocks, limiter states,
+AAC pieces and decoded checks, each named by a hash of the samples or settings it comes from. Entries carry a checksum,
+the most recently used stay, 128 MB at most. A render computes only what has no entry.
+
+- **The gain stays after an edit.** The pack notes the gain, ceiling and correction the last delivery chose. A later one
+  tries them first and keeps them when that pass is within ±0.1 LU of the aim and its encode passes the same checks;
+  otherwise the search runs as if there were no note. Without this every edit would move the gain a little and nothing
+  kept would fit. So the gain can differ by that tolerance from a render without a pack.
+- **The encoded file alone** (`encodedOnly`): exports take the checked encode and no longer write the mix as a WAV.
+- An edit that moves later clips (a ripple) moves the samples against the blocks, so everything after it is computed
+  again. 5.1, other codecs and resampled deliveries keep no encoded pieces.
 
 ## Sound Check
 
 `sound-design/check.ts` renders the mix it judges with `renderMixdown`, like the export, and measures each stem on a
 measurement worker (`stem-meters.ts`: curves, clicks, presence, edges, profile and true peak in one read). With the
 binary the stems come from one `jasper-audio` session per worker (`audio/native/stems.ts`), without it from the
-JavaScript mixer. The report is the same either way.
+JavaScript mixer. The report is the same either way. Stems of the same clips are measured once, clicks on a worker of
+their own, and the cues are derived on the main thread while the workers measure. Trial fixes are checked against a
+document verified once at the start (`verifyDocument`), not in full each time, and the samples around an edit are read
+from the decoded files.

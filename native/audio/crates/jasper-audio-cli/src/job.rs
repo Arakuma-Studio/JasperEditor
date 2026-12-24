@@ -254,6 +254,12 @@ pub enum Kernel {
     },
     /// Output channels from input channels.
     Matrix { rows: Vec<Vec<f64>> },
+    /// One gain, ramped over `ramp` samples to each target from its sample on.
+    Gain {
+        value: f64,
+        ramp: u32,
+        steps: Vec<(u64, f64)>,
+    },
 }
 
 fn finite(what: &str, v: &[f64]) -> Result<(), String> {
@@ -396,6 +402,11 @@ impl Kernel {
                 ],
             ),
             Kernel::Matrix { rows } => matrix("effect", rows, channels, channels),
+            Kernel::Gain { value, steps, .. } => {
+                finite("effect", &[*value])?;
+                check(steps.len() <= MAX_ITEMS, || "effect: too many steps".into())?;
+                steps.iter().try_for_each(|s| finite("effect", &[s.1]))
+            }
         }
     }
 }

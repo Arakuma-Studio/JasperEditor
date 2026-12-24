@@ -111,6 +111,7 @@ import {
 	soundTimingOf,
 	trackLabel,
 	variationForFill,
+	verifyDocument,
 } from '@jasper/project';
 import type { AgentService } from '../agent/service.ts';
 import type { DeliveryCodec } from '../audio/deliver.ts';
@@ -152,7 +153,7 @@ import {
 import { exportAudioWorkers } from './measure-pool.ts';
 import { liveDocument, PlanInputError, planSequence } from './plan.ts';
 import { looWarning, missingProfileWarning, referenceFindings, sequencePicture } from './profile.ts';
-import type { StemMeters } from './stem-meters.ts';
+import type { StemMeterRequest, StemMeters } from './stem-meters.ts';
 import { classifyStems, mixLayoutOf, STEM_NAMES, type StemName } from './stems.ts';
 import { voiceServiceFor } from './voice.ts';
 
@@ -991,37 +992,86 @@ export async function checkSequence(
 
 	// ── every stem's curves, clicks and presence, the SFX captures ──────────────────────────────────────────────────
 	const stemMeters: Partial<Record<Stem, StemMeters>> = {};
+	let decoders = 0;
 	const measureStems = async () => {
 		await mixed; // (what the mix decoded is there for every stem)
 		const from = Date.now();
+		// stems of the same clips (a project whose sounds have no types: its bed is its mix) are measured once
+		const groups = new Map<string, Stem[]>();
+		for (const s of STEMS) {
+			if (stemIds[s].size === 0) continue;
+			const key = [...stemIds[s]].sort().join('|');
+			groups.set(key, [...(groups.get(key) ?? []), s]);
+		}
 		await Promise.all(
-			STEMS.filter((s) => stemIds[s].size > 0).map(async (s) => {
-				stemMeters[s] = await workers.measureStem(
-					{
-						sampleRate: sr,
-						channels,
-						start: renderStart,
-						samples: renderEnd - renderStart,
-						source: {
-							kind: 'stem',
-							snapshot: mixSnapshot,
-							media: world.mediaFiles,
-							clipIds: s === 'mix' ? null : [...stemIds[s]],
-							layout,
-						},
-						clicks: CLICK_STEMS.includes(s),
-						presence: s === 'sfx' || s === 'music' || s === 'dialogue',
-						...(s === 'sfx' ? { captures: captures.map((c) => ({ a: c.a, n: c.n })) } : {}),
-						// without normalisation the mix is delivered as it is: its true peak per hop bounds what a gain fix may add
-						// where a sound plays (`planSoundCheckFixes`)
-						...(s === 'mix' && !normalize ? { truePeakHop: hop, delivered } : {}),
+			[...groups.values()].map(async (stems) => {
+				const mix = stems.includes('mix');
+				const request: StemMeterRequest = {
+					sampleRate: sr,
+					channels,
+					start: renderStart,
+					samples: renderEnd - renderStart,
+					source: {
+						kind: 'stem',
+						snapshot: mixSnapshot,
+						media: world.mediaFiles,
+						clipIds: mix ? null : [...stemIds[stems[0]!]],
+						layout,
 					},
-					s === 'mix' ? (f) => progress(0.05 + 0.4 * f, 'Rendering the mix and its stems') : undefined,
-				);
+				};
+				// (finding clicks takes longer than the rest: on a worker of its own when rendering the stem twice costs little)
+				const clicky = CLICK_STEMS.some((s) => stems.includes(s));
+				const apart = clicky && !!env.ff.bins.audio?.binary;
+				const [levels, clicks] = await Promise.all([
+					workers.measureStem(
+						{
+							...request,
+							clicks: clicky && !apart,
+							presence: stems.some((s) => s === 'sfx' || s === 'music' || s === 'dialogue'),
+							...(stems.includes('sfx') ? { captures: captures.map((c) => ({ a: c.a, n: c.n })) } : {}),
+							// without normalisation the mix is delivered as it is: its true peak per hop bounds what a gain fix may
+							// add where a sound plays (`planSoundCheckFixes`)
+							...(mix && !normalize ? { truePeakHop: hop, delivered } : {}),
+						},
+						mix ? (f) => progress(0.05 + 0.4 * f, 'Rendering the mix and its stems') : undefined,
+					),
+					apart ? workers.measureStem({ ...request, clicks: 'only' }) : null,
+				]);
+				decoders += levels.decoders + (clicks?.decoders ?? 0);
+				for (const s of stems) stemMeters[s] = { ...levels, clicks: (clicks ?? levels).clicks };
 			}),
 		);
 		lap('stems', from);
 	};
+	const prepare = async () => {
+		// (every fix is tried on a copy: from a base known to be in order, a transaction only looks at what it changes)
+		dryRun(doc, seq.id, [], env.registries);
+		verifyDocument(doc, { effects: env.registries.effects });
+		// Footage: what the engine already measured of the picture (shot changes, picture motion; never analysed here).
+		let measured: Awaited<ReturnType<EngineCueSources['collect']>> | null = null;
+		try {
+			measured = env.engineCues
+				? await env.engineCues.collect(doc, seq, {
+						sources: ['scene', 'pixel'],
+						range: { start: Math.max(0, range.start - 3), end: range.end + 3 },
+						mode: { kind: 'cached' },
+					})
+				: null;
+		} catch {
+			measured = null;
+		}
+		const derived = deriveCues(doc, seq.id, {
+			density: 'rich',
+			respectDialogue: false,
+			mgTemplates: env.mgTemplates,
+			range: { start: Math.max(0, range.start - 3), end: range.end + 3 },
+			...(measured ? { extraCues: measured.extraCues } : {}),
+		});
+		return { derived, measured };
+	};
+	// (this thread's own work, once the workers have theirs)
+	const prepared = mixed.then(() => new Promise(setImmediate)).then(prepare);
+	prepared.catch(() => undefined); // (reported where it is awaited)
 	const [{ mix: master1, meters: normalized }] = await Promise.all([
 		deliver().finally(mixing),
 		measureStems(),
@@ -1036,7 +1086,6 @@ export async function checkSequence(
 		c.data = stemMeters.sfx?.captures[i] ?? c.data;
 	});
 	const tpHop = stemMeters.mix?.truePeak ?? null;
-	const decoders = STEMS.reduce((n, s) => n + (stemMeters[s]?.decoders ?? 0), 0);
 	const before = master1.normalized?.before ?? master1.loudness;
 	const final = master1.loudness;
 	const finalCurves = normalized?.curves ?? curves.mix;
@@ -2117,26 +2166,7 @@ export async function checkSequence(
 	progress(0.8, 'Checking the cues against the picture');
 	t = Date.now();
 	const inRange = inRangeFrame;
-	// Footage: what the engine already measured of the picture (shot changes, picture motion; never analysed here).
-	let measured: Awaited<ReturnType<EngineCueSources['collect']>> | null = null;
-	try {
-		measured = env.engineCues
-			? await env.engineCues.collect(doc, seq, {
-					sources: ['scene', 'pixel'],
-					range: { start: Math.max(0, range.start - 3), end: range.end + 3 },
-					mode: { kind: 'cached' },
-				})
-			: null;
-	} catch {
-		measured = null;
-	}
-	const derived = deriveCues(doc, seq.id, {
-		density: 'rich',
-		respectDialogue: false,
-		mgTemplates: env.mgTemplates,
-		range: { start: Math.max(0, range.start - 3), end: range.end + 3 },
-		...(measured ? { extraCues: measured.extraCues } : {}),
-	});
+	const { derived, measured } = await prepared;
 	const derivedFrames = derived.cues.map((c) => c.frame);
 	const motionCurves: { start: number; speed: ArrayLike<number> }[] = [
 		...derived.curves,

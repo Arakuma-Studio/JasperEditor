@@ -9,21 +9,29 @@
 //
 // The grid only fits clips that play a file as it is (rate 1, forwards, not re-interpreted) from containers whose
 // timestamps are exact to the sample; the others keep one decoder per clip (`clipDecodeArgs`).
+//
+// Chunks are kept on disk (pcm-files.ts, a folder per source named by its content), so a source is decoded once for
+// every later export, check and analysis; `fillPcm` does it when a file is imported.
 import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { cpus } from 'node:os';
+import { dirname } from 'node:path';
 import type { AudioStream, ClipReader, Rational, RenderAudioClip } from '@jasper/project';
 import { FLICKS_PER_SECOND, flicksPerFrame, frameToSample } from '@jasper/project';
 import { fingerprintFile } from '../media/fingerprint.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
+import { freeDiskBytes } from '../tools/fs.ts';
 import { ToolError } from '../tools/process.ts';
-import { needsSampleExactDecode, resamplerArgs } from './decode.ts';
+import { hasSoxr, needsSampleExactDecode, resamplerArgs } from './decode.ts';
+import { PCM_CACHE_BYTES, pcmBytes, pcmPath, pcmReady, readPcm, writePcm } from './pcm-files.ts';
 
 /** Samples of a chunk = this × the rate. */
 export const CHUNK_SECONDS = 30;
 /** Samples of the next chunk stored at the end of each one. */
 export const CHUNK_GUARD = 256;
 const PRE_ROLL_SECONDS = 1;
+/** The rate files are decoded at when they are imported: the Mix rate of new sequences. */
+const FILL_RATE = 48_000;
 /** Decoded audio kept in memory by one process. */
 const MEMORY_BYTES = 256 * 1024 * 1024;
 /** A chunk's decoder that takes longer than this is stuck (it decodes about 31 s of audio). */
@@ -86,6 +94,21 @@ export function stampOf(path: string): string | null {
 	}
 }
 
+/** A stream as a shared source, or null: channel counts and containers the grid does not fit, an unreadable file. */
+export function pcmSource(
+	media: { path: string; container?: string },
+	stream: AudioStream,
+	sampleRate: number,
+	soxr: boolean,
+): PcmSource | null {
+	const channels = stream.channels;
+	if (channels !== 1 && channels !== 2 && channels !== 6) return null;
+	if (!media.container?.split(',').some((c) => EXACT_CONTAINERS.has(c))) return null;
+	if (needsSampleExactDecode(media, stream)) return null;
+	const stamp = stampOf(media.path);
+	return stamp ? { path: media.path, stamp, stream: stream.index, channels, sampleRate, soxr } : null;
+}
+
 /**
  * Where a clip's span `[at.offset, at.offset + at.length)` lies in its source's grid, or null when the clip needs a
  * decoder of its own (speed, reversed, interpreted footage, containers without exact timestamps).
@@ -98,19 +121,15 @@ export function pcmSpan(
 	at: { offset: number; length: number; sampleRate: number },
 	soxr: boolean,
 ): PcmSpan | null {
-	const n = stream.channels;
-	if (n !== 1 && n !== 2 && n !== 6) return null;
 	if (clip.speed.reverse || Math.abs(clip.speed.rate - 1) > 1e-9 || clip.mediaTime) return null;
-	if (!media.container?.split(',').some((c) => EXACT_CONTAINERS.has(c))) return null;
-	if (needsSampleExactDecode(media, stream)) return null;
+	const source = pcmSource(media, stream, at.sampleRate, soxr);
+	if (!source) return null;
+	const n = source.channels;
 	const own = clip.channels.map;
 	if (own.length > 0) {
 		if (own.length !== 1 && own.length !== 2 && own.length !== 6) return null;
 		if (own.some((c) => !Number.isInteger(c) || c < 0 || c >= n)) return null;
 	}
-	const stamp = stampOf(media.path);
-	// (an unreadable file: its own decoder says what is wrong)
-	if (!stamp) return null;
 	const mute = clip.channels.mute ?? [];
 	const map = own.length > 0 ? own.map((c, i) => (mute.includes(i) ? -1 : c)) : [...Array(n).keys()];
 	const sr = at.sampleRate;
@@ -118,7 +137,7 @@ export function pcmSpan(
 	const local = first / ((sr * fps.den) / fps.num) - clip.start;
 	const content = clip.sourceIn + local * flicksPerFrame(fps);
 	return {
-		source: { path: media.path, stamp, stream: stream.index, channels: n, sampleRate: sr, soxr },
+		source,
 		from: Math.round((content / FLICKS_PER_SECOND) * sr),
 		length: at.length,
 		map,
@@ -176,6 +195,92 @@ async function slot<T>(run: () => Promise<T>): Promise<T> {
 		if (next) next();
 		else decoding--;
 	}
+}
+
+/** The file of a chunk, decoded into it when it is not there; null: decoded audio is not kept, or cannot be. */
+async function chunkFile(ff: Ffmpeg, s: PcmSource, k: number, signal?: AbortSignal): Promise<string | null> {
+	const dir = ff.bins.audio?.cacheDir;
+	if (!dir) return null;
+	try {
+		const path = pcmPath(dir, await sourceKey(s), k);
+		if (await pcmReady(path)) return path;
+		const timeout = AbortSignal.timeout(CHUNK_TIMEOUT_MS);
+		const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+		await writePcm(path, s.channels, null, (tmp) => ff.run(chunkArgs(s, k, tmp), { signal: stop }));
+		return path;
+	} catch {
+		// (a full disk; a file that does not decode says so when it is decoded into memory)
+		return null;
+	}
+}
+
+/** Chunk `k` of a source, through its file. */
+async function readChunk(ff: Ffmpeg, s: PcmSource, k: number, signal: AbortSignal): Promise<Float32Array> {
+	if (signal.aborted) throw new ToolError('JOB_CANCELLED', 'Cancelled');
+	const file = await chunkFile(ff, s, k, signal);
+	const kept = file && (await readPcm(file, s.channels));
+	return kept || decodeChunk(ff, s, k, signal);
+}
+
+/** Decoded audio written when a file is imported, at most (about 45 minutes of stereo). */
+const FILL_BYTES = 1024 ** 3;
+/** Free disk space an import leaves alone. */
+const FREE_BYTES = 10 * 1024 ** 3;
+
+/** Decodes the audio of a file into its chunks ahead of the first export, as far as there is room for it. */
+export async function fillPcm(
+	ff: Ffmpeg,
+	media: { path: string; container?: string },
+	streams: readonly AudioStream[],
+	seconds: number,
+	signal: AbortSignal,
+): Promise<void> {
+	const dir = ff.bins.audio?.cacheDir;
+	if (!dir || !(seconds > 0)) return;
+	const free = await freeDiskBytes(dirname(dir));
+	if (free !== null && free < FREE_BYTES) return;
+	const count = Math.ceil(seconds / CHUNK_SECONDS);
+	const soxr = await hasSoxr(ff);
+	// (the cache removes what is over its limit a while after an import: many at once stop at twice the limit)
+	let left = Math.min(FILL_BYTES, 2 * PCM_CACHE_BYTES - (await pcmBytes(dir)));
+	for (const stream of streams) {
+		const s = pcmSource(media, stream, FILL_RATE, soxr);
+		if (!s) continue;
+		left -= seconds * s.sampleRate * s.channels * 4;
+		if (left < 0) return;
+		for (let k = 0; k < count && !signal.aborted; k++) await chunkFile(ff, s, k, signal);
+	}
+}
+
+/**
+ * Samples `[from, from + n)` of a mono or stereo source as one channel, as ffmpeg folds it (`-ac 1`: 0.707 of each), or
+ * fewer where the source ends; silence before it starts. For short looks at many places: only these samples are read.
+ */
+export async function readMono(
+	ff: Ffmpeg,
+	s: PcmSource,
+	from: number,
+	n: number,
+	signal?: AbortSignal,
+): Promise<Float32Array> {
+	const out = new Float32Array(n);
+	const per = CHUNK_SECONDS * s.sampleRate;
+	let i = Math.min(n, Math.max(0, -from));
+	while (i < n) {
+		const k = Math.floor((from + i) / per);
+		const at = from + i - k * per;
+		const run = Math.min(n - i, per - at);
+		const file = await chunkFile(ff, s, k, signal);
+		const part =
+			(file && (await readPcm(file, s.channels, at, run))) ||
+			(await loadChunk(ff, s, k, signal)).subarray(at * s.channels, (at + run) * s.channels);
+		if (s.channels === 1) out.set(part, i);
+		else
+			for (let j = 0; j + 1 < part.length; j += 2) out[i + j / 2] = (part[j]! + part[j + 1]!) * Math.SQRT1_2;
+		i += Math.floor(part.length / s.channels);
+		if (part.length < run * s.channels) break;
+	}
+	return out.subarray(0, i);
 }
 
 async function decodeChunk(ff: Ffmpeg, s: PcmSource, k: number, signal: AbortSignal): Promise<Float32Array> {
@@ -238,7 +343,7 @@ async function loadChunk(ff: Ffmpeg, s: PcmSource, k: number, signal?: AbortSign
 	} else {
 		const stop = new AbortController();
 		const own: Entry = {
-			data: slot(() => decodeChunk(ff, s, k, stop.signal)),
+			data: slot(() => readChunk(ff, s, k, stop.signal)),
 			ready: null,
 			bytes: 0,
 			waiting: 0,

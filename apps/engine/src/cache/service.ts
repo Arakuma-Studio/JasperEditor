@@ -82,6 +82,8 @@ const RENDER_JOB_KINDS = new Set([
 	'mg-prerender',
 	'layer-bake',
 	'process',
+	// (an import also decodes the audio)
+	'peaks',
 ]);
 
 type CacheMode = 'auto' | 'unused' | 'all';
@@ -742,6 +744,7 @@ export class CacheService {
 				referencedBytes: sum((c) => c.inUse === null && c.projects.size > 0),
 				unusedBytes: sum((c) => c.inUse === null && c.projects.size === 0),
 				maxBytes: this.kindBudget(d.kind, settings),
+				defaultMaxBytes: d.defaultMaxBytes ?? null,
 				maxAgeDays: this.maxAgeDays(d.kind, settings),
 				defaultMaxAgeDays: d.defaultMaxAgeDays !== undefined ? d.defaultMaxAgeDays : settings.maxAgeDays,
 				oldestAccess: Number.isFinite(oldest) && oldest > 0 ? new Date(oldest).toISOString() : null,

@@ -81,6 +81,8 @@ export type MixdownOptions = {
 	deliver?: DeliveryCodec | null;
 	/** Encodes of the decoded check run at once (`deliver.ts`; the job's CPU slots, default 3). */
 	parallel?: number;
+	/** With `deliver`: the caller only needs the encoded audio; when the result has `encoded` it may have no `path`. */
+	encodedOnly?: boolean;
 	scratchDir: string;
 	signal?: AbortSignal;
 	onSpawn?(child: import('node:child_process').ChildProcess): void;
@@ -162,11 +164,16 @@ export type MixPass1 = {
 	truePeakAt: number | null;
 };
 
+/** The delivered audio encoded with the deliverable's codec, to be muxed by stream copy, and its loudness decoded. */
+export type EncodedMix = { file: string; codec: DeliveryCodec; loudness: LoudnessSummary };
+
 export type MixdownResult = {
 	/** The engine that rendered it, and why not (only) the native one. */
 	engine: NativeUse;
-	/** The WAV file (absent with `measureOnly`). */
+	/** The WAV file (absent with `measureOnly`, and with `encodedOnly` where `encoded` replaces it). */
 	path: string | null;
+	/** `deliver`: the delivered audio as encoded and checked (absent: the mux encodes the WAV). */
+	encoded?: EncodedMix;
 	sampleRate: number;
 	channels: number;
 	samples: number;
@@ -450,9 +457,12 @@ export async function renderMixdown(o: MixdownOptions): Promise<MixdownResult> {
 				o.onBlock?.(block, n);
 			});
 		if (!o.measureOnly && !o.normalize) {
+			const mixed = await deliver(o, native.pass1, native.use);
+			const encoded = o.deliver && o.encodedOnly ? await native.encode(o.deliver, o.scratchDir) : null;
+			if (encoded) return { ...mixed, encoded };
 			const path = join(o.scratchDir, 'mix.wav');
 			await native.write(path);
-			return { ...(await deliver(o, native.pass1, native.use)), path };
+			return { ...mixed, path };
 		}
 		return await deliver(o, native.pass1, native.use, native);
 	} catch (e) {
@@ -579,7 +589,7 @@ async function deliver(
 			soxr: await hasSoxr(o.ff),
 			scratchDir: o.scratchDir,
 			...(out ? { write, outPath: out } : {}),
-			...(native ? { engine: native.engine } : {}),
+			...(native ? { engine: native.engine, encodedOnly: o.encodedOnly } : {}),
 			contentHash: p1.contentHash ?? undefined,
 			...(o.parallel && out ? { parallel: o.parallel } : {}),
 			...(runner ? { runner } : {}),
@@ -594,9 +604,13 @@ async function deliver(
 	} finally {
 		if (pass1) await rm(pass1, { force: true });
 	}
+	const { encoded, decoded } = outcome;
 	return {
 		...base,
-		path: out,
+		path: outcome.written || !native ? out : null,
+		...(encoded && decoded && o.deliver
+			? { encoded: { file: encoded, codec: o.deliver, loudness: decoded } }
+			: {}),
 		loudness: outcome.pcm,
 		normalized: {
 			before,

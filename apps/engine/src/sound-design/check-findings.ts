@@ -64,6 +64,8 @@ import {
 	type Transition,
 	transitionSpan,
 } from '@jasper/project';
+import { hasSoxr } from '../audio/decode.ts';
+import { pcmSource, readMono } from '../audio/source-pcm.ts';
 import { JobError } from '../jobs/types.ts';
 import { readPlanar } from '../sounds/decode.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
@@ -415,6 +417,18 @@ async function decodeSpan(
 	const rate = clip.speed?.rate || 1;
 	const decodeRate = Math.max(1000, Math.round(ctx.sr / rate));
 	const signal = ctx.signal ?? new AbortController().signal;
+	if (rate === 1) {
+		// the samples the mix itself played, when it shares them (hundreds of edges: no decoder each)
+		const shared = pcmSource(src, stream, ctx.sr, await hasSoxr(ctx.ff));
+		if (shared && shared.channels <= 2)
+			try {
+				const n = Math.round(fileDur * ctx.sr);
+				return await readMono(ctx.ff, shared, Math.round(Math.max(0, fileStart) * ctx.sr), n, signal);
+			} catch {
+				if (signal.aborted) throw new JobError('CANCELLED', 'Cancelled', false);
+				return null;
+			}
+	}
 	let child: ChildProcess;
 	try {
 		child = ctx.ff.spawnRaw(

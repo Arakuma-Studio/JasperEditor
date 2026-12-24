@@ -2,16 +2,17 @@
 //! last solved delivery. Every entry is named by a hash of all it was made from, so an entry is never out of date, only
 //! unused; every entry carries a checksum, so a damaged file loses entries, never gives wrong ones.
 use crate::files::replace;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 const MAGIC: &[u8; 8] = b"JAPACK1\n";
-/// Entries of earlier runs stay while the file is under this size.
-const KEEP_BYTES: usize = 64 << 20;
+/// Largest file: the entries used last stay (an hour of AAC at 256 kb/s and its measurements fit).
+const KEEP_BYTES: usize = 128 << 20;
 /// A file over this size is not read (nothing writes one).
 const MAX_BYTES: u64 = 1 << 30;
+const HEAD: usize = 28;
 
 /// A 128-bit hash of `parts`: two SipHash runs told apart by their first word.
 pub fn hash(parts: impl Hash) -> u128 {
@@ -24,15 +25,71 @@ pub fn hash(parts: impl Hash) -> u128 {
     half(0x6a61_7370) << 64 | half(0x6175_6469)
 }
 
+fn sum(key: u128, b: &[u8]) -> u64 {
+    hash((key, b)) as u64
+}
+
+/// An entry of the file: its bytes there and their checksum, compared when the entry is first asked for.
+struct Kept {
+    at: std::ops::Range<usize>,
+    check: u64,
+}
+
 #[derive(Default)]
 struct Entries {
-    all: HashMap<u128, Arc<Vec<u8>>>,
-    /// Order in which the entries were first used by this run.
-    used: Vec<u128>,
-    seen: HashSet<u128>,
-    /// Entries of the file, in its order.
-    old: Vec<u128>,
+    file: Vec<u8>,
+    kept: HashMap<u128, Kept>,
+    live: HashMap<u128, Arc<Vec<u8>>>,
+    /// When this run last used an entry.
+    used: HashMap<u128, u64>,
+    clock: u64,
     changed: bool,
+}
+
+impl Entries {
+    fn touch(&mut self, key: u128) {
+        self.clock += 1;
+        self.used.insert(key, self.clock);
+    }
+
+    fn get(&mut self, key: u128) -> Option<Arc<Vec<u8>>> {
+        if !self.live.contains_key(&key) {
+            let k = self.kept.remove(&key)?;
+            let b = self.file.get(k.at)?;
+            if sum(key, b) != k.check {
+                return None;
+            }
+            self.live.insert(key, Arc::new(b.to_vec()));
+        }
+        self.touch(key);
+        self.live.get(&key).cloned()
+    }
+}
+
+/// The entries of a file, up to the first whose header does not fit the file.
+fn parse(file: Vec<u8>) -> Entries {
+    let mut kept = HashMap::new();
+    let mut at = MAGIC.len();
+    if file.starts_with(MAGIC) {
+        while let Some(h) = file.get(at..at + HEAD) {
+            let word = |r: std::ops::Range<usize>| {
+                h[r].iter().rev().fold(0u128, |v, b| v << 8 | *b as u128)
+            };
+            let from = at + HEAD;
+            let to = from + word(24..28) as usize;
+            if to > file.len() {
+                break;
+            }
+            let (at_, check) = (from..to, word(16..24) as u64);
+            kept.insert(word(0..16), Kept { at: at_, check });
+            at = to;
+        }
+    }
+    Entries {
+        file,
+        kept,
+        ..Entries::default()
+    }
 }
 
 #[derive(Default)]
@@ -41,38 +98,16 @@ pub struct Pack {
     entries: Mutex<Entries>,
 }
 
-fn sum(key: u128, b: &[u8]) -> u64 {
-    hash((key, b)) as u64
-}
-
-fn parse(b: &[u8]) -> Option<Entries> {
-    let mut e = Entries::default();
-    let mut rest = b.strip_prefix(MAGIC)?;
-    while let Some((head, after)) = rest.split_at_checked(28) {
-        let key = u128::from_le_bytes(head[..16].try_into().ok()?);
-        let check = u64::from_le_bytes(head[16..24].try_into().ok()?);
-        let len = u32::from_le_bytes(head[24..].try_into().ok()?) as usize;
-        let Some((data, next)) = after.split_at_checked(len) else {
-            break;
-        };
-        if sum(key, data) != check {
-            break;
-        }
-        if e.all.insert(key, Arc::new(data.to_vec())).is_none() {
-            e.old.push(key);
-        }
-        rest = next;
-    }
-    Some(e)
-}
-
 impl Pack {
     pub fn open(path: Option<String>) -> Pack {
         let read = |p: &String| {
-            let small = std::fs::metadata(p).is_ok_and(|m| m.len() <= MAX_BYTES);
+            let f = std::fs::File::open(p).ok()?;
+            // (used now: the cache removes the oldest first)
+            f.set_modified(std::time::SystemTime::now()).ok();
+            let small = f.metadata().is_ok_and(|m| m.len() <= MAX_BYTES);
             small.then(|| std::fs::read(p).ok()).flatten()
         };
-        let entries = path.as_ref().and_then(read).and_then(|b| parse(&b));
+        let entries = path.as_ref().and_then(read).map(parse);
         Pack {
             path,
             entries: Mutex::new(entries.unwrap_or_default()),
@@ -84,51 +119,44 @@ impl Pack {
     }
 
     pub fn get(&self, key: u128) -> Option<Arc<Vec<u8>>> {
-        let mut e = self.lock();
-        let v = e.all.get(&key).cloned()?;
-        if e.seen.insert(key) {
-            e.used.push(key);
-        }
-        Some(v)
+        self.lock().get(key)
     }
 
     pub fn put(&self, key: u128, v: Vec<u8>) {
         let mut e = self.lock();
-        e.all.insert(key, Arc::new(v));
-        if e.seen.insert(key) {
-            e.used.push(key);
-        }
+        e.live.insert(key, Arc::new(v));
+        e.touch(key);
         e.changed = true;
     }
 
-    /// Writes the file when this run added something: what it used, then what earlier runs left.
+    /// Writes the file when this run added something: what it used, the last first, then what earlier runs left.
     pub fn save(&self) -> Result<(), String> {
         let mut e = self.lock();
         let Some(path) = self.path.as_ref().filter(|_| e.changed) else {
             return Ok(());
         };
-        let used: usize = e
-            .used
-            .iter()
-            .filter_map(|k| e.all.get(k))
-            .map(|v| v.len())
-            .sum();
-        let mut room = KEEP_BYTES.saturating_sub(used);
-        let old = e.old.iter().filter(|k| !e.seen.contains(k)).filter(|k| {
-            let n = e.all.get(k).map_or(0, |v| v.len());
-            let fits = n <= room;
-            room = if fits { room - n } else { 0 };
-            fits
-        });
-        let keys: Vec<u128> = e.used.iter().chain(old).copied().collect();
+        let mut used: Vec<(&u128, &u64)> = e.used.iter().collect();
+        used.sort_by_key(|(_, at)| std::cmp::Reverse(**at));
+        let mut old: Vec<(&u128, &Kept)> = e.kept.iter().collect();
+        old.sort_by_key(|(_, k)| k.at.start);
+        let live = used
+            .into_iter()
+            .filter_map(|(k, _)| e.live.get(k).map(|v| (*k, &v[..], sum(*k, v))));
+        let old = old
+            .into_iter()
+            .filter_map(|(k, v)| Some((*k, e.file.get(v.at.clone())?, v.check)));
+        let mut room = KEEP_BYTES;
         replace(path, |w| {
             w.write_all(MAGIC).map_err(|e| e.to_string())?;
-            for (k, v) in keys.iter().filter_map(|k| Some((k, e.all.get(k)?))) {
-                let Ok(len) = u32::try_from(v.len()) else {
-                    continue;
+            for (k, v, check) in live.chain(old) {
+                let (Ok(len), Some(left)) =
+                    (u32::try_from(v.len()), room.checked_sub(HEAD + v.len()))
+                else {
+                    break;
                 };
+                room = left;
                 w.write_all(&k.to_le_bytes())
-                    .and_then(|_| w.write_all(&sum(*k, v).to_le_bytes()))
+                    .and_then(|_| w.write_all(&check.to_le_bytes()))
                     .and_then(|_| w.write_all(&len.to_le_bytes()))
                     .and_then(|_| w.write_all(v))
                     .map_err(|e| e.to_string())?;
@@ -167,13 +195,16 @@ mod tests {
         p.save().unwrap();
         let good = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(parse(&good).unwrap().all.len(), 20);
+        assert_eq!(parse(good.clone()).kept.len(), 20);
         for i in 0..good.len() {
             let mut bad = good.clone();
             bad[i] ^= 0x5a;
-            for b in [&bad[..], &good[..i]] {
-                for (k, v) in parse(b).into_iter().flat_map(|e| e.all) {
-                    assert_eq!(*v, vec![k as u8; 10 + k as usize]);
+            for b in [bad, good[..i].to_vec()] {
+                let mut e = parse(b);
+                for k in e.kept.keys().copied().collect::<Vec<_>>() {
+                    if let Some(v) = e.get(k) {
+                        assert_eq!(*v, vec![k as u8; 10 + k as usize]);
+                    }
                 }
             }
         }

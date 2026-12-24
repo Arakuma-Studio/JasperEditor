@@ -135,7 +135,7 @@ export async function createCoreServices(
 	opts.log?.(`[audio] ${audio.path ?? `the JavaScript engine (${audio.reason})`}`);
 	const ffmpeg = new Ffmpeg({
 		...bins,
-		audio: audio.path ? { binary: audio.path, cacheDir: join(paths.cacheDir, 'audio-pcm') } : null,
+		audio: { binary: audio.path, cacheDir: join(paths.cacheDir, 'audio-pcm') },
 	});
 	const check = await selfCheck(bins);
 	const encoders = await EncoderService.create({

@@ -29,7 +29,7 @@ export type NativeStemsOptions = Pick<MixdownOptions, 'ff' | 'snapshot' | 'media
 /** Renders the stems; returns the decoders started. */
 export async function renderNativeStems(o: NativeStemsOptions): Promise<number> {
 	const audio = o.ff.bins.audio;
-	if (!audio) throw new Error('jasper-audio is not installed');
+	if (!audio?.binary) throw new Error('jasper-audio is not installed');
 	const all = o.stems.includes(null);
 	const some = new Set(o.stems.flatMap((s) => [...(s ?? [])]));
 	const { job, stems, clips, channels } = await nativeJob({

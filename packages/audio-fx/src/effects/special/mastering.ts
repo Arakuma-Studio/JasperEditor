@@ -288,6 +288,9 @@ export class Mute extends EffectBase {
 	reset(): void {
 		this.g.snap();
 	}
+	onlyGain(): Smoothed {
+		return this.g;
+	}
 	kernel(): AudioKernel {
 		const n = this.channels;
 		const g = this.g.value();
