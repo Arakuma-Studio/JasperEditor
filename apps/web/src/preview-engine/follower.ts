@@ -21,6 +21,10 @@ export class EngineFollower implements PictureFollower {
 		else engine?.seek(this.frame);
 	}
 
+	draws(frame: number): boolean {
+		return !!this.engine && !this.engine.refusedAt(frame);
+	}
+
 	private still(): void {
 		if (this.rest) clearTimeout(this.rest);
 		this.rest = null;

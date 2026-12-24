@@ -67,6 +67,7 @@ export class PreviewEngine {
 	private readonly listeners = new Set<() => void>();
 	private readonly reads = new Map<number, (r: ReadReply) => void>();
 	private readonly shownListeners = new Set<(frame: number, exact: boolean) => void>();
+	private readonly lateListeners = new Set<(frames: number) => void>();
 	private readonly views = new Map<number, { want: ViewRequest; told(r: ViewReply): void }>();
 	private nextRead = 1;
 	private pings = 0;
@@ -98,6 +99,12 @@ export class PreviewEngine {
 	onShown(l: (frame: number, exact: boolean) => void): () => void {
 		this.shownListeners.add(l);
 		return () => this.shownListeners.delete(l);
+	}
+
+	/** Told now and then how many more frames that were due while playing did not come on screen. */
+	onLate(l: (frames: number) => void): () => void {
+		this.lateListeners.add(l);
+		return () => this.lateListeners.delete(l);
 	}
 
 	private set(s: Partial<PreviewState>): void {
@@ -164,9 +171,13 @@ export class PreviewEngine {
 			case 'waiting':
 				this.set({ waiting: m.waiting });
 				break;
-			case 'stats':
+			case 'stats': {
+				// (the count starts again with every playback)
+				const before = this.stats && this.stats.late <= m.stats.late ? this.stats.late : 0;
 				this.stats = m.stats;
+				if (m.stats.late > before) for (const l of this.lateListeners) l(m.stats.late - before);
 				break;
+			}
 			case 'read':
 				this.reads.get(m.id)?.(m.reply);
 				this.reads.delete(m.id);

@@ -121,6 +121,7 @@ Platforms: web app (browser), installable PWA (desktop + mobile), Electron deskt
 | D-55 | **Advanced 3D has an 8-bit path and a floating-point path, chosen by the document (spec 19 §9).** A sequence with no physical surface, model, tone mapping, exposure, glint, supersampling, preset or HDR environment draws exactly as before and needs no extension. Anything else draws in scene-linear light on a multisampled `RGBA16F` target and refuses with `THREE_D_NEEDS_FLOAT` where that is unavailable. One predicate (`advancedNeedsFloat`) serves the renderer, the plan and the job. The backdrop never enters the scene: it is composited under the tone mapped result, so a tone curve cannot change footage. Solids are built from the traced picture, not from text, so anything a layer draws extrudes; three.js stays out. |
 | D-56 | **A finished frame is a list of GPU passes planned without a GPU (`@jasper/frame-program`).** `prepareRange(snapshot, …)` turns a range of a render snapshot into append-only tables (programs, pass shapes, sources, data) and one small record per frame; `src/contract.ts` is the versioned contract and `src/transport.ts` its byte form. Executors run the same GLSL ES 3.00: WebGL2 in a browser, native OpenGL ES 3 for exports. What a program cannot express is refused with the clip and the feature, never approximated. The browser-free planners and shaders of `packages/compositions` live in the package, so both renderers read one implementation. | One picture for preview and export by construction, planning that parallelizes over frames, and no browser in the export of what it covers. See `docs/wp-notes/frame-program.md`. |
 | D-57 | **The first export path is a GPU renderer process (`gpu`).** `auto` exports, stills and previews are planned as frame programs on worker threads and drawn by one long-lived `jasper-render` (NVDEC, OpenGL, NVENC), chunk by chunk into the segment cache. A piece it cannot draw is named and drawn on the path chosen without it, into the same file; idle time renders the chunks an edit changed. | The FFmpeg composite ran most effects through a browser and copied every frame through memory several times. Contract, refusals and tests: [wp-notes/gpu-render.md](wp-notes/gpu-render.md). |
+| D-58 | **The monitors draw frame programs in a worker (`@jasper/preview`).** Decoded frames (WebCodecs), pictures of texts and shapes and captured web compositions become the export's passes in WebGL2, on an OffscreenCanvas over the Remotion Player. The Player keeps the clock and the sound and draws the stretches the engine refuses, each with its reason on screen. Hardware-made scrubbing copies stand in until the original's picture is decoded. | The Player mounted a `<video>` and a canvas per clip on the page's thread and could not hold the frame rate or answer a seek; the page's own work no longer delays a picture. See `docs/wp-notes/preview-engine.md`. |
 
 ### 2.2 Pinned toolchain (M1)
 
@@ -250,6 +251,7 @@ mg-templates   → zod, project (types)
 expressions    → project, quickjs-emscripten (WebAssembly), acorn   (no DOM, no Node, no UI, no Remotion; expressions)
 frame-program  → project                         (snapshot + frame → GPU passes; pure: no DOM, no Node, no GL objects)
 raster         → project, frame-program, motion (values only)   (clip → the pictures jasper-raster draws; pure: no DOM, no Node, no React)
+preview        → api, expressions, frame-program, project, raster; mediabunny   (frame programs on screen: worker, WebGL2, WebCodecs; browser only, no UI, no Remotion)
 interchange    → project                         (FCP7 XML, FCPXML, OTIO, EDL, AAF, OMF, ALE; pure: no DOM, no Node, no fs)
 api            → zod, project
 engine-client  → api                             (fetch + ReadableStream; runs in browser and Node 20)
@@ -258,7 +260,7 @@ ui             → react, radix-ui, lucide-react, @fontsource; project (labels, 
 motion         → animejs, remotion, project, mg-templates; react as peer   (only compositions and raster import it)
 compositions   → remotion, @remotion/*, project, frame-program, mg-templates, motion, audio-dsp, audio-fx, expressions   (NO session, ui, engine-client, tailwind)
 config         → node built-ins
-web            → api, audio-dsp, audio-fx, compositions, engine-client, expressions, mg-templates, project, raster, session, ui (NOT config, motion, apps/*;
+web            → api, audio-dsp, audio-fx, compositions, engine-client, expressions, mg-templates, preview, project, raster, session, ui (NOT config, motion, apps/*;
                  no Node built-ins except the `node` script src/pwa/generate-icons.mjs; interchange may be used, today only by tests)
 engine         → project, api, audio-dsp, audio-fx, config, expressions, frame-program, interchange, mg-templates, raster, compositions (bundled via @remotion/bundler), mcp (serves /mcp,
                  D-18), fastify…; tests also use engine-client and session

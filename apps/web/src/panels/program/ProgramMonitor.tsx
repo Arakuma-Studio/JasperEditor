@@ -382,6 +382,7 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 			}),
 		[transport, follower],
 	);
+	useEffect(() => picture.engine?.onLate((n) => driver.pictureDropped(n)), [picture.engine, driver]);
 	// A latency added while playing (an insert, normalisation) restarts playback primed, so the Mix is not late by it
 	// until the stop; a primed start that waits long for the program shows as buffering.
 	const mixGraph = useMixGraph();

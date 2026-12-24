@@ -91,6 +91,8 @@ export interface PictureFollower {
 	holding(frame: number): void;
 	/** The playhead moves by itself or by hand. */
 	seeking(frame: number): void;
+	/** It draws this frame, and reports what it drops itself (`pictureDropped`). */
+	draws(frame: number): boolean;
 }
 
 type DriverMode = 'idle' | 'native' | 'stepping';
@@ -267,6 +269,14 @@ export class PlaybackDriver implements PlayerController {
 		if (!this.current) return;
 		this.lastPlay = this.playSummary(this.current);
 		this.current = null;
+	}
+
+	/** Frames that were due while playing and did not come on screen. */
+	pictureDropped(frames: number): void {
+		this.dropped += frames;
+		this.counters.framesDropped += frames;
+		if (this.current) this.current.dropped += frames;
+		this.opts.onDroppedFrames?.(this.dropped);
 	}
 
 	resetDroppedFrames(): void {
@@ -463,10 +473,7 @@ export class PlaybackDriver implements PlayerController {
 		}
 		// Dropped frames (native forward playback): a jump past the next frame skipped the frames in between.
 		if (this.rate > 0 && this.lastReported >= 0 && frame > this.lastReported + 1 && !this.buffering) {
-			this.dropped += frame - this.lastReported - 1;
-			this.counters.framesDropped += frame - this.lastReported - 1;
-			if (this.current) this.current.dropped += frame - this.lastReported - 1;
-			this.opts.onDroppedFrames?.(this.dropped);
+			if (!this.opts.picture?.draws(frame)) this.pictureDropped(frame - this.lastReported - 1);
 		}
 		this.counters.framesShown++;
 		if (this.current) this.current.frames++;
