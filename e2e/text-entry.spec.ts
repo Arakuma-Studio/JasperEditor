@@ -77,10 +77,10 @@ async function typeTool(fx = 0.5, fy = 0.5): Promise<void> {
 
 /** The screen centre of the text of a clip, which stays where its Position puts it. */
 async function textCentre(id: string): Promise<{ x: number; y: number }> {
-	const clip = (await clips(page)).find((c) => c.id === id) as unknown as {
-		transform: { position: { value: [number, number] } };
-	};
-	const [x, y] = clip.transform.position.value;
+	const { sequenceId } = await query<{ sequenceId: string }>(page, 'sequence.summary');
+	const [x, y] = await query<[number, number]>(page, 'doc.get', {
+		path: ['sequences', sequenceId, 'clips', id, 'transform', 'position', 'value'],
+	});
 	const picture = (await page.getByTestId('program-player-wrapper').boundingBox())!;
 	return { x: picture.x + (picture.width * x) / 1920, y: picture.y + (picture.height * y) / 1080 };
 }
