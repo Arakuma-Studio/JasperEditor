@@ -4,6 +4,7 @@
 //! Two chunks of our own travel in the same stream, written by the process that starts the renderer:
 //!   16 SETUP    JSON, before HEAD: where the media lie and where the result goes (`pipeline::Setup`)
 //!   18 STORED   JSON `Stored`: where a producer has put pictures of a baked source, before the frame that shows them
+//!   19 SCENES   JSON `Scenes`: what `jasper-raster` draws for a baked source, likewise
 //!   17 PICTURE  u32 bake, u32 index, then `width` x `height` premultiplied RGBA8: a picture of a baked source, some time
 //!               before the first frame that shows it
 use crate::error::{Error, Result};
@@ -219,7 +220,7 @@ pub struct Source {
     pub kind: SourceKind,
 }
 
-/// A picture asked of a producer, whose payload the renderer passes on.
+/// A picture asked of a producer. The payload is for the host, which turns it into chunk 17, 18 or 19.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Bake {
     pub key: String,
@@ -228,47 +229,20 @@ pub struct Bake {
     /// The part of the layer the picture shows, and its pixels per layer pixel.
     pub rect: [f64; 4],
     pub scale: f64,
-    /// Absent: the picture does not change with time.
-    #[serde(default)]
-    pub frames: Option<Vec<serde::de::IgnoredAny>>,
-    #[serde(default)]
-    pub payload: Option<Box<RawValue>>,
 }
 
-impl Bake {
-    pub fn many(&self) -> bool {
-        self.frames.is_some()
-    }
-
-    /// What the rasteriser draws for picture `index`, and its number among the different ones: `{kind: "still", scene}`
-    /// or `{kind: "frames", scenes, at}`, where picture i is `scenes[at[i]]`.
-    pub fn scene(&self, index: u32) -> Option<(u32, &RawValue)> {
-        #[derive(Deserialize)]
-        #[serde(tag = "kind", rename_all = "lowercase")]
-        enum Kind {
-            Still,
-            Frames,
-        }
-        #[derive(Deserialize)]
-        struct Payload<'a> {
-            #[serde(borrow, default)]
-            scene: Option<&'a RawValue>,
-            #[serde(borrow, default)]
-            scenes: Vec<&'a RawValue>,
-            #[serde(default)]
-            at: Vec<u32>,
-        }
-        let raw = self.payload.as_ref()?.get();
-        let kind = serde_json::from_str::<Kind>(raw).ok()?;
-        let p = serde_json::from_str::<Payload>(raw).ok()?;
-        match kind {
-            Kind::Still => p.scene.map(|s| (0, s)),
-            Kind::Frames => {
-                let i = *p.at.get(index as usize)?;
-                p.scenes.get(i as usize).map(|s| (i, *s))
-            }
-        }
-    }
+/// What the rasteriser draws for a bake (chunk 19): picture `i` shows `pictures[at[i]]`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Scenes {
+    pub key: String,
+    pub pictures: Vec<Scene>,
+    pub at: Vec<usize>,
+}
+/// `key` names the pixels; `scene` belongs to the rasteriser.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Scene {
+    pub key: String,
+    pub scene: Box<RawValue>,
 }
 
 /// Pictures a producer has written to an append-only file (chunk 18), or why it cannot.
@@ -447,6 +421,7 @@ pub struct Reader<R> {
     /// Pictures that arrived since they were last taken.
     pub baked: Vec<Baked>,
     pub stored: Vec<Stored>,
+    pub scenes: Vec<Scenes>,
     pub header: Header,
     pub tables: Tables,
     frames: u32,
@@ -466,7 +441,7 @@ fn chunk<R: Read>(r: &mut R) -> Result<(u32, Vec<u8>)> {
         5 => 4,
         16 => MAX_JSON,
         17 => MAX_DATA,
-        18 => MAX_JSON,
+        18 | 19 => MAX_JSON,
         _ => return Err(bad(format!("unknown chunk {kind}"))),
     };
     if len > limit {
@@ -500,7 +475,7 @@ impl<R: Read> Reader<R> {
         if !size_ok(header.width, header.height) || header.fps.num == 0 || header.fps.den == 0 || header.end < header.start {
             return Err(bad("size, frame rate or frames out of range"));
         }
-        Ok(Self { input, setup, sparse: false, lenient: false, refused: vec![], last: None, baked: vec![], stored: vec![], header, tables: Tables::default(), frames: 0, done: false })
+        Ok(Self { input, setup, sparse: false, lenient: false, refused: vec![], last: None, baked: vec![], stored: vec![], scenes: vec![], header, tables: Tables::default(), frames: 0, done: false })
     }
 
     /// The next frame, with every table entry it uses already in `tables`; `None` after the last one.
@@ -532,6 +507,13 @@ impl<R: Read> Reader<R> {
                         return Err(bad("stored pictures without an absolute path, or packed in an unknown way"));
                     }
                     self.stored.push(s);
+                }
+                19 => {
+                    let s: Scenes = serde_json::from_slice(&data).map_err(|e| bad(format!("scenes: {e}")))?;
+                    if s.at.iter().any(|i| *i >= s.pictures.len()) {
+                        return Err(bad("a picture without its scene"));
+                    }
+                    self.scenes.push(s);
                 }
                 5 => {
                     if Words(&data).u()? != self.frames || !self.sparse && i64::from(self.header.start) + i64::from(self.frames) != i64::from(self.header.end) {

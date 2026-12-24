@@ -6,8 +6,22 @@
 // Text is drawn by jasper-raster. Pictures it cannot draw yet are requested without a scene: the renderer refuses them, or
 // leaves them out with `--lenient 1`.
 import { existsSync, readFileSync, writeSync } from 'node:fs';
+import { FontCatalogService } from '../../../apps/engine/src/fonts/catalog.ts';
+import { FontLibrary } from '../../../apps/engine/src/fonts/library.ts';
+import { FileHashCache } from '../../../apps/engine/src/layer-bake/key.ts';
+import { RasterFonts } from '../../../apps/engine/src/raster/fonts.ts';
+import { RasterService } from '../../../apps/engine/src/raster/service.ts';
+import {
+	assumedVideoColor,
+	type BakePlanner,
+	prepareRange,
+	type VideoFacts,
+} from '../../../packages/frame-program/src/index.ts';
+import { RangeWriter } from '../../../packages/frame-program/src/transport.ts';
 import {
 	buildRenderSnapshot,
+	canonicalJson,
+	hash128,
 	loadProject,
 	type MediaAsset,
 	type MediaHandle,
@@ -15,18 +29,13 @@ import {
 	mediaDisplaySize,
 	type RenderVisualClip,
 } from '../../../packages/project/src/index.ts';
-import { assumedVideoColor, type BakePlanner, prepareRange, type VideoFacts } from '../../../packages/frame-program/src/index.ts';
-import { fontRef, rasterKey, rasterPayload, type Scene } from '../../../packages/raster/src/index.ts';
-import { FontCatalogService } from '../../../apps/engine/src/fonts/catalog.ts';
-import { FontLibrary } from '../../../apps/engine/src/fonts/library.ts';
-import { RasterProcess } from '../../../apps/engine/src/raster/process.ts';
-import { RangeWriter } from '../../../packages/frame-program/src/transport.ts';
 
 const [file, seq, ...rest] = process.argv.slice(2);
 const text = (k: string) => (rest.includes(k) ? rest[rest.indexOf(k) + 1] : undefined);
 const num = (k: string, d: number) => (text(k) === undefined ? d : Number(text(k)));
 const output = text('--out');
-if (!file || !seq || !output) throw new Error('native-range.ts <project.jasper> <sequenceId> --out <path> [options]');
+if (!file || !seq || !output)
+	throw new Error('native-range.ts <project.jasper> <sequenceId> --out <path> [options]');
 
 const { document } = loadProject(JSON.parse(readFileSync(file, 'utf8')));
 const handle = (a: MediaAsset): MediaHandle => {
@@ -50,50 +59,33 @@ const doc = buildRenderSnapshot(document, seq, {
 	resolveMedia: handle,
 	resolveFont: (font, weight, italic) => catalog.resolve(font.family, weight, italic)?.url ?? null,
 });
-const files: Record<string, string> = {};
-const locate = (scene: Scene) => {
-	for (const name of 'fonts' in scene ? scene.fonts : []) {
-		const m = /^fallback:(\d+):(\w+)$/.exec(name);
-		const url = m && catalog.resolve('Source Sans 3', Number(m[1]), m[2] === 'italic')?.url;
-		const file = catalog.filePath(url ? fontRef(url)! : name);
-		if (file) files[name] = file;
-	}
-};
 // Everything is measured before planning.
 const t0 = performance.now();
-type Drawn = { scene: Scene; rect: [number, number, number, number] };
-const drawn = new Map<string, Drawn | { refused: string }>();
-const wanted: { id: string; scene: Scene }[] = [];
-for (const c of doc.videoTracks.flatMap((t) => t.clips)) {
-	const s = c.source;
-	if ('url' in s || !('text' in s)) continue;
-	const p = rasterPayload(c, { fonts: doc.fonts });
-	if ('refused' in p || p.kind !== 'still') drawn.set(c.clipId, { refused: 'refused' in p ? p.detail : p.kind });
-	else {
-		locate(p.scene);
-		wanted.push({ id: c.clipId, scene: p.scene });
-	}
-}
-const raster = new RasterProcess({ binary });
-const sizes = await raster.measure(wanted.map((w) => ({ scene: w.scene })), { fonts: files });
-raster.close();
-wanted.forEach(({ id, scene }, i) => {
-	const m = sizes[i]!;
-	if ('refused' in m) return void drawn.set(id, { refused: m.refused.detail });
-	const [x, y, w, h] = m.ink ?? [0, 0, 1, 1];
-	const [l, t] = [Math.floor(x) - 1, Math.floor(y) - 1];
-	drawn.set(id, { scene, rect: [l, t, Math.ceil(x + w) + 1 - l, Math.ceil(y + h) + 1 - t] });
+const raster = new RasterService({
+	fonts: new RasterFonts(catalog, new FileHashCache()),
+	cacheDir: null,
+	binary,
 });
+const drawn = await raster.planner(doc);
+raster.close();
 const measured = performance.now() - t0;
 const bakes: BakePlanner = {
+	...drawn,
 	picture(clip: RenderVisualClip) {
-		const d = drawn.get(clip.clipId);
-		if (d && !('refused' in d)) return { producer: 'text', payload: { kind: 'still', scene: d.scene }, rect: d.rect, animated: false };
-		console.error(`clip ${clip.clipId}: no picture${d ? ` (${d.refused})` : ''}`);
+		const p = drawn.picture(clip);
+		if (!('refused' in p)) return p;
+		console.error(`clip ${clip.clipId}: ${p.refused}`);
 		const { width, height } = clip.intrinsicBox;
-		return { producer: 'html', payload: { clip: clip.clipId }, rect: [0, 0, Math.ceil(width), Math.ceil(height)], animated: true };
+		return {
+			producer: 'html',
+			payload: { clip: clip.clipId },
+			rect: [0, 0, Math.ceil(width), Math.ceil(height)],
+			animated: true,
+		};
 	},
-	key: rasterKey,
+	key: (r) => (r.producer === 'html' ? hash128(canonicalJson([r.payload, r.scale, r.frames])) : drawn.key(r)),
+	distinct: (payload, frames) =>
+		'clip' in (payload as object) ? frames.map((_, i) => i) : drawn.distinct!(payload, frames),
 };
 const facts = (id: string): VideoFacts | null => {
 	const a = document.media[id as keyof typeof document.media] as MediaAsset | undefined;
@@ -117,20 +109,33 @@ const media = Object.fromEntries(
 );
 const encoder = { codec: text('--codec') ?? 'h264', preset: num('--preset', 4), cq: num('--cq', 18) };
 const cache = text('--raster-cache');
-const setup = new TextEncoder().encode(
-	JSON.stringify({ output, stills: rest.includes('--stills'), encoder, media, raster: { binary, fonts: files, ...(cache ? { cache } : {}) } }),
-);
-write(new Uint8Array(Uint32Array.of(16, setup.length).buffer));
-write(setup);
-write(new Uint8Array(-setup.length & 3));
+const chunk = (kind: number, json: unknown) => {
+	const b = new TextEncoder().encode(JSON.stringify(json));
+	write(new Uint8Array(Uint32Array.of(kind, b.length).buffer));
+	write(b);
+	write(new Uint8Array(-b.length & 3));
+};
+chunk(16, {
+	output,
+	stills: rest.includes('--stills'),
+	encoder,
+	media,
+	raster: { binary, fonts: drawn.fonts, ...(cache ? { cache } : {}) },
+});
 const writer = new RangeWriter(range.tables);
 write(writer.head(range.header));
-let same = 0;
+let [same, told] = [0, 0];
 for (const n of list?.sort((a, b) => a - b) ?? Array.from({ length: end - start }, (_, i) => start + i)) {
 	const f = range.frame(n);
 	if (f.same) same++;
+	for (; told < range.tables.bakes.length; told++) {
+		const b = range.tables.bakes[told]!;
+		if (b.producer !== 'html') chunk(19, { key: b.key, ...raster.expand(b) });
+	}
 	for (const c of writer.frame(f)) write(c);
 }
 write(writer.end());
 const t = range.tables;
-console.error(`programs ${t.programs.length}, shapes ${t.shapes.length}, sources ${t.sources.length}, bakes ${t.bakes.length}, repeated frames ${same}; ${wanted.length} texts measured in ${measured.toFixed(0)} ms`);
+console.error(
+	`programs ${t.programs.length}, shapes ${t.shapes.length}, sources ${t.sources.length}, bakes ${t.bakes.length}, repeated frames ${same}; texts measured in ${measured.toFixed(0)} ms`,
+);

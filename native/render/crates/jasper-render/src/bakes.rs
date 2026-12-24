@@ -5,7 +5,7 @@
 use crate::error::{Error, Result};
 use crate::ff::FileSource;
 use crate::pool::Later;
-use crate::transport::{Bake, Baked, Stored, StoredPicture};
+use crate::transport::{Bake, Baked, Scenes, Stored, StoredPicture};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::collections::{HashMap, VecDeque};
@@ -184,11 +184,10 @@ impl Raster {
         Ok(Self { child, input, pending, reader: Some(reader), next: 1 })
     }
 
-    fn draw(&mut self, common: &str, b: &Bake, index: u32, scene: &RawValue, slot: &Promise) -> Result<()> {
+    fn draw(&mut self, common: &str, b: &Bake, key: &str, scene: &RawValue, slot: &Promise) -> Result<()> {
         let id = self.next;
         self.next += 1;
-        let name = if b.many() { format!("{}-{index}", b.key) } else { b.key.clone() };
-        let key = serde_json::to_string(&name).unwrap_or_default();
+        let key = serde_json::to_string(key).unwrap_or_default();
         let m = format!(
             "{{\"id\":{id},{},\"pictures\":[{{\"key\":{key},\"width\":{},\"height\":{},\"x\":{},\"y\":{},\"scale\":{},\"scene\":{}}}]}}",
             common,
@@ -231,6 +230,7 @@ struct Kept {
     file: Option<(PathBuf, Arc<File>)>,
     stored: HashMap<u32, StoredPicture>,
     given: HashMap<u32, Promise>,
+    scenes: Option<Scenes>,
     failed: Option<Error>,
     /// The index that stands for each group of equal stored pictures.
     first: HashMap<[u64; 7], u32>,
@@ -371,6 +371,11 @@ impl Shelf {
         Ok(())
     }
 
+    /// What the rasteriser shall draw.
+    pub fn scenes(&mut self, s: Scenes) {
+        self.kept.entry(s.key.clone()).or_default().scenes.get_or_insert(s);
+    }
+
     /// The picture `index` of a bake, and the index to remember it by (equal pictures share one).
     pub fn picture(&mut self, bakes: &[Bake], bake: usize, index: u32) -> Result<(u32, Promise)> {
         let b = bakes.get(bake).ok_or_else(|| Error::new("E_INTERNAL", "an unknown bake"))?;
@@ -386,29 +391,33 @@ impl Shelf {
                 index = k.first.get(&p.name()).copied().unwrap_or(index);
             }
         }
-        let stored = self.kept.get(&b.key).is_some_and(|k| k.stored.contains_key(&index));
-        let scene = if stored { None } else { b.scene(index) };
-        if let Some((i, _)) = scene {
-            index = i;
+        let kept = self.kept.get(&b.key);
+        let stored = kept.and_then(|k| Some((*k.stored.get(&index)?, k.file.as_ref()?.1.clone())));
+        let scene = kept.filter(|_| stored.is_none()).and_then(|k| k.scenes.as_ref()).and_then(|s| {
+            let i = *s.at.get(index as usize)?;
+            Some((i as u32, s.pictures.get(i)?.clone()))
+        });
+        if let Some((i, _)) = &scene {
+            index = *i;
         }
-        let name = (b.key.clone(), index);
+        // Drawn pictures have names of their own, shared by bakes that show the same.
+        let name = scene.as_ref().map_or_else(|| (b.key.clone(), index), |s| (s.1.key.clone(), u32::MAX));
         if let Some(l) = self.known(&name) {
             return Ok((index, l));
         }
         let slot = Promise::default();
-        if let Some((p, k)) = self.kept.get(&b.key).and_then(|k| k.stored.get(&index).map(|p| (*p, k))) {
-            let file = k.file.as_ref().ok_or_else(|| Error::new("E_JOB_INVALID", "stored pictures without a file"))?.1.clone();
+        if let Some((p, file)) = stored {
             if p.x.checked_add(p.width).is_none_or(|r| r > b.width) || p.y.checked_add(p.height).is_none_or(|r| r > b.height) {
                 return Err(Error::new("E_BAKE", format!("picture {index} of {} is larger than asked", b.key)));
             }
             let (size, budget, s) = ((b.width, b.height), self.budget.clone(), slot.clone());
             self.task(Box::new(move || s.put(unpack(&file, &p, size, &budget).map(Arc::new))))?;
-        } else if let (Some((_, scene)), Some(setup)) = (scene, &self.raster) {
+        } else if let (Some((_, s)), Some(setup)) = (&scene, &self.raster) {
             if self.process.is_none() {
                 self.process = Some(Raster::start(setup)?);
             }
             if let Some(r) = &mut self.process {
-                if let Err(e) = r.draw(&self.common, b, index, scene, &slot) {
+                if let Err(e) = r.draw(&self.common, b, &s.key, &s.scene, &slot) {
                     self.process = None;
                     return Err(e);
                 }

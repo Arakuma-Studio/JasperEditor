@@ -164,6 +164,9 @@ impl Feeder<'_> {
             for s in std::mem::take(&mut r.stored) {
                 self.shelf.store(s)?;
             }
+            for s in std::mem::take(&mut r.scenes) {
+                self.shelf.scenes(s);
+            }
             if f.as_ref().is_some_and(|f| f.same) {
                 repeats += 1;
                 continue;
