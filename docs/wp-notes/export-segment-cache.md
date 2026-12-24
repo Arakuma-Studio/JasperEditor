@@ -42,8 +42,10 @@ and copies each as soon as those before it are there, three files at a time.
   (codec parameters, colour, pixel aspect, HDR boxes) and the sound's priming edit are copied. Boxes: ISO/IEC 14496-12.
 - `meta.json` has the CRC-32 of the picture file. It is checked while the chunk is copied, once per engine run as long as
   the file does not change. A damaged chunk is dropped and drawn again.
-- The last joined files are remembered while the engine runs: an export of the same chunks and sound is a hard link (a
-  copy on another disk).
+- The last joined files are remembered while the engine runs: an export of the same chunks and sound is that file. Two
+  files of the user never share their bytes (a program that edits one in place would change the other): the first is a
+  hard link of the render, a second one under another name is a clone, or a copy where the disk has none. Over the same
+  file there is nothing to write.
 - A layout it does not read, different sample descriptions and WebM go to FFmpeg's `concat`, on the export's own time grid.
 
 Checked against FFmpeg's join of the same files (H.264 with B-frames and AAC; ProRes 4444 with PCM and with AAC): packet

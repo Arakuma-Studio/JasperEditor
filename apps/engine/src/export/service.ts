@@ -5,7 +5,7 @@
 
 import type { ChildProcess } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream, createWriteStream, readdirSync, readFileSync, statSync } from 'node:fs';
+import { constants, createReadStream, createWriteStream, readdirSync, readFileSync, statSync } from 'node:fs';
 import {
 	copyFile,
 	type FileHandle,
@@ -183,6 +183,7 @@ import {
 	type ChunkKeyInput,
 	chunkKey,
 	exportChunks,
+	installedByClip,
 	type SegmentCachePolicy,
 	type SegmentMeta,
 	SegmentStore,
@@ -3733,7 +3734,12 @@ export class ExportService {
 
 	/** The GPU renderer as the segment cache's renderer (gpu-render). */
 	private readonly gpuRanges: RangeRenderer = {
-		id: async () => canonicalJson([engineCodeId(), toolId(this.deps.ff.bins.ffmpeg), this.deps.gpu!.id()]),
+		id: async () => {
+			const { remotion, ff, gpu } = this.deps;
+			// (the browser draws the pieces the renderer refuses)
+			const browser = [remotion.bundleId(), remotion.browserIdentity()];
+			return canonicalJson([engineCodeId(), toolId(ff.bins.ffmpeg), gpu!.id(), ...browser]);
+		},
 		renderRanges: async (ctx, planned, ranges, done) => {
 			const total = ranges.reduce((n, r) => n + r.end - r.start, 0);
 			const byStart = new Map(ranges.map((r) => [r.start, r]));
@@ -3901,6 +3907,7 @@ export class ExportService {
 			renderer: await renderer.id(planned),
 			planned,
 			fonts: policy ? await this.segmentFonts(planned) : [],
+			installed: installedByClip(planned),
 		};
 		return chunks.map((c) => {
 			const route = routes.find((r) => c.start >= r.start && c.start < r.end);
@@ -5718,10 +5725,15 @@ function withExtension(dest: string, ext: string): string {
 		: dest + ext;
 }
 
-/** Gives the finished file `src` a second name, without copying its bytes: false = the disk cannot (another one…). */
+/**
+ * Makes the finished file `src` appear at `dest` without copying its bytes: false = the disk cannot (another one…). Two
+ * exports never share a file, or a program that edits one in place would change the other: `src` gets a second name
+ * only while it has one, then the disk has to clone it.
+ */
 async function linked(src: string, dest: string): Promise<boolean> {
 	try {
-		await link(src, dest);
+		if ((await stat(src)).nlink === 1) await link(src, dest);
+		else await copyFile(src, dest, constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE_FORCE);
 		return true;
 	} catch (e) {
 		if ((e as NodeJS.ErrnoException).code === 'EEXIST') throw e;
@@ -5743,6 +5755,9 @@ export async function copyReplacing(
 	const dir = dirname(dest);
 	await mkdir(dir, { recursive: true });
 	opts.signal?.throwIfAborted();
+	// (an unchanged project exported over the same file: it is there already)
+	const [from, there] = await Promise.all([stat(src), stat(dest).catch(() => null)]);
+	if (there && there.ino === from.ino && there.dev === from.dev) return { path: dest, replaced: true };
 	const tmp = join(dir, `.${basename(dest)}.${randomBytes(6).toString('hex')}.partial`);
 	opts.claimed?.(tmp);
 	try {

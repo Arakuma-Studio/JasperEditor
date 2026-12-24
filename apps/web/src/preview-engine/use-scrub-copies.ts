@@ -4,7 +4,7 @@ import type { EditorSession } from '@jasper/session';
 import { useStoreSelector } from '@jasper/session/react';
 import { useEffect } from 'react';
 import { mediaKeyOf } from '../import/assets.ts';
-import { useEngine } from '../state/engine.tsx';
+import { useEngineOrNull } from '../state/engine.tsx';
 import { previewEngineSetting, scrubCopiesSetting } from './settings.ts';
 
 const LOOK_MS = 4000;
@@ -23,13 +23,12 @@ function videoKeys(session: EditorSession): string[] {
 }
 
 export function useScrubCopies(session: EditorSession): void {
-	const engine = useEngine();
-	const connected = engine.status === 'connected';
-	const { client } = engine;
+	const engine = useEngineOrNull();
+	const client = engine?.status === 'connected' ? engine.client : null;
 	const wanted = useStoreSelector(scrubCopiesSetting, (s) => s.enabled);
 	const drawn = useStoreSelector(previewEngineSetting, (s) => s.enabled);
 	useEffect(() => {
-		if (!connected || !wanted || !drawn) return;
+		if (!client || !wanted || !drawn) return;
 		let input = performance.now();
 		let asking = false;
 		/** The media there was nothing left to do for. */
@@ -63,5 +62,5 @@ export function useScrubCopies(session: EditorSession): void {
 			clearInterval(timer);
 			for (const e of events) window.removeEventListener(e, touched, { capture: true });
 		};
-	}, [session, client, connected, wanted, drawn]);
+	}, [session, client, wanted, drawn]);
 }

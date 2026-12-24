@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { frameToSample } from '@jasper/project';
 import type { MixPass1Request } from '../../sound-design/measure-core.ts';
-import { audioEncodeArgs } from '../../tools/encoders.ts';
+import { aacHasNoise, audioEncodeArgs } from '../../tools/encoders.ts';
 import { hasSoxr } from '../decode.ts';
 import {
 	DELIVERY_LIMITS,
@@ -206,7 +206,8 @@ const encoderArgs = (c: DeliveryCodec) => audioEncodeArgs(c.codec, c.bitrateKbps
 function inPieces(c: DeliveryCodec, mixRate: number, channels: number): boolean {
 	const plain = c.sampleRate === mixRate && c.channels === channels;
 	const m4a = isLossyCodec(c.codec) && deliveryContainerOf(c.codec).ext === 'm4a';
-	return c.codec === 'aac' && m4a && plain && channels <= 2 && mixRate <= 48_000;
+	const steady = !aacHasNoise(c.bitrateKbps, c.channels);
+	return c.codec === 'aac' && m4a && steady && plain && channels <= 2 && mixRate <= 48_000;
 }
 
 /** Renders the clips the engine cannot play into the files its job names (those that are not there from before). */

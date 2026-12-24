@@ -110,6 +110,45 @@ describe('render snapshots', () => {
 		const src = text.source as Extract<RenderVisualSource, { text: TextClip['content'] }>;
 		expect(sourceTextAt(src.text, contentTimeAt(text, 45, { num: 30, den: 1 }))).toBe('00:00:01:15');
 	});
+	it('bind after JSON inside nested sequences and on hidden matte tracks', () => {
+		const spin = (d: ReturnType<typeof basicDoc>, of: string) =>
+			d.tx([{ type: 'expression.set', target: ['clip', of, 'transform', 'rotation'], text: 'time * 90' }]);
+		const rotations = (snap: RenderSnapshot) =>
+			resolveSceneAt(snap, 45).map((l) => l.props.transform?.rotation);
+		const sent = (d: ReturnType<typeof basicDoc>) =>
+			bindSnapshotExpressions(JSON.parse(JSON.stringify(buildRenderSnapshot(d.doc, d.seqId, snapOpts))));
+
+		const nested = basicDoc();
+		spin(nested, '$a');
+		const alone = rotations(sent(nested)).filter(Boolean);
+		nested.tx([{ type: 'clip.nest', clipIds: ['$a'] }]);
+		const inside = sent(nested)
+			.videoTracks.flatMap((t) => t.clips)
+			.flatMap((c) => ('nest' in c.source ? [{ from: c.start, snap: c.source.nest.snapshot }] : []));
+		expect(inside).toHaveLength(1);
+		const { from, snap } = inside[0]!;
+		const own = resolveSceneAt(snap, 45 - from).map((l) => l.props.transform?.rotation);
+		expect(alone).toHaveLength(1);
+		expect(own[0]).toBeGreaterThan(0);
+
+		const matte = basicDoc();
+		spin(matte, '$a');
+		const seq = matte.doc.sequences[matte.seqId]!;
+		const on = seq.videoTracks.find((t) => t.id === seq.clips[matte.refs.$a!]!.trackId)!.id;
+		matte.tx([
+			{
+				type: 'effect.add',
+				target: { clipId: '$bg' },
+				effectId: 'jasper.track-matte-key',
+				params: { matteTrack: on },
+			},
+			{ type: 'track.update', trackId: on, patch: { output: false } },
+		]);
+		const hidden = sent(matte);
+		expect(hidden.matteTracks).toHaveLength(1);
+		const shown = { ...hidden, videoTracks: hidden.matteTracks! };
+		expect(rotations(shown).filter(Boolean)).toEqual(alone);
+	});
 	it('values do not depend on evaluation order (fresh worlds, shuffled frames)', () => {
 		const d = rigged();
 		const reference = (() => {

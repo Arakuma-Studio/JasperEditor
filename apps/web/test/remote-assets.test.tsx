@@ -280,7 +280,7 @@ describe('Preferences ▸ Privacy & Network', () => {
 		expect(screen.getByTestId('prefs-platform-assets-status').textContent).toContain(
 			'em.example, fonts.example',
 		);
-		const box = screen.getByRole('checkbox');
+		const box = screen.getByRole('checkbox', { name: /platform fonts and emoji/ });
 		expect(box.getAttribute('data-state')).toBe('checked');
 		await act(async () => {
 			fireEvent.click(box);
@@ -292,7 +292,11 @@ describe('Preferences ▸ Privacy & Network', () => {
 				platformAssets: false,
 			}),
 		);
-		await waitFor(() => expect(screen.getByRole('checkbox').getAttribute('data-state')).toBe('unchecked'));
+		await waitFor(() =>
+			expect(
+				screen.getByRole('checkbox', { name: /platform fonts and emoji/ }).getAttribute('data-state'),
+			).toBe('unchecked'),
+		);
 	});
 });
 

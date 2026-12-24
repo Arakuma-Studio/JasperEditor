@@ -54,6 +54,14 @@ while the document's revision does not.
 - **Encoder.** ffmpeg's `twoloop` coder stays. `-aac_coder fast` would encode several times faster, but its noise lies
   higher over the masking threshold: on 90 s excerpts of a real mix the mean noise-to-mask ratio is 14.1 dB against
   4.5 dB at 256 kb/s and 13.5 against 11.4 at 192 kb/s (3.7 against 4.9 only at 320 kb/s, with a larger file).
+- **No synthesised noise (PNS) from 192 kb/s.** AAC exports of 192 kb/s per pair of channels and more are encoded with
+  `-aac_pns 0`. With PNS a decoder replaces noisy bands by its own random numbers, which depend on everything decoded
+  before: a check in pieces measured −1.24 dBTP where ffmpeg found −0.8 in the whole file, and one stream decoded from
+  eight starts gave peaks from −1.56 to −1.01 dBTP. Without it every start decodes to the same samples. Three 10–40 s
+  excerpts at 192 and 320 kb/s (ffmpeg 7.1.5): the size stays within 1 %, the signal-to-noise ratio at 4–16 kHz rises by
+  0.2 to 4.5 dB, and below 4 kHz it moves by −1.3 to +0.4 dB. The level of 60 pairs of tones is off by at most 0.14 dB at
+  192 kb/s (0.07 with PNS) and 0.01 from 256 on; at 128 by 0.6 dB (0.13 with PNS). So lower rates keep PNS and go
+  through one ffmpeg, encoded and measured whole; another decoder's peaks can still differ there.
 - **Cancelling.** A session is not killed: its stdin ends, it stops within one block or encoded piece, writes what it
   finished and ends. It is killed when it is still there after 5 s.
 - **Untrusted input.** The job is checked before anything runs (`Job::check`): sizes, indices, finite numbers, strip

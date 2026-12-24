@@ -83,6 +83,12 @@ impl Drop for Process {
     }
 }
 
+/// Gives ffmpeg a media file to read, which may name other local files but nothing on a network (`LOCAL_PROTOCOLS`,
+/// protocols.ts).
+fn read<'a>(c: &'a mut Command, file: &Path) -> &'a mut Command {
+    c.args(["-protocol_whitelist", "file,crypto,data", "-i"]).arg(file)
+}
+
 /// A file ffmpeg decodes to RGBA: what NVDEC and the 4:2:0 path cannot take.
 #[derive(Clone)]
 pub struct FileSource {
@@ -111,7 +117,7 @@ impl FileSource {
             let (a, b) = (v.time(frame - 1), v.time(frame));
             c.args(["-ss", &format!("{:.6}", f64::midpoint(a, b))]);
         }
-        c.arg("-i").arg(&self.path).args(["-map", "0:v:0", "-an", "-sn"]);
+        read(&mut c, &self.path).args(["-map", "0:v:0", "-an", "-sn"]);
         let input = match self.color {
             Some(c) => format!(
                 "in_color_matrix={}:in_range={}:",
@@ -282,6 +288,6 @@ impl FileWriter {
 /// Copies the video track of any container into an MP4 with an index, for the sample reader.
 pub fn remux(from: &Path, to: &Path) -> Result<()> {
     let mut c = command();
-    c.arg("-i").arg(from).args(["-map", "0:v:0", "-c", "copy", "-f", "mp4", "-y"]).arg(to);
+    read(&mut c, from).args(["-map", "0:v:0", "-c", "copy", "-f", "mp4", "-y"]).arg(to);
     Process::start(c, false, false)?.0.finish()
 }

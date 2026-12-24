@@ -99,7 +99,6 @@ describe('runtime sync with the engine', () => {
 							mediaKey: reg.mediaKey,
 							status: 'processing',
 							derivatives: {
-								keyframes: none,
 								poster: none,
 								sprite: none,
 								peaks: { state: 'ready', progress: 1, url: '/media/x/peaks.json?v=1' },

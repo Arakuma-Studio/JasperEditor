@@ -5,6 +5,7 @@ import { expect, type Page, test } from '@playwright/test';
 import {
 	clips,
 	createProject,
+	drawInBrowser,
 	enableAgentBridge,
 	ffprobe,
 	focusTimeline,
@@ -129,6 +130,7 @@ test('Text ▸ Captions: edit text, search and replace, add a caption at the pla
 });
 
 test('the Program monitor draws the caption under the playhead', async () => {
+	await drawInBrowser(page);
 	await query(page, 'playhead.set', { frame: 30 });
 	await expect(
 		page.locator('[data-caption-page]').filter({ hasText: 'Hello from the captions panel' }).first(),
@@ -214,7 +216,9 @@ test('export: burned-in captions, embedded mov_text streams and an SRT sidecar',
 	await page.getByTestId('export-captions-embed').check();
 	await page.getByTestId('export-captions-sidecar').selectOption('srt');
 	await page.getByTestId('export-filename').fill('captions-e2e');
-	await expect(page.getByTestId('plan-path')).toContainText(/Hybrid|Remotion/, { timeout: 60_000 });
+	await expect(page.getByTestId('plan-path')).toContainText(/Hybrid|Remotion|GPU renderer/, {
+		timeout: 60_000,
+	});
 	const before = new Set(
 		((await (await request.get('/api/jobs')).json()).jobs as { id: string }[]).map((j) => j.id),
 	);

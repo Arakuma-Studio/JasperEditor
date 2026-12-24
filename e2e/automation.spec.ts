@@ -96,7 +96,7 @@ test('Decorate Cuts: dialog → proposal → review (reroll, accept) → apply �
 	await expect(dialog.getByTestId('automation-summary-count')).toHaveText('2 of 2 cuts get a kit (100 %)', {
 		timeout: 30_000,
 	});
-	await expect(dialog.getByTestId('automation-summary-cost')).toContainText('Remotion');
+	await expect(dialog.getByTestId('automation-summary-cost')).toContainText('Export: native');
 	// no Jolt (its jiggle is a few pixels): every kit is a large move the frame comparison sees
 	await dialog.getByRole('slider', { name: 'Jolt' }).focus();
 	await page.keyboard.press('Home');

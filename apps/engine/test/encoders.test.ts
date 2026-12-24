@@ -128,6 +128,10 @@ describe('selectVideoEncoder (D-13)', () => {
 		expect(selectVideoEncoder(all, { purpose: 'proxy' })?.encoder).toBe('h264_videotoolbox');
 		const mixed = inv([...FULL_GPL], { usable: ['h264_qsv'], license: 'gpl' });
 		expect(selectVideoEncoder(mixed, { purpose: 'export' })?.encoder).toBe('h264_qsv');
+		// chips refuse pictures as small as an analysis renders
+		const tiny = { purpose: 'export', size: { width: 128, height: 72 } } as const;
+		expect(selectVideoEncoder(mixed, tiny)?.hardware).toBe(false);
+		expect(selectVideoEncoder(some, tiny)?.encoder).toBe('h264_nvenc');
 	});
 
 	it('full GPL build: OpenH264 before libx264; libx264 only as dev convenience; LGPL-only ignores GPL', () => {
