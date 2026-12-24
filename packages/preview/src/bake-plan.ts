@@ -12,9 +12,7 @@ import {
 	rasterPicture,
 	scenesOf,
 } from '@jasper/raster';
-
-/** Thrown while a text's size is on its way: the frame is planned again when it is here. */
-export class NotMeasured extends Error {}
+import { NotReady } from './assets.ts';
 
 type Known = RasterPicture | RasterRefused;
 const drawn = (c: RenderVisualClip) => 'text' in c.source || 'captions' in c.source || 'shape' in c.source;
@@ -79,7 +77,7 @@ export class BakePlans {
 		picture: (clip): BakePicture | { refused: string } => {
 			if (!drawn(clip)) return { refused: 'drawn by the browser' };
 			const p = this.known.get(clip);
-			if (!p) throw new NotMeasured(clip.clipId);
+			if (!p) throw new NotReady(clip.clipId);
 			return 'refused' in p ? { refused: `${p.refused}: ${p.detail}` } : p;
 		},
 		// Font names stand for the files: the memory is emptied when the fonts change.

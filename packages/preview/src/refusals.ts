@@ -91,6 +91,10 @@ export class Refusals {
 		return this.probes.pop();
 	}
 
+	again(p: Probe): void {
+		this.probes.unshift(p);
+	}
+
 	/** A planned frame says what it cannot draw. */
 	learn(frame: number, rec: FrameRecord, probe?: Probe): void {
 		for (const r of rec.unsupported) {

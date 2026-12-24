@@ -10,7 +10,8 @@ import {
 	type VideoFacts,
 } from '@jasper/frame-program';
 import type { MediaHandle, RenderSnapshot, RenderVisualClip } from '@jasper/project';
-import { BakePlans, NotMeasured } from './bake-plan.ts';
+import { Assets, NotReady } from './assets.ts';
+import { BakePlans } from './bake-plan.ts';
 import { PictureClock } from './clock.ts';
 import { type CachedFrame, type Choice, FrameCache } from './decode/frames.ts';
 import { DecodePool, type Want } from './decode/pool.ts';
@@ -62,6 +63,7 @@ export class Player {
 	private readonly stills: Stills;
 	private readonly drawings: Drawings;
 	private readonly plans: BakePlans;
+	private readonly assets: Assets;
 	private readonly receiver = new SnapshotReceiver();
 
 	private doc: RenderSnapshot | null = null;
@@ -119,6 +121,12 @@ export class Player {
 		});
 		this.stills = new Stills(this.x, host.fetch, ready, PICTURE_BYTES);
 		this.drawings = new Drawings(this.x, host.fetch, ready, PICTURE_BYTES);
+		this.assets = new Assets(
+			host.fetch,
+			(id) => this.media.get(id)?.url ?? null,
+			(b, index) => this.drawings.pixels(b, index),
+			{ ready: () => this.wake(), error: (message) => host.post({ type: 'problem', message }) },
+		);
 		this.plans = new BakePlans(this.drawings.measure, {
 			ready: () => this.wake(),
 			error: (message) => host.post({ type: 'problem', message }),
@@ -176,6 +184,8 @@ export class Player {
 			scale: this.view.scale,
 			facts: (id) => this.facts[id] ?? null,
 			bakes: this.plans.planner,
+			assets: this.assets.forPlanner,
+			preview: true,
 		});
 		this.state = new RangeState(this.range.tables);
 		this.planned = new Map();
@@ -304,7 +314,7 @@ export class Player {
 		} catch (e) {
 			// The planner's memory of the frame before is not to be trusted after this.
 			this.lastRecord = null;
-			if (e instanceof NotMeasured) return null;
+			if (e instanceof NotReady) return null;
 			const detail = String((e as Error)?.message ?? e);
 			this.host.post({ type: 'problem', message: `frame ${frame}: ${detail}` });
 			rec = {
@@ -574,7 +584,11 @@ export class Player {
 			if (!p) return false;
 			if (p.frame >= this.doc!.durationFrames || p.frame < 0) continue;
 			const rec = this.plan(p.frame);
-			if (!rec) continue;
+			if (!rec) {
+				// Asked again when what it waits for is here.
+				this.refusals!.again(p);
+				return false;
+			}
 			this.refusals!.learn(p.frame, rec, p);
 			this.check(p.frame, rec);
 		}

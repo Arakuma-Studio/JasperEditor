@@ -2,8 +2,10 @@
 // export draws). Loaded once, kept as textures within a budget.
 import { type RasterPictureReply, readRasterPictures } from '@jasper/api';
 import type { BakeRequest } from '@jasper/frame-program';
+import type { FxPixels } from '@jasper/project';
 import { type Measured, type RasterPayload, RasterRefusal, type Scene, scenesOf } from '@jasper/raster';
-import type { Executor } from './gl/executor.ts';
+import { NotReady } from './assets.ts';
+import { type Executor, straight } from './gl/executor.ts';
 import type { Tex } from './gl/textures.ts';
 
 /** Most pictures and pixels of one request to the rasteriser (the route's limits, halved: the answer comes sooner). */
@@ -139,7 +141,7 @@ export class Drawings {
 	private readonly sizes = new Map<string, Promise<Measured>>();
 
 	constructor(
-		x: Executor,
+		private readonly x: Executor,
 		private readonly fetcher: Fetch,
 		private readonly on: { ready(): void },
 		budget: number,
@@ -206,6 +208,16 @@ export class Drawings {
 	/** Picture `index` of a request; null = not here yet (it is being drawn). */
 	get(b: BakeRequest, index: number): Tex | null {
 		return this.entry(b, index).tex;
+	}
+
+	/** The same as numbers, straight; throws while it is not here, null = it cannot be drawn. */
+	pixels(b: BakeRequest, index: number): FxPixels | null {
+		const e = this.entry(b, index);
+		if (e.error) return null;
+		if (!e.tex) throw new NotReady('a drawing');
+		const { w: width, h: height } = e.tex;
+		const data = straight(this.x.read(e.tex));
+		return { width, height, data, key: `${b.key}:${index}` };
 	}
 
 	error(b: BakeRequest, index: number): string | null {

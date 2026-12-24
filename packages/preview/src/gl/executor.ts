@@ -45,6 +45,16 @@ export class RangeState {
 	constructor(readonly tables: RangeTables) {}
 }
 
+/** Premultiplied RGBA as straight, in place. */
+export function straight(px: Uint8Array<ArrayBuffer>): Uint8ClampedArray<ArrayBuffer> {
+	for (let i = 0; i < px.length; i += 4) {
+		const a = px[i + 3]!;
+		if (a === 255 || a === 0) continue;
+		for (let k = i; k < i + 3; k++) px[k] = Math.min(255, Math.round((px[k]! * 255) / a));
+	}
+	return new Uint8ClampedArray(px.buffer);
+}
+
 export class Executor {
 	readonly textures: Textures;
 	readonly programs: Programs;
