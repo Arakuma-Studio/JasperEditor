@@ -223,6 +223,24 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		});
 	});
 
+	it('renders preview files', async () => {
+		const d = await doc();
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/previews/render?wait=1',
+			headers: JSON_H,
+			payload: {
+				envelope: d.envelope(),
+				sequenceId: d.seqId,
+				mode: 'all',
+				range: { start: 0, end: 50 },
+				settings: { format: 'h264-iframe', size: 'half', quality: 'standard' },
+			},
+		});
+		expect(r.json(), r.body).toMatchObject({ state: 'succeeded', result: { frames: 50, skipped: [] } });
+		expect(Object.keys(r.json().result.paths)).toEqual(['gpu']);
+	});
+
 	// Needs a browser that captures (MG_E2E=1, as the other tests of web pages).
 	it.runIf(process.env.MG_E2E === '1')('draws a captured web page, also at half size', async () => {
 		const page = await app.inject({
