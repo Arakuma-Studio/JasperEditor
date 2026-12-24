@@ -91,8 +91,8 @@ fn gains(c: &Clip, a: i64, spf: f64, out: &mut Vec<f64>, n: usize) {
     }
 }
 
-/// Renders the job's range: planar stereo.
-pub fn mix(job: &Job, pcm: &Decoded) -> [Vec<f32>; 2] {
+/// Renders the job's range with the clips `plays` keeps (a stem; all of them: the Mix): planar stereo.
+pub fn mix(job: &Job, pcm: &Decoded, plays: impl Fn(&Clip) -> bool + Sync) -> [Vec<f32>; 2] {
     let spf = job.sample_rate as f64 * job.fps_den / job.fps_num;
     let n_all = job.length;
     let mut out = [vec![0f32; n_all], vec![0f32; n_all]];
@@ -113,7 +113,7 @@ pub fn mix(job: &Job, pcm: &Decoded) -> [Vec<f32>; 2] {
         // (the job lists clips by their first sample, the twin's order)
         for (i, c) in job.clips.iter().enumerate() {
             let (a, z) = (p0.max(c.s0), p1.min(c.s1));
-            if z <= a {
+            if z <= a || !plays(c) {
                 continue;
             }
             let k = (z - a) as usize;

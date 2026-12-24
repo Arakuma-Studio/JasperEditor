@@ -1,6 +1,7 @@
 //! `jasper-audio export <job.json> [--wav <path>]`: mixes a job, normalises it and writes the AAC deliverable;
 //! `jasper-audio pass <in.f32.wav> <gainDb> <ceilingDb> <out.wav>`: one delivery pass (for comparisons).
 //! `jasper-audio encode <ffmpeg> <in.f32.wav> <kbps> <out.m4a>`: the parallel AAC encode alone.
+//! `jasper-audio stems <job.json>`: the Mix and one stem per track from the same decodes, each measured.
 //! Prints one JSON line with the timings and measurements.
 mod aac;
 mod decode;
@@ -251,7 +252,7 @@ fn export(a: &[String]) -> Result<Value, String> {
     t.lap("job");
     let pcm = decode::decode(&job)?;
     t.lap("decode");
-    let x = mix::mix(&job, &pcm);
+    let x = mix::mix(&job, &pcm, |_| true);
     let processes = pcm.processes;
     drop(pcm);
     t.lap("mix");
@@ -271,13 +272,35 @@ fn export(a: &[String]) -> Result<Value, String> {
     )
 }
 
+fn stems(a: &[String]) -> Result<Value, String> {
+    let t0 = Instant::now();
+    let mut t = Laps(t0, vec![]);
+    let job: job::Job = serde_json::from_slice(&std::fs::read(&a[0]).map_err(|e| e.to_string())?)
+        .map_err(|e| e.to_string())?;
+    let pcm = decode::decode(&job)?;
+    t.lap("decode");
+    let mut out = Vec::new();
+    for s in 0..=job.tracks.len() {
+        // stem 0 is the Mix
+        let x = mix::mix(&job, &pcm, |c| s == 0 || c.track + 1 == s);
+        t.lap("mix");
+        let m = loudness::measure(job.sample_rate as f64, &[&x[0], &x[1]], true);
+        t.lap("measure");
+        out.push(summary(&m.summary));
+    }
+    Ok(
+        json!({"totalMs": t0.elapsed().as_secs_f64() * 1000.0, "threads": par::threads(), "timings": t.json(),
+        "stems": out}),
+    )
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let r = match a.first().map(|s| s.as_str()) {
 		Some("pass") if a.len() == 5 => pass(&a[1..]),
 		Some("encode") if a.len() == 5 => encode(&a[1..]),
 		Some("export") if a.len() >= 2 => export(&a[1..]),
-		_ => Err("usage: jasper-audio export <job.json> [--wav <path>] | pass <in> <gainDb> <ceilingDb> <out> | encode <ffmpeg> <in> <kbps> <out>".into()),
+		_ => Err("usage: jasper-audio export <job.json> [--wav <path>] | stems <job.json> | pass <in> <gainDb> <ceilingDb> <out> | encode <ffmpeg> <in> <kbps> <out>".into()),
 	};
     match r {
         Ok(v) => println!("{v}"),
