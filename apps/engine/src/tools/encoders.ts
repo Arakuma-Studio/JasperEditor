@@ -830,6 +830,15 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 	return { pre, filters, video };
 }
 
+/**
+ * Whether an AAC file may hold synthesised noise (PNS): random numbers of the decoder's own, other in each decode, so its
+ * true peak is only known for one decode from the start. Under 192 kb/s per pair of channels tones keep their level better
+ * with it (docs/wp-notes/audio-native.md).
+ */
+export function aacHasNoise(kbps: number, channels: number): boolean {
+	return (channels > 2 ? (kbps * 2) / channels : kbps) < 192;
+}
+
 /** Audio encoder arguments for a container (`aac` in MP4, `libopus` in WebM). */
 export function audioEncodeArgs(audioEncoder: string, kbps: number, channels = 2, bits?: 16 | 24): string[] {
 	// spec 18 AF-EXP-002: FLAC files at 16 or 24 bits (the encoder writes 24-bit from s32 samples)
@@ -845,9 +854,7 @@ export function audioEncodeArgs(audioEncoder: string, kbps: number, channels = 2
 		];
 	if (audioEncoder === 'pcm_s16le' || audioEncoder === 'pcm_s24le' || audioEncoder === 'pcm_f32le')
 		return ['-c:a', audioEncoder];
-	// No synthesised noise (PNS): every decoder makes up its own, other in each decode, so neither the true peak nor the
-	// sound of the file would be what was measured. Without it the same bits hold the treble better.
-	return ['-c:a', 'aac', '-b:a', `${kbps}k`, '-aac_pns', '0'];
+	return ['-c:a', 'aac', '-b:a', `${kbps}k`, ...(aacHasNoise(kbps, channels) ? [] : ['-aac_pns', '0'])];
 }
 
 const hwCache = new Map<string, Promise<HwTestResult[]>>();
