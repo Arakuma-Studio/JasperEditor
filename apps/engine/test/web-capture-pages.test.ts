@@ -8,6 +8,7 @@ import { join } from 'node:path';
 import { type Browser, chromium } from '@playwright/test';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { serveHtmlPage } from '../src/mg-bundles/html.ts';
+import { bakeFrames } from '../src/web-capture/baked.ts';
 import { PicturePacker } from '../src/web-capture/pack.ts';
 import { type CaptureRequest, WebCaptureService } from '../src/web-capture/service.ts';
 import { findHeadlessShell } from '../src/web-capture/shell.ts';
@@ -166,6 +167,8 @@ describe.skipIf(process.env.MG_E2E !== '1')('captured frames of real pages', () 
 		async (name) => {
 			const r = await service.capture(request(name));
 			expect(r).toMatchObject({ mode: 'controlled', captured: FRAMES, distinct: PAGES[name]!.distinct });
+			// (the last pictures of the two pages compare the frames that told no change)
+			if (['dom', 'canvas', 'webgl'].includes(name)) expect(r.pictures).toBeLessThan(FRAMES);
 			const got = await frames(r.dir);
 			const served = await serveHtmlPage(dir, `${name}.html`);
 			try {
@@ -284,6 +287,53 @@ describe.skipIf(process.env.MG_E2E !== '1')('captured frames of real pages', () 
 			expect(r.captured).toBeGreaterThan(0);
 			expect(r.captured).toBeLessThan(FRAMES);
 			expectSame(await frames(r.dir), await frames((await service.capture(request('webgl'))).dir));
+		} finally {
+			await other.stop();
+		}
+	}, 120_000);
+
+	it('announces to the native renderer each picture it can read, and the failure of the others', async () => {
+		const other = make('baked');
+		const { spans: _, ...pageOf } = request('dom');
+		const content = (f: number) => Math.round((f * 705_600_000) / FPS);
+		const frames24 = await frames((await service.capture(request('dom'))).dir);
+		try {
+			// Twice: from the page, then from the store. Frame 9 twice (a held picture), 7 and 9 look the same.
+			for (let round = 0; round < 2; round++) {
+				const got = new Map<number, Promise<void>>();
+				const wanted = [3, 7, 9, 9];
+				await bakeFrames(
+					other,
+					{ key: 'k', width: W, height: H, frames: wanted.map((f) => ({ content: content(f) })) },
+					pageOf,
+					(m) => {
+						if ('error' in m) throw new Error(m.error.message);
+						const bytes = readFileSync(m.path);
+						for (const p of m.pictures) {
+							const data = bytes.subarray(p.offset, p.offset + p.size);
+							expect(p.codec).toBe(1);
+							expect(p.offset % 8).toBe(0);
+							got.set(
+								p.index,
+								packer
+									.straight({ x: 0, y: 0, w: p.width, h: p.height, codec: p.codec, data }, p.width, p.height)
+									.then((px) => {
+										const f = frames24[wanted[p.index]!]!;
+										expect([p.x, p.y, p.width, p.height]).toEqual(f.box);
+										expect(px.length).toBe(f.pixels.length);
+									}),
+							);
+						}
+					},
+				);
+				expect([...got.keys()].sort()).toEqual([0, 1, 2, 3]);
+				await Promise.all(got.values());
+			}
+			const errors: unknown[] = [];
+			await bakeFrames(other, { key: 'k2', width: W / 2, height: H / 2, frames: null }, pageOf, (m) =>
+				errors.push(m),
+			);
+			expect(errors).toEqual([{ key: 'k2', error: expect.objectContaining({ code: 'INVALID_SPEC' }) }]);
 		} finally {
 			await other.stop();
 		}

@@ -56,8 +56,8 @@ export type CaptureOptions = {
 	/** Pages at once at most (a job's CPU slots); the engine's own bound applies too. */
 	lanes?: number;
 	onProgress?(done: number, total: number): void;
-	/** A wanted frame can be read from `<dir>/pictures.bin`: the frames of the store first, then each one captured. */
-	onFrame?(frame: number, picture: StoredPicture, dir: string): void;
+	/** A wanted frame can be read from the file `path`: the frames of the store first, then each one captured. */
+	onFrame?(frame: number, picture: StoredPicture, path: string): void;
 	log?(line: string): void;
 };
 
@@ -273,7 +273,7 @@ export class WebCaptureService {
 		const missing: number[] = [];
 		for (const s of normaliseSpans(req.spans, req.frameCount))
 			for (let f = s.start; f < s.end; f++)
-				if (store.has(f)) o.onFrame?.(f, store.index.pictures[store.index.frames[f]!]!, dir);
+				if (store.has(f)) o.onFrame?.(f, store.index.pictures[store.index.frames[f]!]!, store.file);
 				else missing.push(f);
 		const result = (pictures: number, every: boolean): CaptureResult => ({
 			key,
@@ -589,7 +589,7 @@ class CaptureTask {
 
 	private give(frame: number, picture: number): void {
 		this.store.setFrame(frame, picture);
-		this.o.onFrame?.(frame, this.store.index.pictures[picture]!, this.store.dir);
+		this.o.onFrame?.(frame, this.store.index.pictures[picture]!, this.store.file);
 	}
 
 	/** The number of a picture in the store, packing it when it is new. */

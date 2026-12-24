@@ -142,7 +142,7 @@ const zstdDecompress = (zlib as unknown as { zstdDecompress?: Decompress }).zstd
 /** One store of a directory. One writer at a time (`WebCaptureService` serialises them by key). */
 export class FrameStore {
 	private readonly byDigest = new Map<string, number>();
-	private file: FileHandle | null = null;
+	private writing: FileHandle | null = null;
 	private opening: Promise<FileHandle> | null = null;
 	private flushed = true;
 	private failed: Error | null = null;
@@ -189,6 +189,11 @@ export class FrameStore {
 		} catch {
 			return null;
 		}
+	}
+
+	/** The file of the pictures. */
+	get file(): string {
+		return join(this.dir, 'pictures.bin');
 	}
 
 	has(frame: number): boolean {
@@ -255,8 +260,8 @@ export class FrameStore {
 	}
 
 	async close(): Promise<void> {
-		const f = this.file;
-		this.file = this.opening = null;
+		const f = this.writing;
+		this.writing = this.opening = null;
 		await f?.close();
 	}
 
@@ -265,12 +270,12 @@ export class FrameStore {
 		const p = this.index.pictures[n];
 		if (!p) throw new RangeError(`The store has no picture ${n}`);
 		const data = Buffer.alloc(p.size);
-		const f = this.file ?? (await open(join(this.dir, 'pictures.bin'), 'r'));
+		const f = this.writing ?? (await open(this.file, 'r'));
 		try {
 			const { bytesRead } = await f.read(data, 0, p.size, p.offset);
 			if (bytesRead !== p.size) throw new Error('Damaged frame store: a picture is cut short');
 		} finally {
-			if (f !== this.file) await f.close();
+			if (f !== this.writing) await f.close();
 		}
 		const { x, y, w, h, codec } = p;
 		return { x, y, w, h, codec, data };
@@ -297,13 +302,13 @@ export class FrameStore {
 	private handle(): Promise<FileHandle> {
 		this.opening ??= (async () => {
 			await mkdir(this.dir, { recursive: true });
-			const path = join(this.dir, 'pictures.bin');
+			const path = this.file;
 			// Written from the start again: an index left there describes other bytes.
 			if (this.empty) await rm(join(this.dir, 'index.bin'), { force: true });
 			// (`r+` does not create the file, `a` does not write at a position)
 			await (await open(path, 'a')).close();
-			this.file = await open(path, 'r+');
-			return this.file;
+			this.writing = await open(path, 'r+');
+			return this.writing;
 		})();
 		return this.opening;
 	}
