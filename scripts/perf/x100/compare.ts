@@ -6,6 +6,8 @@
 // (what golden.ts and run.ts write; `<golden dir>/frames`) or a video. A video's first frame is sequence frame
 // `--ref-start` / `--cand-start` (default 0); `--every N` compares every Nth frame. Frames both sides have are compared;
 // frames of a reference folder the candidate lacks fail the comparison unless `--partial`.
+// `--baseline <compare.json>` (an earlier comparison with the same reference): a frame outside the limits there still
+// passes when it is no worse now; it is reported as `known`.
 // Writes <out>/compare.json and <out>/worst.png (reference | candidate | difference × 8, the worst frames first).
 import { spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
@@ -45,6 +47,14 @@ export function pictureFailures(m: PictureMetrics, profile: string): string[] {
 	if (!(m.over24 < LIMITS.over24)) out.push(`over 24/255 ${m.over24.toFixed(4)} ≥ ${LIMITS.over24}`);
 	return out;
 }
+
+/** Whether a frame is as close to the reference as it was in an earlier comparison (rounding and one glyph edge aside). */
+export const noWorse = (m: PictureMetrics, was: PictureMetrics): boolean =>
+	m.ssim >= was.ssim - 0.0005 &&
+	m.worstTile.ssim >= was.worstTile.ssim - 0.01 &&
+	m.within3 >= was.within3 - 0.002 &&
+	m.mean <= was.mean * 1.05 + 0.02 &&
+	m.over24 <= was.over24 * 1.05 + 0.0002;
 
 const SOUND = new Set(['.wav', '.flac', '.m4a', '.aac', '.opus']);
 
@@ -152,7 +162,7 @@ function paste(to: Rgba8, img: Rgba8, x: number, y: number) {
 		to.data.set(img.data.subarray(r * img.width * 4, (r + 1) * img.width * 4), ((y + r) * to.width + x) * 4);
 }
 
-type Row = { frame: number; m: PictureMetrics; failures: string[] };
+type Row = { frame: number; m: PictureMetrics; failures: string[]; known?: true };
 /** Worst first: by how far the frame is past its limits, then by its worst tile. */
 const badness = (r: Row) =>
 	r.failures.length * 10 + r.m.over24 * 100 + (1 - r.m.ssim) * 20 + (1 - r.m.worstTile.ssim);
@@ -167,7 +177,13 @@ export async function compareFrames(opts: {
 	worst: number;
 	partial?: boolean;
 	sheet?: string;
+	baseline?: string;
 }) {
+	const was = new Map<number, PictureMetrics>(
+		opts.baseline
+			? (JSON.parse(readFileSync(opts.baseline, 'utf8')).rows as Row[]).map((r) => [r.frame, r.m])
+			: [],
+	);
 	const a = source(opts.ref, opts.refStart ?? 0);
 	const b = source(opts.cand, opts.candStart ?? 0);
 	const has = new Set(b.frames);
@@ -184,7 +200,9 @@ export async function compareFrames(opts: {
 		if (cand.width !== img.width || cand.height !== img.height)
 			throw new Error(`frame ${frame}: ${cand.width}×${cand.height}, reference ${img.width}×${img.height}`);
 		const m = comparePictures(img, cand);
-		const row = { frame, m, failures: pictureFailures(m, opts.profile) };
+		const row: Row = { frame, m, failures: pictureFailures(m, opts.profile) };
+		const before = was.get(frame);
+		if (row.failures.length && before && noWorse(m, before)) row.known = true;
 		rows.push(row);
 		if (opts.sheet && m.max > 0) {
 			kept.push({ row, cells: [img, cand, diffImage(img, cand)].map((i) => shrink(i, 640)) });
@@ -206,7 +224,7 @@ export async function compareFrames(opts: {
 		}
 		writeFileSync(opts.sheet, encodePng(sheet));
 	}
-	const failed = rows.filter((r) => r.failures.length);
+	const failed = rows.filter((r) => r.failures.length && !r.known);
 	return {
 		pass: failed.length === 0 && missing.length === 0 && rows.length > 0,
 		compared: rows.length,
@@ -293,18 +311,20 @@ async function main() {
 		profile,
 		worst: Number(arg('worst') ?? 12),
 		partial: flag('partial'),
+		baseline: arg('baseline'),
 		...(out ? { sheet: join(out, 'worst.png') } : {}),
 	});
 	save({ profile, limits: LIMITS, ref, cand, ...r });
-	for (const { frame, m, failures } of r.rows)
+	for (const { frame, m, failures, known } of r.rows)
 		console.log(
-			`${failures.length ? 'FAIL' : 'ok  '} ${String(frame).padStart(6)}  SSIM ${m.ssim.toFixed(4)}  tile ${m.worstTile.ssim.toFixed(2)}  PSNR ${m.psnr.toFixed(1).padStart(5)}  max ${String(m.max).padStart(3)}  mean ${m.mean.toFixed(3)}  ≤3 ${m.within3.toFixed(4)}  >24 ${m.over24.toFixed(5)}${failures.length ? `  ${failures.join('; ')}` : ''}`,
+			`${known ? 'known' : failures.length ? 'FAIL ' : 'ok   '} ${String(frame).padStart(6)}  SSIM ${m.ssim.toFixed(4)}  tile ${m.worstTile.ssim.toFixed(2)}  PSNR ${m.psnr.toFixed(1).padStart(5)}  max ${String(m.max).padStart(3)}  mean ${m.mean.toFixed(3)}  ≤3 ${m.within3.toFixed(4)}  >24 ${m.over24.toFixed(5)}${failures.length ? `  ${failures.join('; ')}` : ''}`,
 		);
-	const failed = r.rows.filter((x) => x.failures.length).length;
+	const failed = r.rows.filter((x) => x.failures.length && !x.known).length;
+	const known = r.rows.filter((x) => x.known).length;
 	if (r.missing.length)
 		console.log(`${r.missing.length} reference frames are missing: ${r.missing.slice(0, 20).join(', ')}`);
 	console.log(
-		`${r.pass ? 'PASS' : 'FAIL'} ${r.compared - failed} of ${r.compared} frames within the ${profile} limits`,
+		`${r.pass ? 'PASS' : 'FAIL'} ${r.compared - failed} of ${r.compared} frames within the ${profile} limits${known ? ` (${known} of them only no worse than the baseline)` : ''}`,
 	);
 	return r.pass;
 }

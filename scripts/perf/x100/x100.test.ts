@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { encodePng, rgba8 } from '../../../packages/testkit/src/index.ts';
 import { requireTool } from '../../../packages/testkit/src/oracle.ts';
-import { compareFrames, pictureFailures } from './compare.ts';
+import { compareFrames, noWorse, pictureFailures } from './compare.ts';
 import { type DocSequence, pickFrames, pickRanges } from './features.ts';
 import { frameFile } from './manifest.ts';
 import { comparePictures, compareSound } from './metrics.ts';
@@ -60,6 +60,16 @@ describe('x100 comparator', () => {
 		expect(m.ssim).toBeGreaterThan(0.95);
 		expect(m.worstTile.y).toBeGreaterThanOrEqual(128);
 		expect(pictureFailures(m, 'parity').join()).toContain('over 24/255');
+	});
+
+	it('takes a known difference for no worse, never a larger one', () => {
+		const at = (k: number) =>
+			comparePictures(
+				picture(),
+				picture((v, x) => v + (x % 40 === 0 ? k : 0)),
+			);
+		expect(noWorse(at(30), at(30))).toBe(true);
+		expect(noWorse(at(60), at(30))).toBe(false);
 	});
 
 	it('fails a candidate folder that lacks a reference frame', async (ctx) => {
