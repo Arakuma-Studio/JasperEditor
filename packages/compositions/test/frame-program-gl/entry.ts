@@ -13,6 +13,7 @@ import {
 	sourceUseOf,
 	UNIFORM_WORDS,
 } from '@jasper/frame-program';
+import { Executor as PreviewExecutor, RangeState } from '@jasper/preview/executor';
 
 const QUAD = `#version 300 es
 out vec2 v_uv;
@@ -298,6 +299,7 @@ const base64 = (px: Uint8Array) => {
 
 declare global {
 	var runFrames: (range: string, pictures: Pictures) => string[];
+	var runPreview: typeof runFrames;
 }
 globalThis.runFrames = (bytes, pictures) => {
 	const range = decodeRange(bytesOf(bytes));
@@ -308,5 +310,43 @@ globalThis.runFrames = (bytes, pictures) => {
 		return last;
 	});
 	x.gl.getExtension('WEBGL_lose_context')?.loseContext();
+	return out;
+};
+
+/** The same with the executor of the Program monitor. */
+globalThis.runPreview = (bytes, pictures) => {
+	const range = decodeRange(bytesOf(bytes));
+	const gl = document.createElement('canvas').getContext('webgl2', { antialias: false })!;
+	const x = new PreviewExecutor(gl);
+	const state = new RangeState(range.tables);
+	const uploaded = new Map<string, ReturnType<typeof x.textures.take>>();
+	const { width, height } = range.header;
+	const get = (id: string) => {
+		const p = pictures[id];
+		if (!p) return null;
+		const had = uploaded.get(id);
+		if (had) return had;
+		const t = x.textures.take(p.width, p.height, gl.RGBA8, { mips: true });
+		gl.bindTexture(gl.TEXTURE_2D, t.t);
+		gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, p.width, p.height, gl.RGBA, gl.UNSIGNED_BYTE, bytesOf(p.rgba));
+		uploaded.set(id, t);
+		return t;
+	};
+	let last = '';
+	const out = range.frames.map((f) => {
+		if (f.same) return last;
+		const t = x.draw(state, f, { get: (_, u) => get(`${u.source}:${u.index}`) ?? get(`${u.source}`) });
+		const px = new Uint8Array(width * height * 4);
+		if (t) {
+			const read = x.read(t);
+			for (let i = 0; i < px.length; i++) px[i] = read[i % read.length]!;
+		}
+		for (let i = 3; i < px.length; i += 4) px[i] = 255;
+		const e = gl.getError();
+		if (e) throw new Error(`frame ${f.frame}: GL error ${e}`);
+		last = base64(px);
+		return last;
+	});
+	gl.getExtension('WEBGL_lose_context')?.loseContext();
 	return out;
 };

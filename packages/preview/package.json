@@ -5,7 +5,8 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./worker": "./src/worker.ts"
+    "./worker": "./src/worker.ts",
+    "./executor": "./src/gl/executor.ts"
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json --noEmit",

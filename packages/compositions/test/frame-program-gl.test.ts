@@ -85,7 +85,7 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 	}
 
 	/** A frame of a scene's commands; `without` = what it needs and has no producer for in this test. */
-	async function frameOf(commands: Scene['commands'], frame: number, scale = 1) {
+	function planned(commands: Scene['commands'], start: number, count = 1, scale = 1) {
 		const files = new Map<string, string>();
 		const asset = (kind: 'image' | 'video', file: string, w: number, h: number) =>
 			fxAsset({ base: 'http://x', dir } as never, kind, file, w, h);
@@ -108,12 +108,9 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 				resolveFont: () => 'x',
 			},
 		);
-		const range = planRange(doc, { start: frame, end: frame + 1, scale, bakes: noBakes });
-		const record = range.frames[0]!;
-		const without = record.unsupported.map((u) => u.feature);
-		if (without.length) return { without };
+		const range = planRange(doc, { start, end: start + count, scale, bakes: noBakes });
 		const pictures: Pictures = {};
-		for (const { source, index } of record.sources) {
+		for (const { source, index } of range.frames.flatMap((f) => f.sources)) {
 			const s = range.tables.sources[source]!;
 			if (s.kind === 'image')
 				pictures[source] = picture(files.get(s.mediaId) === 'card.png' ? goldenCard() : goldenTile());
@@ -122,6 +119,13 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 					rgba8(GW, GH, movie.subarray(index * GW * GH * 4, (index + 1) * GW * GH * 4)),
 				);
 		}
+		return { range, pictures };
+	}
+	async function frameOf(commands: Scene['commands'], frame: number, scale = 1) {
+		const { range, pictures } = planned(commands, frame, 1, scale);
+		const record = range.frames[0]!;
+		const without = record.unsupported.map((u) => u.feature);
+		if (without.length) return { without };
 		const [image] = await draw(range, pictures);
 		return { without, image: image!, passes: record.passes.length };
 	}
@@ -140,6 +144,21 @@ describe.runIf(CHROME)('frame program in WebGL2', () => {
 				expect(Tolerance.accepts(t, d), `${formatDiff(d)} (needs ${Tolerance.format(t)})`).toBe(true);
 			},
 		);
+
+	// Program monitor: @jasper/preview keeps results between frames, draws onto bases and reuses targets.
+	it.each(
+		SCENES.filter((s) => !s.options?.isPreview && !BAKED[s.name] && (HAS_FFMPEG || !MOVIE.has(s.name))).map(
+			(s) => [s.name, s] as const,
+		),
+	)("%s: the preview's executor gives exactly these pictures, frame after frame", async (_, scene) => {
+		const { range, pictures } = planned(scene.commands, scene.frame, 4);
+		const bytes = Buffer.from(encodeRange(range)).toString('base64');
+		const [plain, kept] = await page.evaluate(([b, p]) => [runFrames(b, p), runPreview(b, p)], [
+			bytes,
+			pictures,
+		] as const);
+		expect(kept!.map((px, i) => px === plain![i])).toEqual([true, true, true, true]);
+	});
 
 	const cmd = (c: Record<string, unknown>) => c as unknown as Command;
 	type Fx = [effectId: string, params: Record<string, unknown>];

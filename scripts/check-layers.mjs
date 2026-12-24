@@ -170,7 +170,7 @@ const LAYERS = {
 			'@jasper/audio-fx',
 			'@jasper/expressions',
 		],
-		testDeps: ['@jasper/testkit'],
+		testDeps: ['@jasper/testkit', '@jasper/preview'],
 		forbid: [...BROWSER_LAYER, 'uiLibs', 'tailwind', 'anime'],
 		note: 'the Remotion bundle: no session, ui, engine-client or Tailwind',
 	},
