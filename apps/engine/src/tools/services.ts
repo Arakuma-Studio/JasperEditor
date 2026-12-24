@@ -262,6 +262,7 @@ export async function createCoreServices(
 		onUse: (dir) => cache.touch(dir),
 		frames: {
 			start: () => remotion.startFrameServer(),
+			ffmpeg,
 			// Only what the page could fetch from the engine itself: the signature is checked as there.
 			resolve: async (src) => {
 				const own = `${origin()}/`;

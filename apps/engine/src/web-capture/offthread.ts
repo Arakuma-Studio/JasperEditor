@@ -1,10 +1,13 @@
 // Video frames for captured pages. Remotion's <OffthreadVideo>, and its <Video> for files a browser cannot decode, ask
 // `http://localhost:<remotion_proxyPort>/proxy?src=…&time=…` for each frame. This server answers from the same frame
 // extractor a Remotion render starts, so the pixels are the same, with one difference: Remotion downloads the whole
-// source file from the engine first, and here a file of this computer is read where it is.
+// source file from the engine first, and here a file of this computer is read where it is. ProRes files are read many
+// frames at a time instead (intra-frames.ts), with the same pixels.
 import { createServer, get, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { z } from 'zod';
+import type { Ffmpeg } from '../tools/ffmpeg.ts';
+import { IntraFrames } from './intra-frames.ts';
 
 /** The parts of `RenderInternals.prepareServer`'s result used here. */
 type FrameServer = {
@@ -18,6 +21,7 @@ export type FrameExtractorOptions = {
 	start(): Promise<FrameServer>;
 	/** The local file of a source the page may read; null = Remotion's server fetches it. */
 	resolve(src: string): Promise<string | null>;
+	ffmpeg: Ffmpeg;
 	log?(line: string): void;
 };
 
@@ -47,7 +51,11 @@ export class FrameExtractor {
 	private asked = 0;
 	private timer: NodeJS.Timeout | null = null;
 
-	constructor(private readonly o: FrameExtractorOptions) {}
+	private readonly intra: IntraFrames;
+
+	constructor(private readonly o: FrameExtractorOptions) {
+		this.intra = new IntraFrames(o.ffmpeg);
+	}
 
 	/** The port pages use as `remotion_proxyPort`. */
 	port(): Promise<number> {
@@ -65,10 +73,12 @@ export class FrameExtractor {
 		if (this.timer) clearTimeout(this.timer);
 		this.server.close();
 		this.server.closeAllConnections();
+		this.intra.stop();
 		await this.end();
 	}
 
 	private async end(): Promise<void> {
+		this.intra.clear();
 		const frames = this.frames;
 		this.frames = null;
 		await frames?.then((f) => f.closeServer(true)).catch(() => undefined);
@@ -100,12 +110,17 @@ export class FrameExtractor {
 	}
 
 	private async extract(q: z.infer<typeof QuerySchema>, url: URL, res: ServerResponse): Promise<void> {
+		const file = await this.o.resolve(q.src);
+		const own = file && (await this.intra.picture(file, q.time, q.transparent === 'true'));
+		if (own) {
+			send(res, own);
+			return;
+		}
 		this.frames ??= this.o.start();
 		const frames = await this.frames.catch((e: unknown) => {
 			this.frames = null;
 			throw e;
 		});
-		const file = await this.o.resolve(q.src);
 		if (file === null) {
 			await new Promise<void>((resolve, reject) => {
 				get(`http://localhost:${frames.offthreadPort}${url.pathname}${url.search}`, (from) => {
@@ -123,7 +138,11 @@ export class FrameExtractor {
 			transparent: q.transparent === 'true',
 			tone_mapped: q.toneMapped === 'true',
 		});
-		const type = picture[0] === 0x89 ? 'image/png' : 'image/bmp';
-		res.writeHead(200, { 'content-type': type, 'content-length': picture.byteLength }).end(picture);
+		send(res, picture);
 	}
+}
+
+function send(res: ServerResponse, picture: Uint8Array): void {
+	const type = picture[0] === 0x89 ? 'image/png' : 'image/bmp';
+	res.writeHead(200, { 'content-type': type, 'content-length': picture.byteLength }).end(picture);
 }
