@@ -224,6 +224,8 @@ export type MixPass1Request = {
 	length: number;
 	outputLayout?: Layout;
 	normalize: { targetLufs: number; truePeakDb: number } | null;
+	/** `track-inputs`: the clips as they reach their tracks (mixdown.ts `MixdownOptions.tap`). */
+	tap?: 'track-inputs';
 	scratchDir: string;
 };
 
@@ -271,6 +273,7 @@ export async function runMeasureOp<O extends MeasureOp>(
 				length: req.length,
 				...(req.outputLayout ? { outputLayout: req.outputLayout } : {}),
 				normalize: req.normalize,
+				...(req.tap ? { tap: req.tap } : {}),
 				scratchDir: req.scratchDir,
 				...(env.signal ? { signal: env.signal } : {}),
 				...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),

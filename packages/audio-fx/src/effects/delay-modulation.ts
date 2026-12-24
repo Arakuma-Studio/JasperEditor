@@ -1,7 +1,7 @@
 // "Delay and Echo" and "Modulation" DSP (catalogue: packages/project/src/registry/audio/delay-modulation.ts), ported
 // from filmcraft `effects/time.rs` Delay and `effects/modulation.rs`. Modulated delays read with linear
 // interpolation; feedback loops are bounded (|g| < 1, or saturating for the Analog Delay).
-import { EffectBase, type ProcessorFactory } from '../core/effect.ts';
+import { type AudioKernel, EffectBase, type ProcessorFactory } from '../core/effect.ts';
 import { dbToGain, flush32 } from '../core/math.ts';
 import { Smoothed } from '../core/smooth.ts';
 import { AllPass1, coef, DelayLine, Envelope, Lfo, OnePole, uniSine, uniTri } from '../core/util.ts';
@@ -58,6 +58,16 @@ export class Delay extends EffectBase {
 	reset(): void {
 		for (const l of this.lines) l.reset();
 		snapAll([this.time, this.feedback, this.mix]);
+	}
+
+	kernel(): AudioKernel {
+		return {
+			kind: 'delay',
+			delay: this.time.value(),
+			capacity: this.lines[0]!.size,
+			feedback: this.feedback.value(),
+			mix: this.mix.value(),
+		};
 	}
 
 	process(ch: readonly Float32Array[], start: number, end: number): void {

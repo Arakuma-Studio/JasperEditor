@@ -3,7 +3,7 @@
 
 import { balanceGains, panMonoGains as constantPowerPan } from '@jasper/audio-dsp';
 import { Biquad, type Coeffs, designBiquad } from '../core/biquad.ts';
-import { EffectBase, type ProcessorFactory } from '../core/effect.ts';
+import { type AudioKernel, EffectBase, type ProcessorFactory } from '../core/effect.ts';
 import { dbToGain, flush32 } from '../core/math.ts';
 import { Smoothed } from '../core/smooth.ts';
 import { DelayLine } from '../core/util.ts';
@@ -275,6 +275,17 @@ export class StereoWidth extends EffectBase {
 	reset(): void {
 		this.width.snap();
 	}
+	kernel(): AudioKernel {
+		const w = 0.5 * this.width.value();
+		if (this.channels === 1) return { kind: 'matrix', rows: [[1]] };
+		const rows = Array.from({ length: this.channels }, (_, o) =>
+			Array.from({ length: this.channels }, (_, c) =>
+				o < 2 && c < 2 ? (o === c ? 0.5 + w : 0.5 - w) : +(o === c),
+			),
+		);
+		return { kind: 'matrix', rows };
+	}
+
 	process(ch: readonly Float32Array[], start: number, end: number): void {
 		const l = ch[0];
 		const r = this.channels > 1 ? ch[1] : undefined;

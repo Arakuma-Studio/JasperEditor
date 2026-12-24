@@ -2,7 +2,7 @@
 // (ours).
 import { defaultChannelWeights, kPrefilter, kRlb, LoudnessMeter } from '@jasper/audio-dsp';
 import { Biquad, type Coeffs, designBiquad, IDENTITY, magnitudeDb } from '../../core/biquad.ts';
-import { EffectBase } from '../../core/effect.ts';
+import { type AudioKernel, EffectBase } from '../../core/effect.ts';
 import { dbToGain, linDb } from '../../core/math.ts';
 import { Smoothed } from '../../core/smooth.ts';
 import { coef, OnePole } from '../../core/util.ts';
@@ -288,6 +288,15 @@ export class Mute extends EffectBase {
 	reset(): void {
 		this.g.snap();
 	}
+	kernel(): AudioKernel {
+		const n = this.channels;
+		const g = this.g.value();
+		return {
+			kind: 'matrix',
+			rows: Array.from({ length: n }, (_, o) => Array.from({ length: n }, (_, c) => (o === c ? g : 0))),
+		};
+	}
+
 	process(ch: readonly Float32Array[], start: number, end: number): void {
 		const nch = Math.min(ch.length, this.channels);
 		for (let i = start; i < end; i++) {

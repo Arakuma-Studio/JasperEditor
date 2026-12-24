@@ -56,6 +56,7 @@ import {
 import { hasSoxr, resamplerArgs } from '../audio/decode.ts';
 import { type DeliveryCodec, measureEncodedAudio, needsDecodedCheck } from '../audio/deliver.ts';
 import { layoutOf, type MixdownResult, type MixSource, renderMixdown } from '../audio/mixdown.ts';
+import { describeEngine } from '../audio/native/mix.ts';
 import type { UrlSigner } from '../auth/signed-url.ts';
 import type { CacheService } from '../cache/service.ts';
 import { writeHdrBoxes } from '../color/hdr-boxes.ts';
@@ -2591,20 +2592,21 @@ export class ExportService {
 			// every export mixes on a worker, an audio-only one too (its mix's progress comes back from the worker): a
 			// minutes-long mix on the main thread held the engine's event loop (p50 43–52 ms, max 4.2–4.9 s on the PC's
 			// audio-only exports), so requests and MCP health probes went unanswered (wp-note export-performance §15)
-			const pass1 = await workers.mixPass1(
-				{
-					// the mixer reads the audio, the Mix and the settings: the picture's tracks stay here
-					snapshot: { ...planned.snapshot, videoTracks: [] },
-					media,
-					range: planned.range,
-					...(pieces ? { pieces } : {}),
-					length,
-					outputLayout,
-					normalize: o.normalize ?? null,
-					scratchDir,
-				},
-				opts.onProgress ? onProgress : undefined,
-			);
+			const pass1 = () =>
+				workers.mixPass1(
+					{
+						// the mixer reads the audio, the Mix and the settings: the picture's tracks stay here
+						snapshot: { ...planned.snapshot, videoTracks: [] },
+						media,
+						range: planned.range,
+						...(pieces ? { pieces } : {}),
+						length,
+						outputLayout,
+						normalize: o.normalize ?? null,
+						scratchDir,
+					},
+					opts.onProgress ? onProgress : undefined,
+				);
 			return renderMixdown({
 				ff: this.deps.ff,
 				snapshot: planned.snapshot,
@@ -2623,11 +2625,13 @@ export class ExportService {
 				onSpawn: ctx.trackChild,
 				onProgress,
 				pass1,
+				mixClip: (req) => workers.mixPass1(req),
 				runner: workers.runner,
 			});
 		});
 		const d = mix.normalized?.delivery;
 		const t = (ms: number) => `${Math.round(ms)} ms`;
+		ctx.log(describeEngine(mix.engine));
 		ctx.log(
 			d
 				? `audio: mixed (${t(mix.mixMs ?? 0)}) and delivered in ${t(performance.now() - t0)} — ${d.passes} passes (${t(d.timings.passesMs)}: ${d.passKinds.converge} converging, ${d.passKinds.alternative} lower-ceiling candidates, ${d.passKinds.probe} probes, ${d.passKinds.rewrite} rewritten), ${d.encodePasses} encodes (${t(d.timings.encodeMs)} summed), decoded checks ${t(d.timings.decodeMs)}${d.cached ? ', reused an earlier delivery of this mix' : ''}${d.encoded ? ', the checked encode is muxed as it is' : ''}`

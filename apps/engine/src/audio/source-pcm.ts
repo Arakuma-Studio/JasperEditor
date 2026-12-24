@@ -9,10 +9,12 @@
 //
 // The grid only fits clips that play a file as it is (rate 1, forwards, not re-interpreted) from containers whose
 // timestamps are exact to the sample; the others keep one decoder per clip (`clipDecodeArgs`).
+import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { cpus } from 'node:os';
 import type { AudioStream, ClipReader, Rational, RenderAudioClip } from '@jasper/project';
 import { FLICKS_PER_SECOND, flicksPerFrame, frameToSample } from '@jasper/project';
+import { fingerprintFile } from '../media/fingerprint.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { ToolError } from '../tools/process.ts';
 import { needsSampleExactDecode, resamplerArgs } from './decode.ts';
@@ -55,7 +57,27 @@ export type PcmSpan = {
 	map: number[];
 };
 
-function stampOf(path: string): string | null {
+/** Changes when the samples of a chunk would (`chunkArgs`, the file format of audio/native). */
+const CHUNK_VERSION = 1;
+const fingerprints = new Map<string, Promise<string>>();
+
+/** Name of a decoded source by its content, stream and rate (40 hex digits): the folder of its chunks on disk. */
+export async function sourceKey(s: PcmSource): Promise<string> {
+	const id = `${s.path}|${s.stamp}`;
+	let p = fingerprints.get(id);
+	if (!p) {
+		if (fingerprints.size > 5000) fingerprints.clear();
+		p = fingerprintFile(s.path).then((f) => f.fingerprint);
+		fingerprints.set(id, p);
+		p.catch(() => fingerprints.delete(id));
+	}
+	return createHash('sha1')
+		.update(JSON.stringify([CHUNK_VERSION, await p, s.stamp, s.stream, s.channels, s.sampleRate, s.soxr]))
+		.digest('hex');
+}
+
+/** Size and modification time of a file (null: unreadable). */
+export function stampOf(path: string): string | null {
 	try {
 		const st = statSync(path);
 		return `${st.size}-${st.mtimeMs}`;

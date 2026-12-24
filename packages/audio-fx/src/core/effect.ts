@@ -10,6 +10,50 @@ import { audioEffectSpec, type EffectSpec, type ParamSpec, type ParamValue } fro
 /** A parameter value as stored in documents (numbers, booleans, enum option ids) or a numeric index. */
 export type ParamInput = ParamValue;
 
+/**
+ * What a processor with constant settings does, as numbers (`AudioProcessor.kernel`): the native renderer runs it
+ * without knowing the effect (`native/audio/crates/jasper-audio-cli/src/fx.rs`, the twin of each `process`).
+ */
+export type AudioKernel =
+	/** Biquads `[b0 b1 b2 a1 a2]` in series, then a gain; `blend`: each section's output is `x + (y − x)`. */
+	| { kind: 'sections'; sections: number[][]; blend: boolean; gain: number }
+	| {
+			kind: 'distortion';
+			curve: number;
+			drive: number;
+			bias: number;
+			dc: number;
+			/** One-pole low-pass coefficient; absent = open. */
+			tone?: number;
+			output: number;
+			mix: number;
+	  }
+	/** `delay` and `capacity` in samples. */
+	| { kind: 'delay'; delay: number; capacity: number; feedback: number; mix: number }
+	| {
+			kind: 'reverb';
+			lengths: number[];
+			gains: number[];
+			capacity: number;
+			preDelay: number;
+			preCapacity: number;
+			damping: number;
+			mix: number;
+	  }
+	| {
+			kind: 'compressor';
+			threshold: number;
+			ratio: number;
+			knee: number;
+			attack: number;
+			release: number;
+			/** RMS detector coefficient; absent = peak. */
+			rms?: number;
+			makeup: number;
+	  }
+	/** Output channels from input channels. */
+	| { kind: 'matrix'; rows: number[][] };
+
 export interface AudioProcessor {
 	/** Registry id (`jasper.audio.*`). */
 	readonly id: string;
@@ -30,6 +74,8 @@ export interface AudioProcessor {
 	transferDb?(band: number, inputDb: number): number | null;
 	/** Live meter values (gain reduction in dB per band, ≤ 0) for the Effect Controls meters. */
 	meters?(): readonly number[];
+	/** What `process` does while no parameter moves, from a reset state; null or absent = only `process` can say. */
+	kernel?(): AudioKernel | null;
 }
 
 export type ProcessorFactory = (sampleRate: number, channels: number) => AudioProcessor;

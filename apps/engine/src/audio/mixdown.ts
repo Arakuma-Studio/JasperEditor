@@ -26,11 +26,13 @@ import {
 	type RenderAudioClip,
 	type RenderSnapshot,
 } from '@jasper/project';
+import type { MixPass1Request } from '../sound-design/measure-core.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { ClipDecoders } from './clip-decoders.ts';
 import { hasSoxr } from './decode.ts';
 import {
 	type DeliveryCodec,
+	type DeliveryEngine,
 	type DeliveryOutcome,
 	type DeliveryParams,
 	type DeliveryPassRequest,
@@ -40,6 +42,7 @@ import {
 	runDeliveryPass,
 	solveDelivery,
 } from './deliver.ts';
+import { type NativeUse, startNativeMix } from './native/mix.ts';
 import { installRubberBand } from './rubberband.ts';
 
 // audio-fx: the audio effect processors (clip effects and track / submix / Mix inserts) for the offline mixer.
@@ -108,8 +111,13 @@ export type MixdownOptions = {
 	 * `loudness`): no meter runs and `loudness` is a silent summary.
 	 */
 	meter?: boolean;
-	/** The pass-1 mix, already rendered (`renderPass1`, e.g. on a worker thread): not mixed again. */
-	pass1?: MixPass1;
+	/**
+	 * Renders pass 1 with the JavaScript engine when the native one does not do this mix (default `renderPass1` on this
+	 * thread; exports use a worker thread).
+	 */
+	pass1?(): Promise<MixPass1>;
+	/** Renders one clip with the JavaScript engine for the native one (default: on this thread). */
+	mixClip?(req: MixPass1Request): Promise<MixPass1>;
 	/** Where the delivery's passes and decoded checks run (deliver.ts `DeliveryRunner`); absent = this thread. */
 	runner?: DeliveryRunner;
 };
@@ -154,6 +162,8 @@ export type MixPass1 = {
 };
 
 export type MixdownResult = {
+	/** The engine that rendered it, and why not (only) the native one. */
+	engine: NativeUse;
 	/** The WAV file (absent with `measureOnly`). */
 	path: string | null;
 	sampleRate: number;
@@ -417,70 +427,93 @@ export async function renderPass1(o: MixdownOptions): Promise<MixPass1> {
 
 /** Renders the mix of `snapshot` over `range` (see MixdownOptions). */
 export async function renderMixdown(o: MixdownOptions): Promise<MixdownResult> {
-	const p1 = o.pass1 ?? (await renderPass1(o));
+	const native = await startNativeMix(o, async (req) => {
+		const media = (id: string) => (Object.hasOwn(req.media, id) ? req.media[id]! : null);
+		const { signal, onSpawn } = o;
+		const mix =
+			o.mixClip?.(req) ?? renderPass1({ ff: o.ff, ...req, media, signal, onSpawn } as MixdownOptions);
+		return { path: (await mix).path!, headerBytes: WAV_F32_HEADER_BYTES };
+	}).catch((e: unknown) => failed(o, e));
+	if (!('engine' in native)) return deliver(o, await (o.pass1?.() ?? renderPass1(o)), native);
+	let given = false;
+	try {
+		if (o.onBlock)
+			await replay(o, native.write, native.pass1, (block, n) => {
+				given = true;
+				o.onBlock?.(block, n);
+			});
+		if (!o.measureOnly && !o.normalize) {
+			const path = join(o.scratchDir, 'mix.wav');
+			await native.write(path);
+			return { ...(await deliver(o, native.pass1, native.use)), path };
+		}
+		return await deliver(o, native.pass1, native.use, native.engine);
+	} catch (e) {
+		const use = failed(o, e);
+		if (given) throw e; // (the caller has had blocks of this render)
+		return deliver(o, await (o.pass1?.() ?? renderPass1(o)), use);
+	} finally {
+		native.close();
+	}
+}
+
+/** A failure of the native engine: the JavaScript engine renders instead, unless the render was cancelled. */
+function failed(o: MixdownOptions, e: unknown): NativeUse {
+	if (o.signal?.aborted) throw e;
+	return { native: false, reason: e instanceof Error ? e.message : String(e) };
+}
+
+/** Hands the blocks of a mix the native engine rendered to `onBlock`. */
+async function replay(
+	o: MixdownOptions,
+	write: (path: string) => Promise<void>,
+	{ channels, samples }: MixPass1,
+	onBlock: NonNullable<MixdownOptions['onBlock']>,
+): Promise<void> {
+	const path = join(o.scratchDir, `mix-blocks-${randomUUID()}.wav`);
+	try {
+		await write(path);
+		const src = await open(path, 'r');
+		try {
+			const raw = Buffer.alloc(BLOCK * channels * 4);
+			const block = Array.from({ length: channels }, () => new Float32Array(BLOCK));
+			for (let done = 0; done < samples; done += BLOCK) {
+				if (o.signal?.aborted) throw new Error('aborted');
+				const n = Math.min(BLOCK, samples - done);
+				await src.read(raw, 0, n * channels * 4, WAV_F32_HEADER_BYTES + done * channels * 4);
+				for (let c = 0; c < channels; c++)
+					for (let i = 0; i < n; i++) block[c]![i] = raw.readFloatLE((i * channels + c) * 4);
+				onBlock(
+					block.map((c) => c.subarray(0, n)),
+					n,
+				);
+			}
+		} finally {
+			await src.close();
+		}
+	} finally {
+		await rm(path, { force: true });
+	}
+}
+
+/** Delivers a mix: as it is, or normalised (`solveDelivery`); `engine` = the native engine holds the mix. */
+async function deliver(
+	o: MixdownOptions,
+	p1: MixPass1,
+	use: NativeUse,
+	engine?: DeliveryEngine,
+): Promise<MixdownResult> {
 	const { path: pass1, sampleRate: sr, channels, samples: total, mixMs } = p1;
 	const before = p1.loudness;
-	const soxr = await hasSoxr(o.ff);
-	const solveOnly = !!o.measureOnly && !!o.normalize;
-	if (!o.normalize || !pass1) {
-		return {
-			path: pass1,
-			sampleRate: sr,
-			channels,
-			samples: total,
-			loudness: before,
-			mixMs,
-			truePeakAt: p1.truePeakAt ?? null,
-		};
-	}
+	const base = { engine: use, sampleRate: sr, channels, samples: total, mixMs };
+	if (!o.normalize || (!pass1 && !engine))
+		return { ...base, path: pass1, loudness: before, truePeakAt: p1.truePeakAt ?? null };
 	const norm = o.normalize;
-	const contentHash = p1.contentHash ?? undefined;
-	if (solveOnly) {
-		// the delivery as an export of this mix would solve it (PCM: no codec), measured, nothing written
-		let outcome: DeliveryOutcome;
-		try {
-			outcome = await solveDelivery({
-				ff: o.ff,
-				pass1: { path: pass1, headerBytes: WAV_F32_HEADER_BYTES },
-				sampleRate: sr,
-				channels,
-				total,
-				before,
-				targetLufs: norm.targetLufs,
-				truePeakDb: norm.truePeakDb,
-				codec: o.deliver ?? null,
-				soxr,
-				scratchDir: o.scratchDir,
-				contentHash,
-				signal: o.signal,
-				...(o.onSpawn ? { onSpawn: o.onSpawn } : {}),
-				onProgress: (f, stage) => o.onProgress?.(0.6 + f * 0.4, stage),
-			});
-		} finally {
-			await rm(pass1, { force: true });
-		}
-		return {
-			path: null,
-			sampleRate: sr,
-			channels,
-			samples: total,
-			mixMs,
-			loudness: outcome.pcm,
-			normalized: {
-				before,
-				gainDb: outcome.params.gainDb,
-				truePeakDb: norm.truePeakDb,
-				targetLufs: norm.targetLufs,
-				delivery: outcome,
-				...(o.deliver ? { codec: o.deliver } : {}),
-			},
-		};
-	}
-	const out = join(o.scratchDir, 'mix.wav');
-	const runner = o.runner;
+	const out = o.measureOnly ? null : join(o.scratchDir, 'mix.wav');
+	const p1file = { path: pass1 ?? '', headerBytes: WAV_F32_HEADER_BYTES };
+	const runner = o.measureOnly ? undefined : o.runner;
 	// one delivery pass written to `out` (the float32 WAV every export path muxes) with its loudness
-	const write = (params: DeliveryParams, path = out) => {
-		const p1file = { path: pass1, headerBytes: WAV_F32_HEADER_BYTES };
+	const write = (params: DeliveryParams, path = out ?? '') => {
 		if (!runner)
 			return writeDeliveryWav(p1file, path, sr, channels, total, params, {
 				blockSize: BLOCK,
@@ -495,9 +528,10 @@ export async function renderMixdown(o: MixdownOptions): Promise<MixdownResult> {
 	};
 	let outcome: DeliveryOutcome;
 	try {
+		// (`measureOnly`: the delivery as an export of this mix would solve it, measured, nothing written)
 		outcome = await solveDelivery({
 			ff: o.ff,
-			pass1: { path: pass1, headerBytes: WAV_F32_HEADER_BYTES },
+			pass1: p1file,
 			sampleRate: sr,
 			channels,
 			total,
@@ -505,26 +539,23 @@ export async function renderMixdown(o: MixdownOptions): Promise<MixdownResult> {
 			targetLufs: norm.targetLufs,
 			truePeakDb: norm.truePeakDb,
 			codec: o.deliver ?? null,
-			soxr,
+			soxr: await hasSoxr(o.ff),
 			scratchDir: o.scratchDir,
-			write,
-			outPath: out,
-			contentHash,
-			...(o.parallel ? { parallel: o.parallel } : {}),
+			...(out ? { write, outPath: out } : {}),
+			...(engine ? { engine } : {}),
+			contentHash: p1.contentHash ?? undefined,
+			...(o.parallel && out ? { parallel: o.parallel } : {}),
 			...(runner ? { runner } : {}),
 			signal: o.signal,
 			...(o.onSpawn ? { onSpawn: o.onSpawn } : {}),
-			onProgress: (f, stage) => o.onProgress?.(0.9 + f * 0.1, stage),
+			onProgress: (f, stage) => o.onProgress?.(out ? 0.9 + f * 0.1 : 0.6 + f * 0.4, stage),
 		});
 	} finally {
-		await rm(pass1, { force: true });
+		if (pass1) await rm(pass1, { force: true });
 	}
 	return {
+		...base,
 		path: out,
-		sampleRate: sr,
-		channels,
-		samples: total,
-		mixMs,
 		loudness: outcome.pcm,
 		normalized: {
 			before,
