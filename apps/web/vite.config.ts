@@ -124,6 +124,8 @@ export default defineConfig({
 		},
 	},
 	preview: { host: '127.0.0.1', port: 4173 },
+	// The preview worker loads the engine of expressions only when a project has some.
+	worker: { format: 'es' },
 	build: {
 		outDir: 'dist',
 		sourcemap: true,

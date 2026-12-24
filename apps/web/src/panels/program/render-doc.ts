@@ -136,6 +136,8 @@ function fontUrlFromCatalog(
 type RenderDocInput = {
 	doc: ProjectDocument;
 	sequenceId: string;
+	/** Only what shows in these frames. */
+	range?: { start: number; end: number };
 	media: Record<string, MediaRuntime>;
 	proxyTier?: ProxyTier;
 	mediaUrl?: MediaUrlFn;
@@ -152,6 +154,7 @@ const EMPTY_SEQUENCE_SECONDS = 10;
 
 export function buildProgramDoc(input: RenderDocInput, prev: RenderDoc | null): RenderDoc {
 	const next = buildRenderSnapshot(input.doc, input.sequenceId, {
+		...(input.range ? { range: input.range } : {}),
 		resolveMedia: (asset) =>
 			resolveMediaHandle(asset, input.media[asset.id], {
 				mediaUrl: input.mediaUrl,

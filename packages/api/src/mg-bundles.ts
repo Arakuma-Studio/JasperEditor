@@ -93,6 +93,28 @@ export const MgPrerenderRequestSchema = z.object({
 });
 export type MgPrerenderRequest = z.infer<typeof MgPrerenderRequestSchema>;
 
+/** A composition page at a size, rate and with its props: what its captured pictures belong to. */
+export const MgPageSchema = MgPrerenderRequestSchema.pick({
+	mediaKey: true,
+	compositionId: true,
+	props: true,
+	width: true,
+	height: true,
+	fps: true,
+});
+export type MgPage = z.infer<typeof MgPageSchema>;
+
+/** `POST /api/mg-bundles/pictures/index`: which picture shows each composition frame; -1 = not captured yet. */
+export const MgPictureIndexSchema = z.object({ frames: z.array(z.number().int().min(-1)) });
+export type MgPictureIndex = z.infer<typeof MgPictureIndexSchema>;
+
+/** `POST /api/mg-bundles/pictures`: captured pictures by their number, as `readRasterPictures` reads them (`rect` = where they lie on the page). */
+export const MgPicturesRequestSchema = z.object({
+	page: MgPageSchema,
+	pictures: z.array(z.number().int().min(0)).min(1).max(64),
+});
+export type MgPicturesRequest = z.infer<typeof MgPicturesRequestSchema>;
+
 /** `EngineJob.result` of `mg-prerender` (and `GET /api/mg-bundles/prerender/:renderKey` when cached). */
 export const MgPrerenderResultSchema = z.object({
 	renderKey: z.string(),

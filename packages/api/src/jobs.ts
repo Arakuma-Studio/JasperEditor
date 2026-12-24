@@ -8,6 +8,7 @@ export const JOB_KINDS = [
 	'peaks',
 	'proxy',
 	'playback-audio',
+	'scrub',
 	'analysis',
 	'transcription',
 	'model-download',

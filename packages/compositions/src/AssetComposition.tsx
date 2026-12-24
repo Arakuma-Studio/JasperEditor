@@ -41,6 +41,10 @@ export function AssetComposition(props: AssetCompositionProps) {
 	const src = mediaSrc(asset, options);
 	// -1: the first stream of the playback audio (the Source monitor plays a file's first audio stream)
 	const sound = asset.playbackAudio === undefined ? null : audioSrc(asset, -1, options);
+	if (asset.kind === 'video' && props.drawnElsewhere) {
+		const own = asset.playbackAudio === undefined ? (asset.hasAudio ? src : null) : sound;
+		return <AbsoluteFill>{own ? <Audio src={own} showInTimeline={false} /> : null}</AbsoluteFill>;
+	}
 	if (asset.kind === 'video' || asset.kind === 'animated-image') {
 		return (
 			<AbsoluteFill style={{ backgroundColor: 'black' }}>

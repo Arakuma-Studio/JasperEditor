@@ -8,6 +8,7 @@ export {
 	useColorStage,
 } from './chain.ts';
 export { applyLutRgba8 } from './cpu.ts';
+export { displayLutOf } from './DisplayStage.tsx';
 export { type ColorLutParams, type CssFilterParams, colorLut, colorLutCpu, cssFilter } from './effects.ts';
 export {
 	type ColorGl,

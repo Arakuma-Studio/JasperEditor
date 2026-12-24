@@ -50,6 +50,18 @@ export function modelFormatOf(name: string): ModelFormat | null {
 	return m ? (m[1]!.toLowerCase() as ModelFormat) : null;
 }
 
+/** The format of a model from its first bytes: media URLs carry no name. */
+export function sniffModelFormat(bytes: Uint8Array): ModelFormat {
+	if (bytes[0] === 0x67 && bytes[1] === 0x6c && bytes[2] === 0x54 && bytes[3] === 0x46) return 'glb';
+	for (let i = 0; i < Math.min(bytes.length, 64); i++) {
+		const c = bytes[i]!;
+		if (c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09 || c === 0xef || c === 0xbb || c === 0xbf)
+			continue;
+		return c === 0x7b ? 'gltf' : 'obj';
+	}
+	return 'obj';
+}
+
 const DEFAULT_MATERIAL = (): ModelMaterial => ({
 	baseColor: [1, 1, 1, 1],
 	texture: null,

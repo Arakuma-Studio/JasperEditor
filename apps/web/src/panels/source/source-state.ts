@@ -12,6 +12,7 @@ import {
 	FLICKS_PER_SECOND,
 	framesToFlicks,
 	type MediaAsset,
+	type MediaHandle,
 	type ProjectDocument,
 	type ProjectItem,
 	type RenderSnapshot,
@@ -67,10 +68,37 @@ export function syntheticPreviewDoc(
 ): RenderSnapshot | null {
 	const syn = doc.synthetics[item.syntheticId];
 	if (!syn || syn.kind === 'adjustment') return null;
+	return placedDoc({ syntheticId: syn.id }, settings, frames, null, (base) => {
+		base.synthetics[syn.id] = JSON.parse(JSON.stringify(syn));
+	});
+}
+
+/** A video as a sequence of its own size and rate: what the preview engine draws in the Source monitor. */
+export function videoPreviewDoc(
+	asset: MediaAsset,
+	handle: MediaHandle,
+	frames: number,
+): RenderSnapshot | null {
+	const vs = asset.probe.streams.find((s) => s.type === 'video');
+	if (asset.kind !== 'video' || vs?.type !== 'video' || !handle.width || !handle.height) return null;
+	const settings = { width: handle.width, height: handle.height, frameRate: vs.frameRate };
+	return placedDoc({ mediaId: asset.id }, settings, frames, handle, (base) => {
+		base.media[asset.id] = asset;
+	});
+}
+
+/** A scratch project with one sequence that holds one source from its start. */
+function placedDoc(
+	source: { syntheticId: string } | { mediaId: string },
+	{ width, height, frameRate }: Pick<Sequence['settings'], 'width' | 'height' | 'frameRate'>,
+	frames: number,
+	media: MediaHandle | null,
+	add: (base: ProjectDocument) => void,
+): RenderSnapshot | null {
 	const ids = createCounterIdSource(1);
 	const base = createEmptyProject({ ids, name: 'Source' });
 	const seqId = Object.keys(base.sequences)[0]!;
-	base.synthetics[syn.id] = JSON.parse(JSON.stringify(syn));
+	add(base);
 	const { document, result } = applyTransaction(
 		base,
 		{
@@ -81,20 +109,20 @@ export function syntheticPreviewDoc(
 				{
 					type: 'sequence.updateSettings',
 					sequenceId: seqId,
-					settings: { width: settings.width, height: settings.height, frameRate: settings.frameRate },
+					settings: { width, height, frameRate },
 				} as Command,
 				{
 					type: 'clip.place',
-					source: { syntheticId: syn.id },
+					source,
 					at: 0,
-					sourceRange: { in: { flicks: 0 }, out: { flicks: framesToFlicks(frames, settings.frameRate) } },
+					sourceRange: { in: { flicks: 0 }, out: { flicks: framesToFlicks(frames, frameRate) } },
 				} as Command,
 			],
 		},
 		{ ids, now: () => '', revision: 0, registries: defaultRegistries() },
 	);
 	if (!result.ok) return null;
-	return buildRenderSnapshot(document, seqId, { resolveMedia: () => null, resolveFont: () => null });
+	return buildRenderSnapshot(document, seqId, { resolveMedia: () => media, resolveFont: () => null });
 }
 
 export function sourceAsset(doc: ProjectDocument, item: SourceItem | null): MediaAsset | null {

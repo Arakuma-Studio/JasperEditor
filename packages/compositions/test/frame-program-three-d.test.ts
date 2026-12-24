@@ -406,7 +406,13 @@ describe.runIf(CHROME)('Advanced 3D as a frame program', { timeout: 300_000 }, (
 			else if (s.kind === 'image') pictures[i] = base64(mediaPicture(s.mediaId));
 		});
 		const bytes = Buffer.from(encodeRange(range)).toString('base64');
-		const [px] = await page.evaluate(([b, p, a]) => runFrames(b, p, a), [bytes, pictures, alpha] as const);
+		const [px, kept] = await page.evaluate(([b, p, a]) => [runFrames(b, p, a)[0], runPreview(b, p)[0]], [
+			bytes,
+			pictures,
+			alpha,
+		] as const);
+		// The executor of the Program monitor draws the same; `runPreview` gives opaque pixels.
+		if (!alpha) expect(kept === px).toBe(true);
 		const { width, height } = range.header;
 		return { width, height, data: new Uint8Array(Buffer.from(px!, 'base64')) };
 	}

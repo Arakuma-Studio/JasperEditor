@@ -34,6 +34,7 @@ function groupOf(job: Pick<EngineJob, 'kind'>): JobGroupId {
 		case 'peaks':
 		case 'proxy':
 		case 'playback-audio':
+		case 'scrub':
 		case 'analysis':
 		case 'transcription':
 			return 'media';

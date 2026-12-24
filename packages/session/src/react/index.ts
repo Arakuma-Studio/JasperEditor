@@ -87,11 +87,14 @@ export function useDocument<T>(selector: (doc: ProjectDocument) => T, equality?:
 
 /**
  * The drawn document for costly views (Program monitor): like `useDocument((d) => d)`, but gesture frames arrive
- * throttled to what the views can afford (`gestureFrames`, ui-perf); commits, undo and cancels arrive at once.
+ * throttled to what the views can afford (`gestureFrames`, ui-perf), or with `hold` not at all; commits, undo and cancels
+ * arrive at once.
  */
-export function useGestureFrameDocument(): ProjectDocument {
-	const frames = gestureFrames(useSession().store);
-	return useSyncExternalStore(frames.subscribe, frames.getState, frames.getState);
+export function useGestureFrameDocument(hold = false): ProjectDocument {
+	const { store } = useSession();
+	const frames = gestureFrames(store);
+	const get = () => (hold ? store.getState().document : frames.getState());
+	return useSyncExternalStore(frames.subscribe, get, get);
 }
 
 export function useSelection(): Selection {

@@ -3,6 +3,7 @@
 // displayed picture of the graded clip there (a 5 × 5 average, 10 × 10 with Ctrl / Cmd, like Premiere's eyedropper)
 // and hands the colour to the picker. Esc or a second click on the eyedropper button cancels.
 import { useSyncExternalStore } from 'react';
+import { sampleFrame } from '../../preview-engine/current.ts';
 
 export type PickRequest = {
 	/** Identifies the armed button (so it can show its pressed state). */
@@ -113,15 +114,20 @@ const pictureOf = (host: Element): Source | null =>
  * The colour of the Program picture at a client point: the preferred clip's picture when the point is on it, else
  * the topmost clip picture under the point. `root` = the Program monitor (contains the player wrapper).
  */
-export function sampleProgram(
+export async function sampleProgram(
 	root: ParentNode,
 	clientX: number,
 	clientY: number,
 	clipId: string | null,
 	size = 5,
-): [number, number, number] | null {
-	const wrapper = root.querySelector('[data-testid="program-player-wrapper"]');
+): Promise<[number, number, number] | null> {
+	const wrapper = root.querySelector<HTMLElement>('[data-testid="program-player-wrapper"]');
 	if (!wrapper) return null;
+	const r = wrapper.getBoundingClientRect();
+	const x = ((clientX - r.left) / r.width) * wrapper.offsetWidth;
+	const y = ((clientY - r.top) / r.height) * wrapper.offsetHeight;
+	const drawn = await sampleFrame(clipId, x, y, size);
+	if (drawn !== undefined) return drawn;
 	if (clipId) {
 		const esc = typeof CSS !== 'undefined' && CSS.escape ? CSS.escape(clipId) : clipId;
 		const host = wrapper.querySelector(`[data-clip-id="${esc}"]`);

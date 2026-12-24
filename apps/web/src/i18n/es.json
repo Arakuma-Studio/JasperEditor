@@ -13908,5 +13908,8 @@
   "Web content capture": "Captura de contenido web",
   "Installed Chrome (a faster browser is downloaded on first use)": "Chrome instalado (se descarga un navegador más rápido con el primer uso)",
   "Installed Chrome (downloading a faster browser)": "Chrome instalado (descargando un navegador más rápido)",
-  "Installed Chrome": "Chrome instalado"
+  "Installed Chrome": "Chrome instalado",
+  "Drawn by the browser": "Dibujado por el navegador",
+  "GPU Preview Engine": "Motor de vista previa por GPU",
+  "Make Scrubbing Copies When Idle": "Crear copias para arrastre en los ratos libres"
 }

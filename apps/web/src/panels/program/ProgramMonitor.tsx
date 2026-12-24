@@ -48,6 +48,20 @@ import { buildMulticamViewDoc, multicamClipAt, multicamTrack } from '../../multi
 import { MulticamOverlay } from '../../multicam/MulticamOverlay.tsx';
 import { installMulticamRecorder } from '../../multicam/recorder.ts';
 import { multicamViewStore } from '../../multicam/state.ts';
+import { BrowserPictureChip } from '../../preview-engine/BrowserPictureChip.tsx';
+import { EngineFollower } from '../../preview-engine/follower.ts';
+import {
+	previewEnginePossible,
+	previewEngineSetting,
+	scrubCopiesSetting,
+} from '../../preview-engine/settings.ts';
+import { EngineCanvas, usePreviewEngine } from '../../preview-engine/use-engine.tsx';
+import {
+	createGesturePicture,
+	useGesturePictures,
+	WithGestureDoc,
+} from '../../preview-engine/use-gesture-pictures.ts';
+import { useScrubCopies } from '../../preview-engine/use-scrub-copies.ts';
 import { usePlaybackPreviews } from '../../previews/hooks.ts';
 import { registerProgramPerf } from '../../previews/perf.ts';
 import { useHeardDocument } from '../../proposals/state.ts';
@@ -142,8 +156,10 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 	const overlays = useRegistry(programOverlays);
 	const gamutEnabled = useStoreSelector(gamutOverlay, (s) => s.enabled);
 	const seqId = useSessionState((s) => s.activeSequenceId);
-	// gesture frames reach the Player as often as it can afford (useGestureFrameDocument); commits at once.
-	const gestureDrawn = useGestureFrameDocument();
+	// gesture frames reach the Player as often as it can afford (useGestureFrameDocument), and not at all while the
+	// preview engine draws them; commits at once.
+	const [gesturePicture] = useState(createGesturePicture);
+	const gestureDrawn = useGestureFrameDocument(useStoreSelector(gesturePicture, (s) => s.held));
 	// spec 12 §2.5: while "Hear proposal" is on, picture AND sound come from the proposal's preview document (never
 	// committed; the session's document and History are untouched). Toggling swaps the Player's document in place:
 	// unchanged clips keep their players, so playback goes on.
@@ -264,6 +280,55 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 	const committed = useSessionState((s) => s.document);
 	const previews = usePlaybackPreviews(committed, seqId, !mcView && !!seqId);
 	const playPreviews = previews && drawn === committed && !mcView ? previews : null;
+	const live = useRef({ seq, end: 0, fps: 30 });
+	const [follower] = useState(() => new EngineFollower(() => live.current.fps));
+	const held = useMemo(
+		() => Object.fromEntries(colorBypass.map((id) => [id, 'Shown without its grade'])),
+		[colorBypass],
+	);
+	const view3dOn = !!view3d && !mcView;
+	const left = useMemo(() => {
+		const all = (reason: string) => [{ start: 0, end: Number.MAX_SAFE_INTEGER, reason }];
+		if (transparent) return all('Transparent background');
+		if (view3dOn) return all('3D view');
+		return (playPreviews?.video ?? []).map((p) => ({
+			start: p.start,
+			end: p.start + p.frames,
+			reason: 'Rendered preview',
+		}));
+	}, [transparent, view3dOn, playPreviews]);
+	const picture = usePreviewEngine({
+		doc,
+		media: drawn.media,
+		runtime: media,
+		scale: fxPreviewScale,
+		proxies: useProxies,
+		held,
+		left,
+		fonts: fontCatalog,
+		follower,
+	});
+	useGesturePictures(
+		session,
+		picture.engine,
+		gesturePicture,
+		seqId && !mcView && !heard && !derived
+			? (d, frame) =>
+					buildProgramDoc(
+						{
+							doc: d,
+							sequenceId: seqId,
+							range: { start: frame, end: frame + 1 },
+							media,
+							proxyTier: tier,
+							fontCatalog,
+							attachedProxies,
+							autoProxies,
+						},
+						null,
+					)
+			: null,
+	);
 	const options = useMemo<RenderOptions>(
 		() => ({
 			...DEFAULT_RENDER_OPTIONS,
@@ -274,8 +339,9 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 			...(fxPreviewScale < 1 ? { fxPreviewScale } : {}),
 			...(view3d && !mcView ? { view3d } : {}),
 			...(playPreviews ? { previews: playPreviews } : {}),
+			...(picture.drawn.length ? { drawnElsewhere: picture.drawn } : {}),
 		}),
-		[useProxies, transparent, colorBypass, fxPreviewScale, view3d, mcView, playPreviews],
+		[useProxies, transparent, colorBypass, fxPreviewScale, view3d, mcView, playPreviews, picture.drawn],
 	);
 	// The Player gets the same props object for the life of the monitor and the composition reads the document from
 	// `live`: Remotion's video config includes the props, and its playback loop restarts its clock from the current frame
@@ -305,12 +371,14 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 		return c ? { ...c, focus: { panel: 'program' as const, instanceId } } : ctx;
 	};
 
-	const live = useRef({ seq, end, fps });
 	live.current = { seq, end, fps };
 	const [playerRate, setPlayerRate] = useState(1);
 	const [buffering, setBuffering] = useState(false);
 	const [dropped, setDropped] = useState(0);
 	const extras = useStoreSelector(monitorExtras, (s) => s);
+	const scrubCopies = useStoreSelector(scrubCopiesSetting, (s) => s.enabled);
+	useScrubCopies(session);
+	const engineOn = useStoreSelector(previewEngineSetting, (s) => s.enabled) && previewEnginePossible();
 	useEffect(() => registerFullscreenTarget('program', () => viewportRef.current), [viewportRef]);
 	const driver = useMemo(
 		() =>
@@ -325,6 +393,7 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 				setPlayerRate,
 				onBuffering: setBuffering,
 				onDroppedFrames: setDropped,
+				picture: follower,
 				// sound-design Phase 6: seeks while playing restart primed (sample-exact audio after the seek)
 				audio: () => {
 					const g = activeMixGraph();
@@ -339,8 +408,9 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 						: null;
 				},
 			}),
-		[transport],
+		[transport, follower],
 	);
+	useEffect(() => picture.engine?.onLate((n) => driver.pictureDropped(n)), [picture.engine, driver]);
 	// A latency added while playing (an insert, normalisation) restarts playback primed, so the Mix is not late by it
 	// until the stop; a primed start that waits long for the program shows as buffering.
 	const mixGraph = useMixGraph();
@@ -425,13 +495,18 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 		}
 		if (!import.meta.env.DEV && !bridge) return;
 		const w = window as Window & {
-			__jasperMonitor?: { session: EditorSession; driver: PlaybackDriver; gestureFrames: GestureFrames };
+			__jasperMonitor?: {
+				session: EditorSession;
+				driver: PlaybackDriver;
+				gestureFrames: GestureFrames;
+				picture: EngineFollower;
+			};
 		};
-		w.__jasperMonitor = { session, driver, gestureFrames: gestureFrames(session.store) };
+		w.__jasperMonitor = { session, driver, gestureFrames: gestureFrames(session.store), picture: follower };
 		return () => {
 			if (w.__jasperMonitor?.session === session) delete w.__jasperMonitor;
 		};
-	}, [session, driver]);
+	}, [session, driver, follower]);
 
 	const setPan = useCallback(
 		(pan: Vec2) =>
@@ -584,6 +659,9 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 							/>
 						</MissingAssetReporterContext.Provider>
 					</MgRenderStateProvider>
+					{picture.state ? (
+						<EngineCanvas state={picture.state} width={frameSize.width} height={frameSize.height} />
+					) : null}
 				</div>
 				{mcView ? (
 					<MulticamOverlay
@@ -596,16 +674,20 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 						}
 					/>
 				) : (
-					<TransformOverlay
-						session={session}
-						doc={doc}
-						view={view}
-						viewport={viewport}
-						transport={transport}
-						monitor={monitor}
-						onPan={setPan}
-						onContextMenu={setLayerMenu}
-					/>
+					<WithGestureDoc of={gesturePicture} doc={doc}>
+						{(d) => (
+							<TransformOverlay
+								session={session}
+								doc={d}
+								view={view}
+								viewport={viewport}
+								transport={transport}
+								monitor={monitor}
+								onPan={setPan}
+								onContextMenu={setLayerMenu}
+							/>
+						)}
+					</WithGestureDoc>
 				)}
 				{/* M2 overlays registered by feature packages (tracker, corner pin handles; ARCHITECTURE §19.10). */}
 				<ProgramOverlayLayers
@@ -653,7 +735,8 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 						PROXY
 					</span>
 				) : null}
-				<BufferingDot graph={mixGraph} buffering={buffering} playing={playing} />
+				<BufferingDot graph={mixGraph} buffering={buffering || !!picture.state?.waiting} playing={playing} />
+				<BrowserPictureChip picture={picture} transport={transport} />
 				{/* social-comment §7.8: template fonts / emoji that are not available (panel warning, Retry). */}
 				<TemplateAssetWarning doc={doc} reported={assetReports.reported} engine={assetPrefetch} />
 			</div>
@@ -689,6 +772,18 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 							checked: monitor.transparencyGrid,
 							onToggle: () =>
 								monitorStores.program.setState((s) => ({ transparencyGrid: !s.transparencyGrid })),
+						},
+						{
+							type: 'toggle',
+							label: 'GPU Preview Engine',
+							checked: engineOn,
+							onToggle: () => previewEngineSetting.setState((s) => ({ enabled: !s.enabled })),
+						},
+						{
+							type: 'toggle',
+							label: 'Make Scrubbing Copies When Idle',
+							checked: scrubCopies,
+							onToggle: () => scrubCopiesSetting.setState((s) => ({ enabled: !s.enabled })),
 						},
 						{ type: 'separator' },
 						{
