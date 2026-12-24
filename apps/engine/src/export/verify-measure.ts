@@ -121,9 +121,8 @@ export async function probeOutput(ff: Ffmpeg, file: string, o: RunOpts = {}): Pr
 			...(packets !== undefined ? { frames: Math.round(packets) } : {}),
 		};
 	});
-	// stream ends: the last packets of each stream (pts + duration), read from near the end only; FFmpeg 7.1's ffprobe
-	// lists no packets for -read_intervals together with -protocol_whitelist, so a stream without an end there is read
-	// whole (compact CSV, bounded by the tool's 64 MB stdout cap: ≈ 8 h of 30 fps video with audio)
+	// stream ends: the last packets of each stream (pts + duration), read from near the end only; a stream without an
+	// end there is read whole (compact CSV, bounded by the tool's 64 MB stdout cap: ≈ 8 h of 30 fps video with audio)
 	const ends = new Map<number, number>();
 	const note = (index: unknown, ptsV: unknown, durV: unknown) => {
 		const pts = num(ptsV);
@@ -138,7 +137,8 @@ export async function probeOutput(ff: Ffmpeg, file: string, o: RunOpts = {}): Pr
 				[
 					...LOCAL_PROTOCOLS,
 					'-read_intervals',
-					`${Math.max(0, durationSec - TAIL_SEC).toFixed(3)}%`,
+					// (the explicit end: ffprobe leaves an omitted one uninitialised and may list no packets)
+					`${Math.max(0, durationSec - TAIL_SEC).toFixed(3)}%+1000000`,
 					'-show_entries',
 					'packet=stream_index,pts_time,duration_time',
 					file,

@@ -170,11 +170,13 @@ tolerances and pinning documented thresholds to code by a test — [`licenses/po
 
 `apps/engine/src/export/verify-measure.ts`; every input with `-protocol_whitelist file,crypto,data`.
 
-- ffprobe `-show_format -show_streams` (validated with zod) and `-read_intervals <duration − 10 s>% -show_entries
-  packet=…` for the stream ends. FFmpeg 7.1's ffprobe (the pinned LGPL build) lists no packets when `-read_intervals`
-  and `-protocol_whitelist` are combined (measured on an engine export: 0 packets, 500 without the whitelist); a stream
-  with no end from that read is then read whole as compact CSV (bounded by the 64 MB stdout cap of `runTool`, ≈ 8 h of
-  30 fps video with audio; longer files get `av-skew` `unverified`).
+- ffprobe `-show_format -show_streams` (validated with zod) and `-read_intervals <duration − 10 s>%+1000000
+  -show_entries packet=…` for the stream ends. The end is explicit because ffprobe reads an omitted one from
+  uninitialised memory: with `N%` the pinned build often lists no packet (0 or 542 of the same file by
+  `MALLOC_PERTURB_`), and every verification then read the whole file. A stream with no end from that read is still read
+  whole as compact CSV (bounded by the 64 MB stdout cap of `runTool`, ≈ 8 h of 30 fps video with audio; longer files
+  get `av-skew` `unverified`).
+- The picture and the sound are decoded at the same time (two ffmpeg processes).
 - Picture: one decode of the first video stream through `extractplanes=y,scale=64:36:flags=area,format=gray` (the luma
   plane area-averaged; LGPL filters), raw to a pipe; each frame becomes its mean and its brightest 4 × 4 cell mean, kept only for the frames around cuts.
   Normalised luma = (Y − 16) / 219 for limited-range video, Y / 255 for full range (`color_range` pc / jpeg, `yuvj*`).
