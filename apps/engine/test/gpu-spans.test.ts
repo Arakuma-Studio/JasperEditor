@@ -109,6 +109,11 @@ describe('span bakes: the cache key covers the transition inputs (wave-4 transit
 		const span = await svc.planSpan(planned, track.trackId, t, { env: ENV });
 		const again = await svc.planSpan(planned, track.trackId, t, { env: ENV });
 		expect(again.key).toBe(span.key);
+		// an export of a few frames of it bakes those only
+		const range = { start: t.start + 4, end: t.start + 7 };
+		const few = await svc.planSpan(planned, track.trackId, t, { env: ENV, range });
+		expect(few).toMatchObject({ startFrame: range.start, frames: 3, doc: { range: { start: 4, end: 7 } } });
+		expect(few.key).not.toBe(span.key);
 		const local = planned.media[img];
 		if (local) local.record = { ...local.record, fingerprint: 'q1:other' } as never;
 		planned.document.media[img] = { ...planned.document.media[img]!, fingerprint: 'q1:other' };

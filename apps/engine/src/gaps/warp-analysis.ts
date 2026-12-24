@@ -119,6 +119,7 @@ export class WarpAnalysisService {
 		const onAbort = () => worker.terminate();
 		signal.addEventListener('abort', onAbort, { once: true });
 		const perFrame: number[][] = [];
+		let done = 0;
 		let ok = false;
 		const t0 = performance.now();
 		try {
@@ -147,7 +148,7 @@ export class WarpAnalysisService {
 					.result({ type: i === 0 ? 'reference' : 'frame', frame: i, buf: ab }, [ab])
 					.then((res) => {
 						perFrame[i] = res.values;
-						ctx.progress(Math.min(0.99, perFrame.filter(Boolean).length / count), {
+						ctx.progress(Math.min(0.99, ++done / count), {
 							stage: `Analyzing in background (step 1 of 2): frame ${i + 1}/${count}`,
 						});
 					});

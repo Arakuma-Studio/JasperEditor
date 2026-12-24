@@ -153,7 +153,8 @@ Requirement ids: `PRC-NNN` (processing model and jobs), `PST-NNN` (steps), `PRM-
   `borders: 'crop'` = the smallest static zoom hiding the borders (vid.stab `optzoom=1`), `'keep'` = no zoom,
   black borders; bicubic interpolation.
   - **PST-002a (P0) WASM path (primary).** ffmpeg (LGPL) decodes the frames → vid.stab (WASM, SIMD) detects
-    the local motions per frame and computes the smoothed per-frame corrections (x, y, angle, zoom) → jasper-proc
+    the local motions per frame (in worker threads, by chunks of the clip that overlap one frame) and computes the
+    smoothed per-frame corrections (x, y, angle, zoom) → jasper-proc
     applies them to the 16-bit RGB frames with vid.stab's geometry (rotation about the frame centre,
     translation, zoom) and bicubic kernel, in worker threads → ffmpeg encodes. No FFmpeg vid.stab filters
     needed. The module is built reproducibly by `scripts/vidstab-wasm/build.sh` (pinned wasi-sdk + vid.stab

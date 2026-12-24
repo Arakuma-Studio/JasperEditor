@@ -258,6 +258,29 @@ describe('render keys (LBK-020)', () => {
 		}
 	});
 
+	it('an export of a few frames bakes those frames of a layer, not all of it; a cached master is used as it is', async () => {
+		const d = new DocBuilder('hd-1080p-30');
+		inject(d, ANIME_CLIP, { id: 'clp_ANIME00000000009', track: 'V1', start: 0 });
+		const p = await planned(d);
+		const clip = clipOf(p.snapshot, 'clp_ANIME00000000009');
+		const whole = await svc.planBake(p, clip, { env: ENV, range: { start: 0, end: 10_000 } });
+		expect(whole).toMatchObject({ startFrame: 0, frames: clip.duration });
+		expect(whole.material.part).toBeUndefined();
+		const range = { start: 10, end: 13 };
+		const few = await svc.planBake(p, clip, { env: ENV, range });
+		expect(few).toMatchObject({ startFrame: 10, frames: 3, variant: { recipe: 'master' } });
+		expect(few.doc).toMatchObject({ range, durationFrames: 3 });
+		expect(few.key).not.toBe(whole.key);
+		// most of the layer: the whole master, which later exports share
+		const most = await svc.planBake(p, clip, { env: ENV, range: { start: 1, end: clip.duration } });
+		expect(most.key).toBe(whole.key);
+		const cached = vi
+			.spyOn(svc, 'lookup')
+			.mockImplementation(async (key) => (key === whole.key ? ({ key } as never) : null));
+		expect((await svc.planBake(p, clip, { env: ENV, range })).key).toBe(whole.key);
+		cached.mockRestore();
+	});
+
 	it('identical titles share a bake unless a text animation or shader seeds them by clip id', async () => {
 		const d = new DocBuilder('hd-720p-30');
 		const a = smallTitle(d, 'Twin', { at: 0, track: 'V1' });

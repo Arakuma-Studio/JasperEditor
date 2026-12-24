@@ -15,7 +15,7 @@ import {
 	type RenderVisualClip,
 	textAnimatorsSeeded,
 } from '@jasper/project';
-import type { BakeVariant, Rect } from './layer.ts';
+import type { BakeVariant, MasterPart, Rect } from './layer.ts';
 
 /** Bumped whenever a bake's pixels would change for the same inputs (recipe, encoder settings, normalisation). */
 export const LAYER_BAKE_VERSION = 1;
@@ -125,6 +125,8 @@ export type KeyMaterial = {
 	v: number;
 	recipe: BakeVariant['recipe'];
 	frame?: number;
+	/** A master of a part of the drawn span (`masterPart`); absent = all of it. */
+	part?: MasterPart;
 	clip: (
 		| ReturnType<typeof normalisedClip>
 		| { span: { transition: RenderTransition; sides: Omit<RenderVisualClip, 'name'>[] } }

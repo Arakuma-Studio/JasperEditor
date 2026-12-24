@@ -271,6 +271,39 @@ describe('scheduling (S04:JB-011/012/014)', () => {
 		for (const g of gates) g();
 	});
 
+	it('makes filmstrips one at a time beside an export, after the interactive jobs', async () => {
+		const q = makeQueue({ slots: 4 });
+		const started: string[] = [];
+		const gates = new Map<string, () => void>();
+		const runner: JobRunner = (ctx) => {
+			started.push(ctx.job.title);
+			return new Promise<void>((res) => gates.set(ctx.job.title, res));
+		};
+		for (const kind of ['analysis', 'export', 'sprite', 'proxy'] as const) q.registerRunner(kind, runner);
+		q.start();
+		q.submit({ kind: 'export', title: 'export', priority: 'user', cpuSlots: 4 });
+		q.submit({ kind: 'proxy', title: 'proxy', priority: 'background', cpuSlots: 1 });
+		const s1 = q.submit({ kind: 'sprite', title: 's1', priority: 'background', cpuSlots: 1 });
+		const s2 = q.submit({ kind: 'sprite', title: 's2', priority: 'background', cpuSlots: 1 });
+		const probe = q.submit({ kind: 'analysis', title: 'probe', priority: 'interactive', cpuSlots: 1 });
+		await drain();
+		expect(started).toEqual(['export', 's1']);
+		gates.get('s1')!();
+		await q.wait(s1.id);
+		await drain();
+		expect(started).toEqual(['export', 's1', 'probe']);
+		gates.get('probe')!();
+		await q.wait(probe.id);
+		await drain();
+		expect(started).toEqual(['export', 's1', 'probe', 's2']);
+		gates.get('s2')!();
+		await q.wait(s2.id);
+		gates.get('export')!();
+		await drain();
+		expect(started.at(-1)).toBe('proxy');
+		gates.get('proxy')!();
+	});
+
 	it("starts an import's probe while an export holds every CPU slot", async () => {
 		ensureFixtures();
 		const app = await makeApp({ totalSlots: 4 });

@@ -281,7 +281,7 @@ function browserKey(o: RenderBrowserOptions): string {
  */
 export type SharedRenderBrowser = { readonly instance: RenderBrowser; close(): Promise<void> };
 
-function findRemotionHeadlessShell(): string | null {
+export function findRemotionHeadlessShell(): string | null {
 	// Remotion's ensureBrowser() downloads into the nearest node_modules/.remotion folder.
 	try {
 		const req = createRequire(import.meta.url);
