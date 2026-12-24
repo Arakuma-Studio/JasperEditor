@@ -10,6 +10,7 @@ import {
 	copyFile,
 	type FileHandle,
 	mkdir,
+	mkdtemp,
 	open,
 	readdir,
 	readFile,
@@ -117,6 +118,8 @@ import {
 	probeCudaDecode,
 	stallLimitMs,
 } from './gpu.ts';
+import { gpuEncoder } from './gpu-render/eligible.ts';
+import { type GpuRenderService, refusalText } from './gpu-render/service.ts';
 import { motionStage } from './keyframed.ts';
 import { createLayerRouteExtension, passDocument } from './layer-routes.ts';
 import { guardMediaDuring, offlineUsesOf } from './media-guard.ts';
@@ -307,6 +310,8 @@ type ExportServiceDeps = {
 	/** Local/dev mode: exports may be copied to a client-chosen path (S04:SC-002). */
 	localMode: boolean;
 	capabilities(): Promise<PlanCapabilities>;
+	/** The GPU renderer; absent = none (unit tests). */
+	gpu?: GpuRenderService;
 };
 
 /**
@@ -590,11 +595,14 @@ export class ExportService {
 		);
 	}
 
-	async plan(req: {
-		envelope: { revision: number; document: unknown };
-		sequenceId: string;
-		settings: ExportSettings;
-	}): Promise<PlannedExport> {
+	async plan(
+		req: {
+			envelope: { revision: number; document: unknown };
+			sequenceId: string;
+			settings: ExportSettings;
+		},
+		o: { withoutGpu?: boolean } = {},
+	): Promise<PlannedExport> {
 		const ranges = joinedRanges(req.settings);
 		if (ranges?.length === 1) return this.plan(asOneRange(req));
 		if (ranges) {
@@ -608,6 +616,7 @@ export class ExportService {
 				envelope: req.envelope,
 				sequenceId: req.sequenceId,
 				settings: { ...req.settings, sequenceId: req.sequenceId },
+				...o,
 			},
 			this.planDeps(caps),
 		);
@@ -876,7 +885,7 @@ export class ExportService {
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
-		path: 'copy' | 'native' | 'hybrid' | 'remotion';
+		path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		remotionOutput: 'direct' | 'intermediate' | undefined;
 		warnings: { code: string; message: string }[];
 		audio: MixdownResult | null;
@@ -1134,7 +1143,7 @@ export class ExportService {
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
-		path: 'copy' | 'native' | 'hybrid' | 'remotion';
+		path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		remotionOutput: 'direct' | 'intermediate' | undefined;
 		warnings: { code: string; message: string }[];
 		audio: MixdownResult | null;
@@ -1144,7 +1153,7 @@ export class ExportService {
 		const files: string[] = [];
 		const counts: number[] = [];
 		const warnings: { code: string; message: string }[] = [];
-		let path: 'native' | 'hybrid' | 'remotion' = 'native';
+		let path: 'gpu' | 'native' | 'hybrid' | 'remotion' = 'gpu';
 		const total = Math.max(
 			1,
 			runs.reduce((n, r) => n + r.end - r.start, 0),
@@ -1194,8 +1203,7 @@ export class ExportService {
 					},
 					file,
 				);
-				if (res.renderPath === 'remotion') path = 'remotion';
-				else if (res.renderPath === 'hybrid' && path === 'native') path = 'hybrid';
+				path = slowerPath(path, res.renderPath);
 				warnings.push(...res.warnings);
 				files.push(file);
 			}
@@ -1321,7 +1329,9 @@ export class ExportService {
 					? 'Queued (Remotion)'
 					: planned.plan.path === 'hybrid'
 						? 'Queued (native + baked graphics)'
-						: 'Queued (native)',
+						: planned.plan.path === 'gpu'
+							? 'Queued (GPU)'
+							: 'Queued (native)',
 			input: { request: file },
 		});
 	}
@@ -3227,7 +3237,7 @@ export class ExportService {
 		settings: ExportSettings,
 		file: string,
 	): Promise<{
-		renderPath: 'copy' | 'native' | 'hybrid' | 'remotion';
+		renderPath: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		warnings: { code: string; message: string }[];
 	}> {
 		if (run.kind === 'render' && run.layers?.length) {
@@ -3256,7 +3266,7 @@ export class ExportService {
 		file: string,
 		why: string,
 	): Promise<{
-		renderPath: 'copy' | 'native' | 'hybrid' | 'remotion';
+		renderPath: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		warnings: { code: string; message: string }[];
 	}> {
 		const message = `Frames ${run.start}–${run.end} rendered with their whole stack on the Remotion path instead of split at their adjustment layers: ${why}`;
@@ -3284,7 +3294,7 @@ export class ExportService {
 		settings: ExportSettings,
 		file: string,
 	): Promise<{
-		renderPath: 'copy' | 'native' | 'hybrid' | 'remotion';
+		renderPath: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		warnings: { code: string; message: string }[];
 	}> {
 		const doc = planned.document;
@@ -3526,16 +3536,16 @@ export class ExportService {
 		ctx: JobContext,
 		req: ExportStartRequest,
 		output: string,
-		opts: { noBFrames?: boolean } = {},
+		opts: { noBFrames?: boolean; withoutGpu?: boolean } = {},
 	): Promise<{
 		frames: number;
-		renderPath: 'copy' | 'native' | 'hybrid' | 'remotion';
+		renderPath: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		warnings: { code: string; message: string }[];
 	}> {
 		ctx.progress(0, { stage: 'Planning' });
 		let planned: PlannedExport;
 		try {
-			planned = await this.plan(req);
+			planned = await this.plan(req, opts.withoutGpu ? { withoutGpu: true } : {});
 		} catch (e) {
 			if (e instanceof PlanError) throw new JobError(e.code, e.message, false, e.detail);
 			throw e;
@@ -3674,6 +3684,31 @@ export class ExportService {
 			const masters = await this.report(ctx).time('masters', () => this.collectMgMasters(piece, ctx));
 			if (masters === null) throw new NativePrepareError(new Error('motion-graphic masters are unavailable'));
 			await this.runNative(piece, masters, '', ctx);
+			return [];
+		},
+	};
+
+	/** The GPU renderer as the segment cache's renderer (gpu-render). */
+	private readonly gpuRanges: RangeRenderer = {
+		id: async () => canonicalJson([engineCodeId(), toolId(this.deps.ff.bins.ffmpeg), this.deps.gpu!.id()]),
+		renderRanges: async (ctx, planned, ranges, done) => {
+			const total = ranges.reduce((n, r) => n + r.end - r.start, 0);
+			const byStart = new Map(ranges.map((r) => [r.start, r]));
+			const dir = await mkdtemp(join(dirname(dirname(ranges[0]!.file)), 'run.partial-'));
+			ctx.addPartial(dir);
+			try {
+				const refused = await this.deps.gpu!.pieces(ctx, planned, ranges, dir, {
+					file: async (p, file) => {
+						const r = byStart.get(p.start)!;
+						await rename(file, r.file);
+						await done(r, true);
+					},
+					progress: (n) => ctx.progress(n / total, { stage: `Rendering ${n} of ${total} frames` }),
+				});
+				return refused.map((p) => ({ start: p.start, end: p.end, reasons: refusalText([p]) }));
+			} finally {
+				await rm(dir, { recursive: true, force: true });
+			}
 		},
 	};
 
@@ -3749,13 +3784,17 @@ export class ExportService {
 		req: ExportStartRequest,
 		planned: PlannedExport,
 		output: string,
-		policy: SegmentCachePolicy,
+		/** Null = the pieces are not kept (the GPU renderer still draws a long range in several). */
+		policy: SegmentCachePolicy | null,
+		mix?: Promise<MixdownResult | null>,
 	): Promise<Awaited<ReturnType<ExportService['renderPlanned']>>> {
 		const report = this.report(ctx);
 		const o = planned.output;
-		const renderer = this.nativeRanges;
-		const store = new SegmentStore(join(this.cache!.cacheDir, 'export-segments'));
-		const audioP = o.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx);
+		const gpu = planned.plan.path === 'gpu';
+		const renderer = gpu ? this.gpuRanges : this.nativeRanges;
+		const store =
+			policy && this.cache ? new SegmentStore(join(this.cache.cacheDir, 'export-segments')) : null;
+		const audioP = mix ?? (o.videoOnly ? Promise.resolve(null) : this.renderAudio(planned, ctx));
 		audioP.catch(() => {});
 		const endKeys = report.begin('keys');
 		const routes = (planned.routes ?? []).flatMap((r) =>
@@ -3768,12 +3807,12 @@ export class ExportService {
 			range: planned.range,
 			fps: planned.snapshot.settings.fps,
 			forced: routes.flatMap((r) => [r.start, r.end]),
-			policy,
+			policy: policy ?? DEFAULT_CUTS,
 		});
 		const input: ChunkKeyInput = {
 			renderer: await renderer.id(planned),
 			planned,
-			fonts: await this.segmentFonts(planned),
+			fonts: store ? await this.segmentFonts(planned) : [],
 		};
 		const routeOf = (c: { start: number }) => routes.find((r) => c.start >= r.start && c.start < r.end);
 		const keyed = chunks.map((c) => {
@@ -3786,18 +3825,19 @@ export class ExportService {
 		});
 		const have = new Map<string, CachedSegment>();
 		const missing = new Map<string, (typeof keyed)[number]>();
-		await mkdir(store.root, { recursive: true });
-		const pin = this.pinFor(ctx)!;
+		const scratch = store?.root ?? join(await ctx.scratchDir(), 'pieces');
+		await mkdir(scratch, { recursive: true });
+		const pin = this.pinFor(ctx) ?? exists;
 		for (const c of keyed) {
 			if (have.has(c.key) || missing.has(c.key)) continue;
-			const hit = (await pin(store.dirOf(c.key))) ? await store.get(c.key, c.end - c.start) : null;
+			const hit = store && (await pin(store.dirOf(c.key))) ? await store.get(c.key, c.end - c.start) : null;
 			if (hit) have.set(c.key, hit);
 			else missing.set(c.key, c);
 		}
 		endKeys();
 		const total = Math.max(1, planned.range.end - planned.range.start);
 		const reused = keyed.reduce((n, c) => n + (have.has(c.key) ? c.end - c.start : 0), 0);
-		report.reusedFrames = reused;
+		report.reusedFrames = store ? reused : null;
 		ctx.log(
 			`segments: ${keyed.length} chunks, ${have.size} already encoded: ${reused} of ${total} frames are copied`,
 		);
@@ -3805,7 +3845,7 @@ export class ExportService {
 		/** Files of this export only: a chunk whose inputs did not give what they should. */
 		const own: string[] = [];
 		const outputOf = async (c: { start: number; end: number; key: string }): Promise<RangeOutput> => {
-			const dir = store.partialDir(c.key);
+			const dir = store?.partialDir(c.key) ?? join(scratch, c.key);
 			await mkdir(dir, { recursive: true });
 			ctx.addPartial(dir);
 			own.push(dir);
@@ -3817,18 +3857,24 @@ export class ExportService {
 			const same = await Promise.all(
 				c.mediaIds.map((id) => (planned.media[id] ? fileMatches(planned.media[id].record) : true)),
 			);
-			const keep = exact && same.every(Boolean);
+			const keep = exact && same.every(Boolean) ? store : null;
 			have.set(
 				c.key,
-				keep ? await store.commit(c.key, p.file, meta) : { file: p.file, meta: { v: 1, bytes: 1, ...meta } },
+				keep ? await keep.commit(c.key, p.file, meta) : { file: p.file, meta: { v: 1, bytes: 1, ...meta } },
 			);
-			if (keep) await pin(store.dirOf(c.key));
+			if (keep) await pin(keep.dirOf(c.key));
 		};
 		const warnings: { code: string; message: string }[] = [];
 		const whole = async (why: string) => {
 			ctx.log(`segments: ${why}; rendering the export as one`);
 			report.reusedFrames = null;
-			return this.renderPlanned(ctx, req, planned, output, audioP);
+			return this.renderPlanned(
+				ctx,
+				req,
+				gpu ? await this.plan(req, { withoutGpu: true }) : planned,
+				output,
+				audioP,
+			);
 		};
 		const soxr = await hasSoxr(this.deps.ff);
 		const sound = this.segmentSound(planned, audioP, soxr, ctx, ctx.signal);
@@ -3846,9 +3892,22 @@ export class ExportService {
 				};
 				this.runReports.set(sub, report);
 				try {
-					await renderer.renderRanges(sub, planned, outputs, (p, exact) =>
+					const refused = await renderer.renderRanges(sub, planned, outputs, (p, exact) =>
 						finish(chunkOf.get(p.file)!, p, exact),
 					);
+					if (refused.length) {
+						const why = [...new Set(refused.flatMap((r) => r.reasons))];
+						const text = `${why.slice(0, 10).join('; ')}${why.length > 10 ? `; and ${why.length - 10} more` : ''}`;
+						// (nothing for it to join: the other path makes the file at once)
+						if (refused.length === native.length && !reused) {
+							const r = await whole(`the GPU renderer cannot draw them (${text})`);
+							return { ...r, warnings: [gpuRefusedWarning(refused, text), ...r.warnings] };
+						}
+						warnings.push(gpuRefusedWarning(refused, text));
+						await this.renderRefused(sub, req, planned, outputs, refused, async (p, exact) =>
+							finish(chunkOf.get(p.file)!, p, exact),
+						);
+					}
 				} catch (e) {
 					warnings.push(...this.takePrepareWarnings(ctx));
 					const blocked = e instanceof JobError && e.code === 'INSUFFICIENT_MEMORY';
@@ -3895,11 +3954,84 @@ export class ExportService {
 		return {
 			planned,
 			frames: total,
-			path: planned.plan.path as 'native' | 'hybrid',
+			path: planned.plan.path as 'gpu' | 'native' | 'hybrid',
 			remotionOutput: undefined,
 			warnings: dedupeWarnings(warnings),
 			audio: await audioP,
 		};
+	}
+
+	/**
+	 * Pieces the GPU renderer refused, drawn on the path the export would take without it. They join their neighbours by
+	 * stream copy, so the same encoder writes them: FFmpeg's directly, the GPU renderer's from a ProRes intermediate.
+	 */
+	private async renderRefused(
+		ctx: JobContext,
+		req: ExportStartRequest,
+		planned: PlannedExport,
+		outputs: readonly RangeOutput[],
+		refused: readonly { start: number; end: number }[],
+		done: (p: RangeOutput, exact: boolean) => Promise<void>,
+	): Promise<void> {
+		const spans: { start: number; end: number; pieces: RangeOutput[] }[] = [];
+		for (const r of refused) {
+			const p = outputs.find((x) => x.start === r.start)!;
+			const last = spans.at(-1);
+			if (last?.end === r.start) {
+				last.end = r.end;
+				last.pieces.push(p);
+			} else spans.push({ start: r.start, end: r.end, pieces: [p] });
+		}
+		const direct = 'ffmpeg' in gpuEncoder(planned.output);
+		const seq = planned.snapshot.settings;
+		const settingsOf = (r: { start: number; end: number }): ExportSettings => ({
+			...req.settings,
+			engine: 'auto',
+			usePreviews: false,
+			smartRender: false,
+			videoOnly: true,
+			range: { type: 'custom', startFrame: r.start, endFrame: r.end },
+		});
+		const scratch = await ctx.scratchDir();
+		for (const s of spans) {
+			if (direct) {
+				for (const p of s.pieces) {
+					const res = await this.renderToFile(ctx, { ...req, settings: settingsOf(p) }, p.file, {
+						withoutGpu: true,
+					});
+					await done(p, !res.warnings.some((w) => INEXACT_WARNINGS.has(w.code)));
+				}
+				continue;
+			}
+			const file = join(scratch, `refused-${s.start}.mov`);
+			const settings: ExportSettings = {
+				...settingsOf(s),
+				container: 'mov',
+				video: {
+					codec: 'prores',
+					proresProfile: '4444',
+					width: seq.width,
+					height: seq.height,
+					frameRate: { num: seq.fps.num, den: seq.fps.den },
+					scaling: 'stretch',
+					quality: { mode: 'crf', value: 10 },
+					encoderSpeed: 'fast',
+				},
+			};
+			const res = await this.renderToFile(ctx, { ...req, settings }, file, { withoutGpu: true });
+			const exact = !res.warnings.some((w) => INEXACT_WARNINGS.has(w.code));
+			const dir = join(scratch, `refused-${s.start}`);
+			const left = await this.deps.gpu!.encodeFile(ctx, planned, file, s, s.pieces, dir, async (p, f) => {
+				const out = s.pieces.find((x) => x.start === p.start)!;
+				await rename(f, out.file).catch(async (e: NodeJS.ErrnoException) => {
+					if (e.code !== 'EXDEV') throw e;
+					await copyFile(f, out.file);
+				});
+				await done(out, exact);
+			});
+			if (left.length) throw new JobError('GPU_ENCODE_FAILED', refusalText(left).join('; '), false);
+			await rm(file, { force: true });
+		}
 	}
 
 	/** Joins cached chunks and the sound by stream copy, every frame on the export's own frame grid. */
@@ -3959,13 +4091,18 @@ export class ExportService {
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
-		path: 'copy' | 'native' | 'hybrid' | 'remotion';
+		path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		remotionOutput: 'direct' | 'intermediate' | undefined;
 		warnings: { code: string; message: string }[];
 		audio: MixdownResult | null;
 	}> {
 		// routing.ts: an export routed per span renders its pieces on their paths and joins them
 		if (planned.routes) return this.renderRoutes(ctx, req, planned, output, planned.routes, mix);
+		if (planned.plan.path === 'gpu') {
+			const policy = segmentCachePolicyFromEnv();
+			const kept = policy && planned.output.durationSec >= policy.fromSec ? policy : null;
+			return this.renderCached(ctx, req, planned, output, kept, mix);
+		}
 		const encoder = planned.output.encoder;
 		let frames = 0;
 		let remotionOutput: 'direct' | 'intermediate' | undefined;
@@ -4148,7 +4285,7 @@ export class ExportService {
 	): Promise<{
 		planned: PlannedExport;
 		frames: number;
-		path: 'copy' | 'native' | 'hybrid' | 'remotion';
+		path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion';
 		remotionOutput: 'direct' | 'intermediate' | undefined;
 		warnings: { code: string; message: string }[];
 		audio: MixdownResult | null;
@@ -4324,7 +4461,7 @@ export class ExportService {
 		dir: string,
 		r: {
 			frames: number;
-			path: 'copy' | 'native' | 'hybrid' | 'remotion' | 'audio';
+			path: 'copy' | 'gpu' | 'native' | 'hybrid' | 'remotion' | 'audio';
 			remotionOutput: 'direct' | 'intermediate' | undefined;
 			warnings: { code: string; message: string }[];
 			audio: MixdownResult | null;
@@ -4507,6 +4644,7 @@ export class ExportService {
 		ctx: JobContext,
 		req: Pick<StillRequest, 'envelope' | 'sequenceId' | 'frame' | 'width' | 'alpha'>,
 		output: string,
+		withoutGpu = false,
 	): Promise<{
 		planned: PlannedExport;
 		path: PlannedExport['plan']['path'];
@@ -4527,6 +4665,7 @@ export class ExportService {
 			settings,
 			rangeOverride: { start: req.frame, end: req.frame + 1 },
 			still: true,
+			withoutGpu: withoutGpu || !!req.alpha,
 		};
 		try {
 			planned = await planExport(input, {
@@ -4553,9 +4692,17 @@ export class ExportService {
 			planned.output.height = Math.max(2, Math.round((req.width * seqH) / seqW / 2) * 2);
 			planned.output.scaling = 'stretch';
 		}
+		const warnings: { code: string; message: string }[] = [];
+		if (planned.plan.path === 'gpu') {
+			const why = await this.gpuStill(ctx, planned, req.frame, output);
+			if (why === null) return { planned, path: 'gpu', warnings };
+			ctx.log(`still: the GPU renderer cannot draw frame ${req.frame}: ${why}`);
+			const other = await this.renderStillPng(ctx, req, output, true);
+			const refusal = gpuRefusedWarning([planned.range], why);
+			return { ...other, warnings: [refusal, ...other.warnings] };
+		}
 		let path = planned.plan.path;
 		let masters = new Map<string, string>();
-		const warnings: { code: string; message: string }[] = [];
 		if (path === 'native' || path === 'hybrid') {
 			const m = await this.report(ctx).time('masters', () => this.collectMgMasters(planned, ctx));
 			if (m === null) path = 'remotion';
@@ -4597,6 +4744,24 @@ export class ExportService {
 			warnings.push(...this.takePrepareWarnings(ctx));
 		}
 		return { planned, path, warnings };
+	}
+
+	/** One frame by the GPU renderer into the PNG `output`; why it cannot draw it, or null. */
+	private async gpuStill(
+		ctx: JobContext,
+		planned: PlannedExport,
+		frame: number,
+		output: string,
+	): Promise<string | null> {
+		const scale = planned.output.width / planned.snapshot.settings.width;
+		if (scale > 1) return 'the picture is larger than the sequence';
+		const { pictures, refusals } = await this.report(ctx).time('gpu', () =>
+			this.deps.gpu!.stills(planned, [frame], { scale, format: 'png', signal: ctx.signal }),
+		);
+		const picture = pictures.get(frame);
+		if (!picture) return refusalText([{ refusals }]).join('; ') || 'it was not drawn';
+		await writeFile(output, picture.bytes);
+		return null;
 	}
 
 	private async runStill(ctx: JobContext): Promise<unknown> {
@@ -4936,6 +5101,21 @@ function withHiddenClips(
 	});
 	return { ...envelope, document: adoptDocument({ ...base, sequences }) };
 }
+
+const PATH_ORDER = ['copy', 'gpu', 'native', 'hybrid', 'remotion'] as const;
+/** The path to name for a file made of parts: the slower one. */
+const slowerPath = <A extends (typeof PATH_ORDER)[number]>(a: A, b: (typeof PATH_ORDER)[number]): A =>
+	PATH_ORDER.indexOf(b) > PATH_ORDER.indexOf(a) ? (b as A) : a;
+
+const DEFAULT_CUTS = { minSec: 2, maxSec: 10 };
+
+const gpuRefusedWarning = (refused: readonly { start: number; end: number }[], why: string) => {
+	const frames = refused.reduce((n, r) => n + r.end - r.start, 0);
+	return {
+		code: 'GPU_REFUSED',
+		message: `${frames} frames were rendered on another path: ${why}`,
+	};
+};
 
 /** Warnings of a render that is delivered but not kept for other exports. */
 const INEXACT_WARNINGS = new Set(['SOURCE_DECODE_ERRORS']);

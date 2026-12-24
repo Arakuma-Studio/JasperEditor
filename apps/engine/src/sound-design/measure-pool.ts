@@ -16,13 +16,12 @@
 // Exports run their audio on a second pool of the same workers (`exportAudioWorkers`, up to three).
 // The worker module is `JASPER_SD_MEASURE_WORKER` (a path, or `off`), else `sd-measure-worker.mjs` next to the engine
 // bundle, else — in a dev engine running under tsx — `measure-worker.ts`.
-import { existsSync } from 'node:fs';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { Worker } from 'node:worker_threads';
+import type { Worker } from 'node:worker_threads';
 import type { DeliveryRunner } from '../audio/deliver.ts';
 import type { MixPass1 } from '../audio/mixdown.ts';
 import { JobError } from '../jobs/types.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
+import { resolveWorkerModule, startWorker } from '../tools/worker-module.ts';
 import {
 	type MeasureOp,
 	type MeasureOpResult,
@@ -50,24 +49,12 @@ export type MeasureWorkerResponse =
 	| { id: 0; ready: true };
 
 /** The worker module to use, or null to measure in-thread. */
-function resolveMeasureWorker(): URL | null {
-	const o = process.env[SD_MEASURE_WORKER_ENV];
-	if (o === 'off' || o === '0') return null;
-	if (o) return o.startsWith('file:') ? new URL(o) : pathToFileURL(o);
-	const bundled = new URL('./sd-measure-worker.mjs', import.meta.url);
-	if (existsSync(fileURLToPath(bundled))) return bundled;
-	if (process.execArgv.some((a) => a.includes('tsx'))) {
-		const ts = new URL('./measure-worker.ts', import.meta.url);
-		if (existsSync(fileURLToPath(ts))) return ts;
-	}
-	return null;
-}
-
-/** A worker running a TypeScript module from the source tree registers tsx's hooks itself (Node 20). */
-function tsxBootstrap(url: URL): string {
-	const api = import.meta.resolve('tsx/esm/api');
-	return `import(${JSON.stringify(api)}).then((m) => { m.register(); return import(${JSON.stringify(url.href)}); })`;
-}
+const resolveMeasureWorker = () =>
+	resolveWorkerModule(
+		process.env[SD_MEASURE_WORKER_ENV],
+		new URL('./sd-measure-worker.mjs', import.meta.url),
+		new URL('./measure-worker.ts', import.meta.url),
+	);
 
 type Pending = {
 	id: number;
@@ -221,9 +208,7 @@ export class SoundDesignMeasurer {
 
 	private start(): Slot {
 		const url = this.url!;
-		const worker = url.pathname.endsWith('.ts')
-			? new Worker(tsxBootstrap(url), { eval: true })
-			: new Worker(url);
+		const worker = startWorker(url);
 		worker.unref();
 		const slot: Slot = {
 			worker,

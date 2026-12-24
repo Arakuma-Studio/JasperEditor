@@ -97,6 +97,7 @@ import {
 	pcmEncoderOf,
 } from './deliverables.ts';
 import { documentHash, loadedDocument } from './documents.ts';
+import { type GpuState, gpuRefusal } from './gpu-render/eligible.ts';
 import { layerRouteOf } from './layer-routes.ts';
 import { describeUse, offlineUsesOf } from './media-guard.ts';
 import {
@@ -132,6 +133,8 @@ export type PlanCapabilities = {
 	webgl?: () => Promise<WebglStatus>;
 	/** The probe's answer so far, without waiting for it (`unknown` until it finished; the engine probes at start-up). */
 	webglKnown?: () => WebglStatus;
+	/** The GPU renderer (gpu-render); absent = this engine has none. */
+	gpu?: GpuState;
 };
 
 /** Largest frame side any path renders (16K). */
@@ -343,6 +346,8 @@ type PlanInput = {
 	rangeOverride?: { start: number; end: number };
 	/** Single PNG frame: no video encoder needed. */
 	still?: boolean;
+	/** Plan as if there were no GPU renderer: it refused these frames. */
+	withoutGpu?: boolean;
 };
 
 type PlanDeps = {
@@ -941,7 +946,23 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 	// ends in an OOM kill, or the engine killed with it), with what it would need.
 	// Media decoders count with the threads the composite gives them; a range too big for one graph is split into
 	// segments (segments.ts) that run a few at a time, so only a range no segmentation fits is refused.
-	if (blockers.length === 0 && !video?.alpha && settings.engine !== 'remotion') {
+	// gpu-render: the first choice when the output is one it makes. What single clips need is only known while their
+	// frames are planned: a piece it refuses is planned again without it (`withoutGpu`) and drawn on the path chosen then.
+	const gpuWhy =
+		settings.engine !== 'auto' && settings.engine !== 'gpu'
+			? `the export asks for the ${settings.engine} path`
+			: input.withoutGpu
+				? 'another path is needed here'
+				: deps.capabilities.gpu
+					? gpuRefusal(snapshot, output, deps.capabilities.gpu, input.still)
+					: 'this engine has no GPU renderer';
+	const gpu = gpuWhy === null;
+	if (settings.engine === 'gpu' && !gpu)
+		throw new PlanError('PATH_NOT_ELIGIBLE', 409, `The GPU renderer cannot make this export: ${gpuWhy}`, {
+			blockers: [{ path: 'gpu', reason: gpuWhy }],
+		});
+	if (gpu) blockers.length = 0;
+	if (blockers.length === 0 && !gpu && !video?.alpha && settings.engine !== 'remotion') {
 		const budget = deps.memoryBudget ?? compositeMemoryBudget();
 		const profile = compositeProfile(snapshot);
 		const whole = estimateFrom(snapshot, profile, range, { threads: availableParallelism() });
@@ -962,8 +983,9 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 	const nativeEligible = blockers.length === 0;
 	// `hybrid` = the native composite with baked graphics layers (S04 §11.2, S11:LBK-002).
 	const nativePath = baked.length > 0 ? 'hybrid' : 'native';
-	let path: 'native' | 'hybrid' | 'remotion';
-	if (video?.alpha) {
+	let path: 'gpu' | 'native' | 'hybrid' | 'remotion';
+	if (gpu) path = 'gpu';
+	else if (video?.alpha) {
 		// Alpha masters are drawn by the compositions on a transparent page (the layer-bake master settings).
 		if (settings.engine === 'native' || deps.capabilities.remotionLocal === 'unavailable')
 			throw new PlanError(
@@ -1199,13 +1221,15 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 					stillBakes * 0.1) *
 				pixelFactor
 			: 0;
-	const estimateSeconds = routed
-		? (((frames - routed.remotionFrames) * durationSec) / frames / 1.5 + routed.remotionFrames / 8) *
-				pixelFactor +
-			bakeSeconds
-		: path !== 'remotion'
-			? (durationSec / 1.5) * pixelFactor + bakeSeconds
-			: (frames / 8) * pixelFactor;
+	const estimateSeconds = gpu
+		? 2 + (frames * pixelFactor) / 250
+		: routed
+			? (((frames - routed.remotionFrames) * durationSec) / frames / 1.5 + routed.remotionFrames / 8) *
+					pixelFactor +
+				bakeSeconds
+			: path !== 'remotion'
+				? (durationSec / 1.5) * pixelFactor + bakeSeconds
+				: (frames / 8) * pixelFactor;
 	const bpp = 0.1 * 2 ** ((18 - output.crf) / 6);
 	const estimateBytes = Math.round(
 		(pixels * fpsNum(output.fps) * durationSec * bpp) / 8 +
@@ -1215,10 +1239,12 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 	const graphicsGroups: RenderPlan['segments'][number]['graphicsGroups'] =
 		path === 'remotion'
 			? [{ id: 'g1', engine: 'remotion', itemIds: visual.map((c) => c.clipId) }]
-			: [
-					...mgClips.map((id, i) => ({ id: `mg${i + 1}`, engine: 'fframes' as const, itemIds: [id] })),
-					...baked.map((b, i) => ({ id: `lb${i + 1}`, engine: b.engine, itemIds: [b.clipId] })),
-				];
+			: gpu
+				? []
+				: [
+						...mgClips.map((id, i) => ({ id: `mg${i + 1}`, engine: 'fframes' as const, itemIds: [id] })),
+						...baked.map((b, i) => ({ id: `lb${i + 1}`, engine: b.engine, itemIds: [b.clipId] })),
+					];
 	const documentRevision = input.envelope.revision;
 	const planId = planIdOf({
 		documentRevision,
@@ -1253,7 +1279,12 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 					{
 						startFrame: range.start,
 						endFrame: range.end,
-						mode: path === 'remotion' ? 'remotion' : mgClips.length + baked.length > 0 ? 'mixed' : 'native',
+						mode:
+							path === 'remotion'
+								? 'remotion'
+								: !gpu && mgClips.length + baked.length > 0
+									? 'mixed'
+									: 'native',
 						graphicsGroups,
 					},
 				],
@@ -1267,7 +1298,7 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 				}
 			: path === 'remotion'
 				? { native: 0, remotion: frames, spans: 1 }
-				: { native: frames, remotion: 0, spans: 0 },
+				: { native: gpu ? 0 : frames, remotion: 0, spans: 0, ...(gpu ? { gpu: frames } : {}) },
 		audio: {
 			mode: 'native-mix',
 			...(audioOut.normalize

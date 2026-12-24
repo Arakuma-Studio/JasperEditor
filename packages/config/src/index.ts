@@ -27,6 +27,8 @@ export const ENV = {
 	MG: 'JASPER_MG',
 	/** The text, shape and vector rasteriser (default: found like jasper-mg). */
 	RASTER: 'JASPER_RASTER',
+	/** The GPU renderer of exports and stills (default: found like jasper-mg). */
+	RENDER: 'JASPER_RENDER',
 	REMOTION_LICENSE_KEY: 'JASPER_REMOTION_LICENSE_KEY',
 	BROWSER_EXECUTABLE: 'JASPER_BROWSER_EXECUTABLE',
 	/** chrome-headless-shell of the web capture (default: `<appdir>/browsers`, then Remotion's download). */

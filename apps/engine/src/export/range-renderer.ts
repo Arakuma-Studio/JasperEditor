@@ -23,14 +23,14 @@ export interface RangeRenderer {
 	 * Renders every range, picture only, each file starting with a key frame and holding exactly its frames. The ranges
 	 * are in order, do not overlap and may leave gaps: nothing outside them needs to be prepared. `done` is awaited as
 	 * soon as a file is complete (`exact` false: usable for this export, but not what its inputs should give, such as a
-	 * source with decode errors).
+	 * source with decode errors). Returns the ranges it cannot draw, with the reasons: another path has to.
 	 */
 	renderRanges(
 		ctx: JobContext,
 		planned: PlannedExport,
 		ranges: readonly RangeOutput[],
 		done: (range: RangeOutput, exact: boolean) => Promise<void>,
-	): Promise<void>;
+	): Promise<{ start: number; end: number; reasons: string[] }[]>;
 }
 
 /** `snapshot` with only what is drawn in some of `ranges` (positions and range unchanged). */
