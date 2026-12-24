@@ -4231,6 +4231,9 @@ export class ExportService {
 		return to?.type === 'path' && to.overwrite === true && (await exists(to.path));
 	}
 
+	/** Pieces whose checksum was right since the engine started, as they were then: read again only when they changed. */
+	private readonly checkedPieces = new Map<string, string>();
+
 	/** Joins chunks and the sound by stream copy as they come, every frame on the export's own frame grid. */
 	private async joinChunks(
 		planned: PlannedExport,
@@ -4243,10 +4246,22 @@ export class ExportService {
 	): Promise<void> {
 		const all = Promise.all(coming);
 		all.catch(() => {});
-		const pieces = coming.map((c) => c.then((p) => ({ file: p.file, crc: p.meta.crc })));
+		const seen = new Map<string, string>();
+		const pieces = coming.map((c) =>
+			c.then(async (p) => {
+				const { ino, size, mtimeMs } = await stat(p.file);
+				const now = `${ino}:${size}:${mtimeMs}`;
+				seen.set(p.file, now);
+				return { file: p.file, crc: this.checkedPieces.get(p.file) === now ? null : p.meta.crc };
+			}),
+		);
 		for (const p of pieces) p.catch(() => {});
 		const sound = await soundP;
-		if (await this.joinFiles(planned, pieces, output, sound, ctx, sync)) return;
+		if (await this.joinFiles(planned, pieces, output, sound, ctx, sync)) {
+			if (this.checkedPieces.size > 10_000) this.checkedPieces.clear();
+			for (const [file, as] of seen) this.checkedPieces.set(file, as);
+			return;
+		}
 		const o = planned.output;
 		const ext = o.encoder!.container;
 		const parts = await all;
