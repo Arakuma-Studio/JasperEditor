@@ -5,10 +5,11 @@ use crate::scene::{Align, Block, Direction, Style, TextScene};
 use crate::{breaks, Refusal};
 use skia_safe::{
     font::Edging,
+    font_style::{Slant, Width},
     textlayout::{
         FontCollection, Paragraph, ParagraphBuilder, ParagraphStyle, TextAlign, TextDirection, TextStyle,
     },
-    Color, Font, FontHinting, GlyphId, Point, Rect,
+    Color, Font, FontHinting, FontStyle, GlyphId, Point, Rect,
 };
 use std::ops::Range;
 
@@ -148,6 +149,8 @@ pub fn text_style(s: &Style, faces: &[Face]) -> TextStyle {
     let apart = format!("~{} {:?}", s.spacing, s.features);
     names.push(&apart);
     t.set_font_families(&names).set_font_size(s.size).set_letter_spacing(s.spacing).set_color(Color::BLACK);
+    // Only an installed font that stands in for a missing letter is chosen by it: the document's faces have one each.
+    t.set_font_style(FontStyle::new((s.weight as i32).into(), Width::NORMAL, Slant::Upright));
     // Spaced letters do not join (CSS Text).
     for tag in ["liga", "clig"] {
         if s.spacing != 0.0 && !s.features.contains_key(tag) {
