@@ -494,7 +494,8 @@ export class JobQueue {
 						err !== null && typeof err === 'object'
 							? (err as { code?: unknown; message?: unknown; retryable?: unknown; detail?: unknown })
 							: null;
-					const code = typeof failure?.code === 'string' ? failure.code : 'INTERNAL';
+					const own = typeof failure?.code === 'string' ? failure.code : 'INTERNAL';
+					const code = own === 'ENOSPC' ? 'DISK_FULL' : own;
 					const message =
 						typeof failure?.message === 'string'
 							? failure.message

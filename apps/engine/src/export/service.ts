@@ -4276,8 +4276,6 @@ export class ExportService {
 			await joinPieces({ pieces, frames, sound, fps, output, sync, signal: ctx.signal });
 			return true;
 		} catch (e) {
-			if ((e as NodeJS.ErrnoException).code === 'ENOSPC')
-				throw new JobError('DISK_FULL', 'The disk is full joining the export', false);
 			if (!(e instanceof BoxError)) throw e;
 			ctx.log(`joining with ffmpeg: ${e.message}`);
 			return false;

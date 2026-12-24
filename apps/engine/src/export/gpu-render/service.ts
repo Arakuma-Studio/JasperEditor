@@ -293,6 +293,10 @@ export class GpuRenderService {
 						return;
 					}
 					ctx.log(`gpu: frames ${run[0]!.start}-${run.at(-1)!.end}: ${e.code}: ${e.message}`);
+					if (e.code === 'E_DISK_FULL') {
+						stopped ??= new JobError('DISK_FULL', 'The disk is full writing the export', false);
+						return;
+					}
 					const left = [...waiting.values()];
 					// Less memory than thought: again with less. The device or the process failed: once more. The file or the
 					// plan: another path.
