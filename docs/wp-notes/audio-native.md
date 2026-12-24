@@ -34,12 +34,15 @@ while the document's revision does not.
 
 - **Same sound.** Doubles for arithmetic and floats for storage as in the JavaScript mixer, no fused multiply-add.
   `apps/engine/test/audio-native.test.ts` compares both engines sample by sample (< 2e-7) and through the delivery.
-- **JavaScript fallback for the whole mix**: no binary, `JASPER_AUDIO=off`, several ranges joined, effects on a strip,
-  expressions or roving keyframes on a lane, measurements under 10 s, or any failure of the process.
+- **JavaScript fallback for the whole mix**: no binary, `JASPER_AUDIO=off`, effects on a strip, expressions or roving
+  keyframes on a lane, measurements under 10 s, or any failure of the process.
+- **Several ranges joined** (`audio/pieces.ts`, `parts` of the job) render natively with the same join fades. A clip cut
+  by the start of a range plays its effects and time stretch from its own start, as in the whole sequence; the
+  JavaScript mixer starts them at the range.
 - **JavaScript stem for one clip**: generated sounds, effects without an `AudioKernel` (`audio-fx/core/effect.ts`) or
   with keyframes (a `mute` that comes and goes is native: `onlyGain`), and effects on more than 64 M samples. The clip
   is rendered alone, once, and its file is kept.
-- **Bounded memory.** The mix is computed in blocks of 65 536 samples; at most 500 MB of computed blocks are kept and
+- **Bounded memory.** The mix is computed in blocks of about 65 536 samples; at most 500 MB of computed blocks are kept and
   the others are computed again. Decoded audio is in files the process reads by position.
 - **Exact blocks.** The limiter runs blocks side by side from a guessed state and repeats a block whose real start
   state differs, until every block starts from the state the one before it ended in: the output equals one run.
@@ -48,6 +51,11 @@ while the document's revision does not.
   sequence and shape; else they are encoded again as one. Every decoded block outside a join is bit-identical to its
   piece's own decode, and the error in the join block is not larger than in its neighbours (`joins_are_exact`). Other
   codecs, 5.1 and resampled deliveries go through one ffmpeg.
+- **Encoder.** ffmpeg's `twoloop` coder stays. `-aac_coder fast` would encode several times faster, but its noise lies
+  higher over the masking threshold: on 90 s excerpts of a real mix the mean noise-to-mask ratio is 14.1 dB against
+  4.5 dB at 256 kb/s and 13.5 against 11.4 at 192 kb/s (3.7 against 4.9 only at 320 kb/s, with a larger file).
+- **Cancelling.** A session is not killed: its stdin ends, it stops within one block or encoded piece, writes what it
+  finished and ends. It is killed when it is still there after 5 s.
 - **Untrusted input.** The job is checked before anything runs (`Job::check`): sizes, indices, finite numbers, strip
   order. `hostile_jobs` mutates thousands of jobs; each is refused or renders.
 - **Waveforms stay in ffmpeg and the worker.** 20 minutes of stereo AAC: ffmpeg alone 1.4 s, the whole waveform 2.0 s
@@ -70,13 +78,37 @@ A render that asks for it (`keep`) leaves `audio-pcm/<programme>/mix.pack` (`pac
 AAC pieces and decoded checks, each named by a hash of the samples or settings it comes from. Entries carry a checksum,
 the most recently used stay, 128 MB at most. A render computes only what has no entry.
 
+- **An edit that moves the rest keeps it.** Names say what a block plays relative to itself, not where it lies
+  (`plan.rs`). For the blocks to hold the same clips again after a move, the grid starts anew at *anchors*: clip starts
+  picked by a hash of what they play, at least 131 072 samples apart. The limiter's state is kept in the order of its
+  delay lines, energies and peaks per part of 100 ms and 10 ms that a video frame is a multiple of.
+- **AAC frames move with the sound.** A cut that is no multiple of 1024 samples would put the rest in other frames. The
+  stream begins with up to 1023 samples more of silence, cut by the edit list, in the phase most of the programme had
+  before (`phase_of`; the last 8 phases of each anchor are remembered). A cut in the middle leaves two parts in
+  different phases, and the smaller one is encoded again: the worst case is half of the encoding.
+- So the encoded bytes can depend on earlier renders of the programme; the decoded sound differs by the codec's own
+  noise. A second render of the same document gives the same bytes.
+- Reuse needs a frame of whole samples: at 29.97 fps only moves by a multiple of 5 frames keep blocks. A
+  delivery with corrections of single 10 ms stretches searches again after a move: they are noted by their place.
 - **The gain stays after an edit.** The pack notes the gain, ceiling and correction the last delivery chose. A later one
   tries them first and keeps them when that pass is within ±0.1 LU of the aim and its encode passes the same checks;
   otherwise the search runs as if there were no note. Without this every edit would move the gain a little and nothing
   kept would fit. So the gain can differ by that tolerance from a render without a pack.
 - **The encoded file alone** (`encodedOnly`): exports take the checked encode and no longer write the mix as a WAV.
-- An edit that moves later clips (a ripple) moves the samples against the blocks, so everything after it is computed
-  again. 5.1, other codecs and resampled deliveries keep no encoded pieces.
+- 5.1, other codecs and resampled deliveries keep no encoded pieces.
+
+## Made in advance
+
+While the editor is idle ([idle-work.md](idle-work.md)) two jobs run one after the other, at nice 19 on two threads:
+
+- `export-sound` (`export/sound-ahead.ts`) renders and encodes the sound as the project's last export did (the export
+  dialog's AAC 256 kb/s for a project never exported): sources, clip stems, blocks, encoded pieces and the solved gain
+  are then there. Exports of ranges picked by frames are not remembered.
+- `sound-check-ahead` (`sound-design/ahead.ts`) renders and measures what a Sound Check reads, for the encoding the
+  panel would check for.
+
+Both are named by the mix fingerprint, so an edit of the picture does not start them. Without the binary they are not
+offered. The JavaScript stems of clips the engine cannot play run at normal priority on the measurement workers.
 
 ## Sound Check
 
@@ -87,6 +119,10 @@ JavaScript mixer. The report is the same either way. Stems of the same clips are
 their own, and the cues are derived on the main thread while the workers measure. Trial fixes are checked against a
 document verified once at the start (`verifyDocument`), not in full each time, and the samples around an edit are read
 from the decoded files.
+
+What a stem measures is kept in `audio-pcm/<name>/meters` (`kept-meters.ts`), named by its clips, the mix, the sources'
+files and what was asked; so are the measurements of the delivered mix, whose WAV is then not written. An edit of a
+music clip leaves the dialogue stem kept; the stem of the whole mix is measured after every edit of the sound.
 
 ## Measured
 
