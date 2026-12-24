@@ -81,7 +81,7 @@ describe('matting utilities', () => {
 					for (let i = 0; i < w; i++) if (seed[j * w + i]) b = Math.min(b, Math.hypot(x - i, y - j));
 				expect(Math.abs(d[y * w + x]! - b)).toBeLessThan(1e-3);
 			}
-		const sd = signedDistance(seed, w, h);
+		const sd = signedDistance(seed, w, h, w);
 		for (let i = 0; i < w * h; i++) expect(Math.sign(sd[i]!)).toBe(seed[i] ? 1 : -1);
 	});
 

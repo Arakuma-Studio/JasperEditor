@@ -35,6 +35,7 @@
     "react-dom": "^19.2.0"
   },
   "devDependencies": {
+    "@jasper/preview": "workspace:*",
     "@jasper/testkit": "workspace:*",
     "@remotion/bundler": "4.0.499",
     "@remotion/player": "4.0.499",

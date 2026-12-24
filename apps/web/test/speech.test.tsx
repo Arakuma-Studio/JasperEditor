@@ -746,7 +746,7 @@ describe('Preferences ▸ Transcription (spec 16 SG-030)', () => {
 				},
 			},
 		};
-		expect(transcriptionDevice(job)).toEqual({ label: 'CPU', fallback: 'device lost' });
+		expect(transcriptionDevice(job)).toEqual({ label: 'CPU', fallback: 'device lost', hint: null });
 		expect(transcriptionDevice({ kind: 'export', result: {} })).toBeNull();
 		expect(transcriptionDevice({ kind: 'transcription', result: undefined })).toBeNull();
 	});

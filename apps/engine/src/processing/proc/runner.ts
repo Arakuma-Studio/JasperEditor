@@ -10,6 +10,7 @@
 import { rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { ProcessStep } from '@jasper/project';
+import { ahead } from '../../tools/ahead.ts';
 import { sha256File } from '../../tools/fs.ts';
 import {
 	children,
@@ -28,6 +29,7 @@ import type {
 	DecodeSpec,
 	FilterStep,
 	FrameStep,
+	ProcDevice,
 	ProcEvent,
 	ProcSpec,
 	Rational,
@@ -48,7 +50,13 @@ export class ProcError extends Error {
 type StepFactory = (step: ProcessStep, env: StepEnv) => Promise<StepImpl> | StepImpl;
 
 /** What the factory may know about the runtime (capabilities of the ffmpeg in use). */
-export type StepEnv = { ffmpeg: string; spec: ProcSpec; filters: ReadonlySet<string> };
+export type StepEnv = {
+	ffmpeg: string;
+	spec: ProcSpec;
+	filters: ReadonlySet<string>;
+	/** Models run on a thread of their own. */
+	threads: boolean;
+};
 
 type RunResult = {
 	frames: number;
@@ -81,7 +89,7 @@ type Sidecar = {
 	steps: StageInfo[];
 	notes: string[];
 	models: Array<{ id: string; sha256: string }>;
-	device: 'cpu' | 'cuda';
+	device: ProcDevice;
 	threads: number;
 	timings: { totalSeconds: number };
 	createdAt: string;
@@ -195,6 +203,8 @@ type RunOptions = {
 	emit(e: ProcEvent): void;
 	signal: AbortSignal;
 	createStep: StepFactory;
+	/** Models run on a thread of their own (the jasper-proc process). */
+	threads?: boolean;
 };
 
 export async function runProc(spec: ProcSpec, opts: RunOptions): Promise<RunResult> {
@@ -214,7 +224,7 @@ export async function runProc(spec: ProcSpec, opts: RunOptions): Promise<RunResu
 			'sources with alpha can only be denoised or deblocked (stabilise, de-judder and upscale need an opaque source)',
 		);
 	const filters = await listFilters(spec.ffmpeg);
-	const env: StepEnv = { ffmpeg: spec.ffmpeg, spec, filters };
+	const env: StepEnv = { ffmpeg: spec.ffmpeg, spec, filters, threads: opts.threads ?? false };
 	const stages: Stage[] = [];
 	for (const [i, s] of spec.steps.entries()) {
 		const impl = await opts.createStep(s, env);
@@ -563,7 +573,7 @@ export async function runProc(spec: ProcSpec, opts: RunOptions): Promise<RunResu
 			};
 			try {
 				let index = 0;
-				for await (const buf of decodeFrames(source, { pixFmt: 'rgb48le', signal })) {
+				for await (const buf of ahead(decodeFrames(source, { pixFmt: 'rgb48le', signal }), 1)) {
 					checkAbort();
 					await flow(0, [{ index: index++, width: source.width, height: source.height, data: u16(buf) }]);
 				}

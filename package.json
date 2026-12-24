@@ -7,6 +7,7 @@
     "node": ">=20.19"
   },
   "scripts": {
+    "start": "node scripts/start.mjs",
     "dev": "concurrently -k -n engine,web \"pnpm dev:engine\" \"pnpm dev:web\"",
     "dev:engine": "cross-env JASPER_APPDIR=./.stage JASPER_DEV=1 tsx watch apps/engine/src/cli.ts --port 47900",
     "dev:web": "pnpm --filter @jasper/web dev",

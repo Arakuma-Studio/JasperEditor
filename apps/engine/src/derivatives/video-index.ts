@@ -41,7 +41,7 @@ export async function videoIndex(
 }
 
 /** The times a decoder can start at, ascending, as ffprobe prints them (microseconds). */
-function keyframeTimes(index: VideoIndex): number[] {
+export function keyframeTimes(index: VideoIndex): number[] {
 	const out: number[] = [];
 	for (let i = 0; i < index.times.length; i++) if (index.key[i]) out.push(Number(index.times[i]!.toFixed(6)));
 	return out.sort((a, b) => a - b);

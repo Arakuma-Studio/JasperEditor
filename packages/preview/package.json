@@ -1,0 +1,26 @@
+{
+  "name": "@jasper/preview",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./worker": "./src/worker.ts",
+    "./executor": "./src/gl/executor.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@jasper/api": "workspace:*",
+    "@jasper/expressions": "workspace:*",
+    "@jasper/frame-program": "workspace:*",
+    "@jasper/project": "workspace:*",
+    "@jasper/raster": "workspace:*",
+    "mediabunny": "1.50.8"
+  },
+  "devDependencies": {
+    "@jasper/testkit": "workspace:*"
+  }
+}

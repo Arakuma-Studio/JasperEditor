@@ -151,6 +151,8 @@ import {
 	MediaStatusBatchResponseSchema,
 	MediaStatusSchema,
 	RegisteredMediaSchema,
+	ScrubNextRequestSchema,
+	ScrubNextResponseSchema,
 	UploadAppendResponseSchema,
 	UploadCreateRequestSchema,
 	UploadCreateResponseSchema,
@@ -169,6 +171,8 @@ import {
 	MgBundleRebuildRequestSchema,
 	MgBundleScaffoldRequestSchema,
 	MgHtmlImportRequestSchema,
+	MgPageSchema,
+	MgPictureIndexSchema,
 	MgPrerenderRequestSchema,
 	MgPrerenderResultSchema,
 	MgTextMeasureRequestSchema,
@@ -522,6 +526,13 @@ export const ROUTES = {
 		method: 'DELETE',
 		path: '/api/media/:mediaKey',
 		response: MediaDiscardResponseSchema,
+	},
+	/** Scrubbing copies for these media, the next that is missing; asked again whenever the editor is idle. */
+	mediaScrubNext: {
+		method: 'POST',
+		path: '/api/media/scrub-next',
+		body: ScrubNextRequestSchema,
+		response: ScrubNextResponseSchema,
 	},
 	mediaDerivatives: {
 		method: 'POST',
@@ -894,6 +905,12 @@ export const ROUTES = {
 		path: '/api/mg-bundles/prerender',
 		body: MgPrerenderRequestSchema,
 		response: EngineJobSchema,
+	},
+	mgBundlePictureIndex: {
+		method: 'POST',
+		path: '/api/mg-bundles/pictures/index',
+		body: MgPageSchema,
+		response: MgPictureIndexSchema,
 	},
 	mgBundlePrerenderGet: {
 		method: 'GET',

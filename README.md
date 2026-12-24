@@ -122,9 +122,14 @@ pnpm install
 pnpm fixtures        # fixtures/media/{clip-a.mp4, clip-b.mp4, tone.wav, still.png, phone-rot90.mp4}
 pnpm mg:build        # optional: native/mg → jasper-mg (fframes); the engine then reports fframes: ready
 pnpm audio:build     # optional: native/audio → jasper-audio, fast mixing, loudness and AAC for exports and Sound Check
-pnpm ffmpeg:lgpl     # optional in dev: the LGPL FFmpeg + Remotion binaries directory (vendor/ffmpeg-lgpl/)
-pnpm dev             # engine on http://127.0.0.1:47900 + web on http://127.0.0.1:5173 (proxied, same origin)
+pnpm ffmpeg:lgpl     # exports of web content need it (optional with pnpm dev): the LGPL FFmpeg + Remotion binaries directory (vendor/ffmpeg-lgpl/)
+pnpm start           # builds what is out of date, then the editor on http://127.0.0.1:47900
 ```
+
+Use `pnpm start` to edit: it serves the production build, which opens and plays faster than the development server. Open
+the link it prints (`…/pair?key=…`, another one at every start). To work on the code, run `pnpm dev` instead: engine on
+http://127.0.0.1:47900 + web on http://127.0.0.1:5173 (proxied, same origin), both reloading. The two share the projects
+in `./.stage` and the port, so run one at a time.
 
 Updating a checkout that runs `pnpm dev`: stop it first (`tsx watch` would restart the engine halfway through the
 file changes), fast-forward, `pnpm install --frozen-lockfile`, then rebuild what git does not track:
@@ -133,7 +138,7 @@ afterwards: a running one keeps the old client), and `pnpm --filter @jasper/engi
 or packaged-like runs (the dev engine runs its workers from source; remote hosts receive the `apps/engine/dist`
 bundles). Reload open editor windows after the restart.
 
-Open http://127.0.0.1:5173: Home lists the engine's projects; **New Project** opens the Editing workspace.
+Home (http://127.0.0.1:5173 with `pnpm dev`) lists the engine's projects; **New Project** opens the Editing workspace.
 
 Desktop (Electron):
 
@@ -468,11 +473,10 @@ The Vite dev server does not register the service worker; install from a product
 engine:
 
 ```bash
-pnpm build
-JASPER_WEB_DIR=apps/web/dist node apps/engine/dist/engine.mjs --port 47900 --appdir ./.stage
+pnpm start
 ```
 
-Open http://127.0.0.1:47900 in Chrome or Edge and use the address-bar **Install** icon (or the Install entry in the
+Open the link it prints in Chrome or Edge and use the address-bar **Install** icon (or the Install entry in the
 browser menu). `127.0.0.1` counts as a secure context, so no TLS is needed locally. The
 build emits `manifest.webmanifest` (standalone, window-controls-overlay, `.jasper` file handler), `sw.js` and
 the icons under `apps/web/dist/icons/`; the service worker caches the app shell and bypasses engine routes (`/api/*` is never cached).
@@ -1469,6 +1473,7 @@ All 30 production Playwright checks in `smoke`, `editing`, `transitions`, `media
 
 | Script | Does |
 |---|---|
+| `pnpm start` | the production build served by the engine on 47900 with `JASPER_APPDIR=./.stage`; builds what is older than its sources; arguments go to the engine |
 | `pnpm dev` | engine + web together (`concurrently`) |
 | `pnpm dev:engine` | `tsx watch apps/engine/src/cli.ts --port 47900` with `JASPER_APPDIR=./.stage JASPER_DEV=1` |
 | `pnpm dev:web` | Vite dev server on 5173 with the engine proxy |

@@ -17,6 +17,9 @@ import { X } from 'lucide-react';
 import { type CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { chordFromEvent, runCommand } from '../../commands/index.ts';
 import { registerFullscreenTarget } from '../../commands/monitor-view.ts';
+import { useFonts } from '../../fonts/hooks.ts';
+import { EngineFollower } from '../../preview-engine/follower.ts';
+import { EngineCanvas, usePreviewEngine } from '../../preview-engine/use-engine.tsx';
 import { useShellRuntimeOrNull } from '../../shell/context.tsx';
 import { useEngineOrNull } from '../../state/engine.tsx';
 import {
@@ -49,7 +52,11 @@ import {
 	sourceItem,
 	sourceMonitorState,
 	syntheticPreviewDoc,
+	videoPreviewDoc,
 } from './source-state.ts';
+
+/** Decoded frames kept for this monitor: less than the Program's, which plays at the same time. */
+const ENGINE_CACHE = 256 * 1024 * 1024;
 
 export function SourceMonitor(props: PanelProps) {
 	const session = useSessionOrNull();
@@ -122,18 +129,46 @@ function SourceMonitorBody({ session, instanceId }: { session: EditorSession; in
 		return null;
 	}, [item, doc, media, activeSettings, attachedProxies, autoProxies]);
 	const fps = seqDoc ? seqDoc.fps : assetFps(asset, seqRate.num / seqRate.den);
-	const props = useMemo<AssetCompositionProps | null>(
+	const plain = useMemo<AssetCompositionProps | null>(
 		() => (handle ? { asset: handle, fps, name: item?.name, useProxies } : null),
 		[handle, fps, item?.name, useProxies],
 	);
+	const duration = seqDoc ? seqDoc.frames : plain ? assetDurationFrames(plain) : 1;
+	const videoDoc = useMemo(
+		() => (asset && handle ? videoPreviewDoc(asset, handle, duration) : null),
+		[asset, handle, duration],
+	);
+	const [follower] = useState(() => new EngineFollower(() => live.current.fps));
+	const fontCatalog = useFonts().catalog;
+	const picture = usePreviewEngine({
+		doc: seqDoc?.doc ?? videoDoc,
+		media: doc.media,
+		runtime: media,
+		scale: 1,
+		proxies: useProxies,
+		fonts: fontCatalog,
+		follower,
+		aside: ENGINE_CACHE,
+	});
+	const { drawn } = picture;
+	// A single source is drawn by one of the two from end to end.
+	const whole = !!videoDoc && drawn.length === 1;
+	const props = useMemo(() => (plain && whole ? { ...plain, drawnElsewhere: true } : plain), [plain, whole]);
 	const seqProps = useMemo(
 		() =>
 			seqDoc
-				? { doc: seqDoc.doc, options: { isPreview: true, useProxies, transparentBackground: false } }
+				? {
+						doc: seqDoc.doc,
+						options: {
+							isPreview: true,
+							useProxies,
+							transparentBackground: false,
+							...(drawn.length ? { drawnElsewhere: drawn } : {}),
+						},
+					}
 				: null,
-		[seqDoc, useProxies],
+		[seqDoc, useProxies, drawn],
 	);
-	const duration = seqDoc ? seqDoc.frames : props ? assetDurationFrames(props) : 1;
 	const canvas = seqDoc
 		? { width: seqDoc.w, height: seqDoc.h }
 		: handle
@@ -211,8 +246,9 @@ function SourceMonitorBody({ session, instanceId }: { session: EditorSession; in
 					return { end, loopStart: live.current.markIn ?? 0, loopEnd: live.current.markOut ?? end };
 				},
 				setPlayerRate: setRate,
+				picture: follower,
 			}),
-		[transport],
+		[transport, follower],
 	);
 	useEffect(() => {
 		const detach = transport.attachPlayer(driver);
@@ -397,6 +433,14 @@ function SourceMonitorBody({ session, instanceId }: { session: EditorSession; in
 									acknowledgeRemotionLicense
 								/>
 							)}
+							{picture.state && (seqDoc || whole) ? (
+								<EngineCanvas
+									state={picture.state}
+									width={canvas.width}
+									height={canvas.height}
+									testId="source-engine"
+								/>
+							) : null}
 						</div>
 					</>
 				)}

@@ -131,6 +131,27 @@ refs, repair, face tracker), `packages/compositions/test/fx-object-matte-gl.test
 `fx-keying-matte-gl.test.ts` (GL: every view and control of the seven effects against CPU expectations),
 `apps/mcp/test/roto.test.ts`.
 
+### 4.1 Speed
+
+The worker runs optical flow, the segmentation model and matting with file writing on three threads
+(`roto/worker/parts.ts`), two frames ahead of the graph cut, which stays on the main thread. The model runs on CUDA or
+WebGPU when the speech probe found them (`ProcessingService.ortProviders`) and 2.5 GB are free beside the desktop's 1 GB,
+else on the CPU; the job log says where. The graph cut, distance and colour-model loops were rewritten without
+changing a value.
+
+Measured on a Ryzen 5900X with an RTX 3080 Ti shared with other work (load 10–20), a private 1080p clip, a box
+prompt and SAM 2.1, whole process:
+
+| | per frame | |
+|---|---|---|
+| Before, CPU | 3.56 s | 12 frames |
+| Now, CPU | 1.46 s | 12 frames |
+| Now, WebGPU | 1.01 s | 12 frames, 1.6 GB |
+| Now, CUDA | 0.87 s; **0.66 s** over 24 frames | 2.5 GB |
+
+The 12 mattes of the CPU and of the CUDA run are bit-identical to those of before. Face tracking was not changed or
+measured.
+
 ## 5. Comparison with the references
 
 **After Effects** (research, not measurement — see §7). Matches: the Roto Brush workflow (base frame, span,
@@ -156,8 +177,8 @@ Points / Face Measurements data effects (our faces give a pose, not 478 animatab
 
 ## 6. Limits
 
-- Model speed is CPU-bound: SAM 2.1 tiny costs ≈ 1.8 s encode + 75 ms decode per 1024² frame unloaded (≈ 3 s per
-  frame for a full propagation step; ≈ 7 s under load 26). The classic engine is ≈ 5× faster (19.4 s vs 91.8 s for 30 frames) and nearly as good on
+- Without a GPU the model is the slow part: SAM 2.1 tiny costs ≈ 1.8 s encode + 75 ms decode per 1024² frame unloaded
+  on the build VM. With one the graph cut is (§4.1). Frames depend on the one before, so a direction cannot be split. The classic engine is ≈ 5× faster (19.4 s vs 91.8 s for 30 frames) and nearly as good on
   clean plates; `engine: 'classic'` is a setting.
 - Refine Soft / Hard Matte's temporal controls (Reduce Chatter, Motion Blur) read neighbouring frames of the clip's
   *source* (before earlier effects), not the output of the effects above them in the stack.

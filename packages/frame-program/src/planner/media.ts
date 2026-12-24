@@ -4,6 +4,7 @@ import {
 	type FramePick,
 	type FrameTimes,
 	frameIndexAt,
+	type MediaAsset,
 	type MediaHandle,
 	pickFrames,
 	type Rational,
@@ -30,6 +31,27 @@ export type VideoFacts = {
 /** What browsers assume of a file that does not say: BT.709 from 720 lines on, BT.601 below, limited range. */
 export function assumedVideoColor(height: number): VideoColor {
 	return { matrix: height >= 720 ? 'bt709' : 'bt601', range: 'tv', siting: 'center', bitDepth: 8 };
+}
+
+/** What the probe of a media says of its video; null = it has none. */
+export function videoFactsOf(asset: Pick<MediaAsset, 'probe'>): VideoFacts | null {
+	const v = asset.probe.streams.find((s) => s.type === 'video');
+	if (v?.type !== 'video') return null;
+	const m = v.color.matrix;
+	// Untagged footage is BT.709 whatever its size, as previews and exports have always shown it (docs/wp-notes/time.md §15).
+	const matrix = /^bt2020/.test(m)
+		? 'bt2020'
+		: m === 'bt470bg' || m === 'smpte170m'
+			? 'bt601'
+			: /^(?:gbr|rgb)$/.test(m)
+				? 'rgb'
+				: 'bt709';
+	return {
+		rate: v.frameRate,
+		frames: null,
+		...(asset.probe.variableFrameRate ? { variable: true } : {}),
+		color: { matrix, range: v.color.range, siting: 'center', bitDepth: v.bitDepth },
+	};
 }
 
 export class VideoFile {
