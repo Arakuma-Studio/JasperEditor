@@ -45,12 +45,7 @@ import {
 	referenceProfileIdOf,
 	referenceRowMessage,
 	referenceSeverity,
-	SCENE_DECODE,
-	type SceneSignature,
 	type Sequence,
-	sceneDissimilarity,
-	sceneFlashTest,
-	sceneSignature,
 	sceneThreshold,
 	sequenceDuration,
 	sequenceTimecode,
@@ -62,6 +57,7 @@ import { JobError } from '../jobs/types.ts';
 import { fingerprintFile } from '../media/fingerprint.ts';
 import { mapProbe } from '../media/probe.ts';
 import type { MediaRegistry } from '../media/registry.ts';
+import { measureSceneFrames } from '../time/scene-frames.ts';
 import type { Ffmpeg } from '../tools/ffmpeg.ts';
 import { atomicWriteJson } from '../tools/fs.ts';
 import { LOCAL_PROTOCOLS } from '../tools/protocols.ts';
@@ -325,85 +321,24 @@ async function pictureCuts(
 	);
 	const times = ft.kind === 'list' ? Array.from(ft.times).filter((t) => t < maxSec) : [];
 	const count = Math.max(1, times.length);
-	const s = Math.min(1, SCENE_DECODE / Math.max(size.width, size.height));
-	const width = Math.max(8, Math.round((size.width * s) / 2) * 2);
-	const height = Math.max(8, Math.round((size.height * s) / 2) * 2);
-	const child = env.ff.spawnRaw(
-		[
-			...LOCAL_PROTOCOLS,
-			'-i',
-			file,
-			...['-map', '0:v:0', '-an', '-sn', '-dn'],
-			...['-vf', `scale=${width}:${height}:flags=area,format=rgba`],
-			...[
-				'-fps_mode',
-				'passthrough',
-				'-frames:v',
-				String(count),
-				'-f',
-				'rawvideo',
-				'-pix_fmt',
-				'rgba',
-				'pipe:1',
-			],
-		],
-		{ signal: env.signal },
-	);
-	env.onSpawn?.(child);
-	const thr = sceneThreshold(DEFAULT_SCENE_OPTIONS.sensitivity);
-	const frameBytes = width * height * 4;
-	const scores: number[] = [];
-	const flash: boolean[] = [];
-	const ring: (SceneSignature | undefined)[] = new Array(6).fill(undefined);
-	let n = 0;
-	// frame j's flash test needs frames j − 3 … j + 2: decided when frame j + 2 arrives (or at the end); the ring holds
-	// the six newest frames
-	const decide = (j: number, newest: number) => {
-		if (j < 1 || j > newest) return;
-		flash[j] = sceneFlashTest((k) => {
-			const f = j + k;
-			return f >= 0 && f <= newest && f > newest - 6 ? ring[f % 6] : undefined;
-		}, thr);
-	};
-	let stderr = '';
-	await new Promise<void>((res, rej) => {
-		let cur = Buffer.alloc(frameBytes);
-		let filled = 0;
-		child.stdout!.on('data', (chunk: Buffer) => {
-			let off = 0;
-			while (off < chunk.length) {
-				const k = Math.min(frameBytes - filled, chunk.length - off);
-				chunk.copy(cur, filled, off, off + k);
-				filled += k;
-				off += k;
-				if (filled === frameBytes) {
-					const sig = sceneSignature({ width, height, data: cur });
-					const prev = n > 0 ? ring[(n - 1) % 6] : undefined;
-					scores.push(prev ? sceneDissimilarity(prev, sig) : 0);
-					ring[n % 6] = sig;
-					decide(n - 2, n);
-					n++;
-					cur = Buffer.alloc(frameBytes);
-					filled = 0;
-					if (n % 25 === 0) env.onProgress?.(Math.min(1, n / count), `Picture: frame ${n} of ${count}`);
-				}
-			}
-		});
-		child.stderr?.setEncoding('utf8').on('data', (d: string) => {
-			stderr = (stderr + d).slice(-2000);
-		});
-		child.on('error', rej);
-		child.on('close', (code) => {
-			if (env.signal.aborted) return rej(cancelled());
-			if (code !== 0)
-				return rej(new SkipReference(`its picture could not be decoded: ${stderr.trim().slice(-200)}`));
-			res();
-		});
+	const { scores, flash } = await measureSceneFrames(
+		env.ff,
+		{
+			input: [...LOCAL_PROTOCOLS, '-i', file],
+			size,
+			count,
+			threshold: sceneThreshold(DEFAULT_SCENE_OPTIONS.sensitivity),
+		},
+		{ signal: env.signal, trackChild: (c) => env.onSpawn?.(c) },
+		(n) => {
+			if (n % 25 === 0) env.onProgress?.(Math.min(1, n / count), `Picture: frame ${n} of ${count}`);
+		},
+	).catch((e: Error) => {
+		if (env.signal.aborted) throw cancelled();
+		throw new SkipReference(`its picture could not be decoded: ${e.message.trim().slice(-200)}`);
 	});
-	decide(n - 2, n - 1);
-	decide(n - 1, n - 1);
-	const cuts = detectSceneCuts(scores, DEFAULT_SCENE_OPTIONS, (i) => flash[i] === true);
-	return { timesSec: cuts.map((k) => times[k] ?? k / 25).filter(fin), frames: n };
+	const cuts = detectSceneCuts(scores, DEFAULT_SCENE_OPTIONS, flash);
+	return { timesSec: cuts.map((k) => times[k] ?? k / 25).filter(fin), frames: scores.length };
 }
 
 /** Measures one media file (a reference): audio and picture decoded in parallel. */

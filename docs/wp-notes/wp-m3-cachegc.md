@@ -9,7 +9,7 @@ Every engine cache under the appdir, and how it was cleaned:
 
 | Location | Writer | Cleanup before M3 |
 |---|---|---|
-| `cache/<fp>/{keyframes,poster,sprite,peaks}-*` | derivatives (M1) | none |
+| `cache/<fp>/{poster,sprite,peaks}-*` | derivatives (M1) | none |
 | `cache/<fp>/proxy-{720,540}-*` | derivatives | none |
 | `cache/luts/*.cube` | colour extension (~1 MB per keyframed state) | none |
 | `cache/warp/*.mov` | warp stage (tracking / keyframed Motion) | none |

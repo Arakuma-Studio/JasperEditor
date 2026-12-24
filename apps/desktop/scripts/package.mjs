@@ -179,6 +179,7 @@ mkdirSync(binDir, { recursive: true });
 for (const [name, without] of [
 	['mg', 'motion graphics fall back to Remotion'],
 	['raster', 'text and shapes are drawn in the browser'],
+	['track', 'tracking and picture analyses run in JavaScript, many times slower'],
 ]) {
 	const exe = `jasper-${name}${platform === 'win32' ? '.exe' : ''}`;
 	const built = join(root, 'native', name, 'target', 'release', exe);

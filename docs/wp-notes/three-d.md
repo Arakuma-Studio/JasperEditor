@@ -83,7 +83,8 @@ index values per model; the total is computed from accessor counts over the scen
 so a small mesh shown by many nodes is refused at once instead of after decoding up to the allowance
 (`packages/project/test/three-d-hostile.test.ts`).
 
-**3D Camera Tracker.** A `camtrack` job runs the `jasper-camtrack` child process: ffmpeg decodes the span at an
+**3D Camera Tracker.** A `camtrack` job runs jasper-track ([tracking.md](tracking.md)) or, without that binary, the
+`jasper-camtrack` child process with the same algorithm: ffmpeg decodes the span at an
 analysis size (960 px, Detailed Analysis 1440 px), OpenCV.js tracks Shi–Tomasi corners frame to frame (pyramidal LK
 with a forward–backward check, a RANSAC fundamental matrix per step, re-detection away from live features), and the
 ported solver solves the camera: keyframes by parallax, a two-view initialisation (essential matrix by 8-point RANSAC,
