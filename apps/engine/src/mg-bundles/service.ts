@@ -38,7 +38,7 @@ import { Ffmpeg } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, readJsonOrNull } from '../tools/fs.ts';
 import { binaryNames } from '../tools/lgpl.ts';
 import type { CoreServices } from '../tools/services.ts';
-import { type CaptureRequest, type FrameSpan, IDLE_NICE } from '../web-capture/service.ts';
+import type { CaptureRequest, FrameSpan } from '../web-capture/service.ts';
 import type { FrameStore } from '../web-capture/store.ts';
 import { hashBundleDir, listBundleFiles } from './hash.ts';
 import {
