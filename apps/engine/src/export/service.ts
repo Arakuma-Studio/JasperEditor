@@ -4353,6 +4353,8 @@ export class ExportService {
 			const kept = policy && keepsGpuChunks(planned, policy) ? policy : null;
 			return this.renderCached(ctx, req, planned, output, kept, mix);
 		}
+		const gpu = this.deps.gpu?.known;
+		if (gpu && !gpu.ready) ctx.log(`gpu: not used: ${gpu.reason}`);
 		const encoder = planned.output.encoder;
 		let frames = 0;
 		let remotionOutput: 'direct' | 'intermediate' | undefined;
