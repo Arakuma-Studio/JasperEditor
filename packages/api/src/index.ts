@@ -32,6 +32,7 @@ export * from './processing.ts';
 export * from './projects.ts';
 export * from './proposals.ts';
 export * from './range-view.ts';
+export * from './raster.ts';
 export * from './remote-assets.ts';
 export * from './roto.ts';
 export * from './routes.ts';

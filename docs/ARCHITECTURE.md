@@ -248,17 +248,18 @@ audio-fx       → project (light ./audio subpath), audio-dsp   (audio effect DS
 mg-templates   → zod, project (types)
 expressions    → project, quickjs-emscripten (WebAssembly), acorn   (no DOM, no Node, no UI, no Remotion; expressions)
 frame-program  → project                         (snapshot + frame → GPU passes; pure: no DOM, no Node, no GL objects)
+raster         → project, frame-program, motion (values only)   (clip → the pictures jasper-raster draws; pure: no DOM, no Node, no React)
 interchange    → project                         (FCP7 XML, FCPXML, OTIO, EDL, AAF, OMF, ALE; pure: no DOM, no Node, no fs)
 api            → zod, project
 engine-client  → api                             (fetch + ReadableStream; runs in browser and Node 20)
 session        → project, api, engine-client, zustand, zod; react only in src/react (the ./react subpath)
 ui             → react, radix-ui, lucide-react, @fontsource; project (labels, timecode helpers)
-motion         → animejs, remotion, project, mg-templates; react as peer   (only compositions imports it)
+motion         → animejs, remotion, project, mg-templates; react as peer   (only compositions and raster import it)
 compositions   → remotion, @remotion/*, project, frame-program, mg-templates, motion, audio-dsp, audio-fx, expressions   (NO session, ui, engine-client, tailwind)
 config         → node built-ins
-web            → api, audio-dsp, audio-fx, compositions, engine-client, expressions, mg-templates, project, session, ui (NOT config, motion, apps/*;
+web            → api, audio-dsp, audio-fx, compositions, engine-client, expressions, mg-templates, project, raster, session, ui (NOT config, motion, apps/*;
                  no Node built-ins except the `node` script src/pwa/generate-icons.mjs; interchange may be used, today only by tests)
-engine         → project, api, audio-dsp, audio-fx, config, expressions, interchange, mg-templates, compositions (bundled via @remotion/bundler), mcp (serves /mcp,
+engine         → project, api, audio-dsp, audio-fx, config, expressions, frame-program, interchange, mg-templates, raster, compositions (bundled via @remotion/bundler), mcp (serves /mcp,
                  D-18), fastify…; tests also use engine-client and session
 mcp            → api, config, engine-client, expressions, project
 desktop        → electron, config (paths only); api (type-only desktop bridge contracts)

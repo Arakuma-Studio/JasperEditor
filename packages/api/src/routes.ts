@@ -237,6 +237,11 @@ import {
 	SequenceRangeAudioRequestSchema,
 } from './range-view.ts';
 import {
+	RasterDrawRequestSchema,
+	RasterMeasureRequestSchema,
+	RasterMeasureResponseSchema,
+} from './raster.ts';
+import {
 	NetworkSettingsSchema,
 	RemoteAssetPrefetchRequestSchema,
 	RemoteAssetPrefetchResponseSchema,
@@ -991,6 +996,21 @@ export const ROUTES = {
 	layerBakeFiles: {
 		method: 'GET',
 		path: '/mg/layers/:key/:file',
+		response: 'binary',
+	},
+
+	/** Sizes of texts and shapes from the rasteriser exports use. */
+	rasterMeasure: {
+		method: 'POST',
+		path: '/api/raster/measure',
+		body: RasterMeasureRequestSchema,
+		response: RasterMeasureResponseSchema,
+	},
+	/** Texts, captions and shapes as pictures (`readRasterPictures`). */
+	rasterDraw: {
+		method: 'POST',
+		path: '/api/raster/draw',
+		body: RasterDrawRequestSchema,
 		response: 'binary',
 	},
 

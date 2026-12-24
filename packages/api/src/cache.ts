@@ -9,6 +9,7 @@ export const CACHE_KINDS = [
 
 	'retime',
 	'layers',
+	'raster',
 	'mg-renders',
 	'mg-posters',
 	'exports',

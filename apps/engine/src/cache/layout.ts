@@ -13,6 +13,7 @@
 //   warp         cache/warp/<key40>.mov                                      <key40>
 //   retime       cache/retime/<key40>.mkv | frametimes-<hash32>.json         <key40> | frametimes-<hash32>
 //   layers       cache/layers/<key40>/                                       <key40>
+//   raster       cache/raster/<first 2>/<key32>.jrp                          <key32>
 //   mg-renders   mg/<key40>/            (composition pre-renders, fframes)    <key40>
 //   mg-posters   mg/posters/<bundleHash>/                                    <bundleHash>
 //   exports      renders/<jobId>/       (output.mp4|webm|mov…)               <jobId>
@@ -69,6 +70,12 @@ export const KIND_DEFS: readonly KindDef[] = [
 		kind: 'layers',
 		label: 'Graphics bakes',
 		description: 'Text, shapes and animated templates baked for exports, and graded graphics previews',
+		defaultMaxAgeDays: 14,
+	},
+	{
+		kind: 'raster',
+		label: 'Text and shape pictures',
+		description: 'Texts, captions and shapes drawn for the preview and exports',
 		defaultMaxAgeDays: 14,
 	},
 	{
@@ -145,6 +152,7 @@ const DERIVATIVE =
 	/^(keyframes|poster|sprite|peaks|proxy-720|proxy-540|playback-audio|voice-analysis|span-words)-([0-9a-f]{6,64})(\.[a-z0-9]+)?$/;
 /** Derivatives counted as playback copies (`proxies`) rather than media cache files. */
 const isPlaybackCopy = (name: string) => name.startsWith('proxy-') || name === 'playback-audio';
+const RASTER_FILE = /^([0-9a-f]{32})\.jrp$/;
 const JOB_ID = /^job_[0-9a-f]{16}$/;
 const ROTO_KEY = /^[0-9a-f]{32}$/;
 const PREVIEW_FORMAT = /^[0-9a-f]{16}$/;
@@ -223,6 +231,10 @@ export function entryOfPath(appdir: string, abs: string, stillHint?: boolean): E
 			return m ? entryRef('retime', m[1]!) : null;
 		}
 		if ((b === 'layers' || b === 'export-segments') && c) return KEY40.test(c) ? entryRef(b, c) : null;
+		if (b === 'raster') {
+			const m = RASTER_FILE.exec(s[3] ?? '');
+			return m ? entryRef('raster', m[1]!) : null;
+		}
 		if (b === 'jasper-proc-bundle') return entryRef('bundles', 'jasper-proc');
 		if (b === 'previews' && c && PREVIEW_FORMAT.test(c)) {
 			const f = s[3];
@@ -325,6 +337,14 @@ export async function scanAppdir(appdir: string): Promise<ScanResult> {
 					entries.push(await withMeta(await entryFrom(entryRef(d.name, f.name), [fp])));
 				else if (isTempName(f.name)) orphans.push(await orphanFrom(fp));
 			}
+		} else if (d.name === 'raster' && d.isDirectory()) {
+			for (const part of await list(p))
+				for (const f of await list(join(p, part.name))) {
+					const fp = join(p, part.name, f.name);
+					const m = RASTER_FILE.exec(f.name);
+					if (m) entries.push(await entryFrom(entryRef('raster', m[1]!), [fp]));
+					else if (isTempName(f.name)) orphans.push(await orphanFrom(fp));
+				}
 		} else if (d.name === 'roto' && d.isDirectory()) {
 			// parity (roto): one entry per computed set, and the frame pool as one entry.
 			for (const f of await list(join(p, 'sets'))) {

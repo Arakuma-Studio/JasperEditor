@@ -43,6 +43,26 @@ jobs:
       - run: pnpm typecheck
       - run: pnpm build
 
+  raster:
+    name: native raster
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      JASPER_RASTER_ORACLE: "1"
+      JASPER_BROWSER_EXECUTABLE: /usr/bin/google-chrome
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20.19
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: cargo test --release --locked --manifest-path native/raster/Cargo.toml
+      - run: pnpm raster:build
+      - run: native/raster/target/release/jasper-raster --version
+      - run: pnpm exec vitest run apps/engine/test/raster.test.ts apps/engine/test/raster-chrome.e2e.test.ts
+
   test:
     name: test ${{ matrix.shard }}/8
     runs-on: ubuntu-24.04

@@ -63,6 +63,9 @@ import {
 	type ProposalRejectRequest,
 	type ProposalReopenRequest,
 	type ProposalSelectRequest,
+	type RasterDrawRequest,
+	type RasterMeasureRequest,
+	type RasterPictureReply,
 	type RecoveryPutRequest,
 	type RegisteredMedia,
 	type RelinkScanRequest,
@@ -71,6 +74,7 @@ import {
 	ROUTES,
 	type RouteName,
 	type RouteResponse,
+	readRasterPictures,
 	type SceneDetectRequest,
 	type SfxRebalanceRequest,
 	type SoundBedsRequest,
@@ -1098,7 +1102,11 @@ export class EngineClient {
 	 * stops rendering once nobody waits. Refusals throw EngineError with the engine's code.
 	 */
 	async titleLookPoster(req: LookPosterRequest, signal?: AbortSignal): Promise<Uint8Array> {
-		const res = await this.fetchResponse(this.url('/api/title-looks/poster'), {
+		return new Uint8Array(await this.postForBytes('/api/title-looks/poster', req, signal));
+	}
+
+	private async postForBytes(path: string, req: unknown, signal?: AbortSignal): Promise<ArrayBuffer> {
+		const res = await this.fetchResponse(this.url(path), {
 			method: 'POST',
 			headers: { ...this.authorizationHeaders(), 'content-type': 'application/json' },
 			body: JSON.stringify(req),
@@ -1113,7 +1121,17 @@ export class EngineClient {
 				retryable: res.status >= 500,
 			});
 		}
-		return new Uint8Array(await res.arrayBuffer());
+		return res.arrayBuffer();
+	}
+
+	/** Sizes of texts and shapes, from the rasteriser exports use. */
+	measureRaster(req: RasterMeasureRequest, signal?: AbortSignal) {
+		return this.call('rasterMeasure', { body: req, ...(signal ? { signal } : {}) });
+	}
+
+	/** Pictures of texts, captions and shapes: the same pixels as in an export. */
+	async drawRaster(req: RasterDrawRequest, signal?: AbortSignal): Promise<RasterPictureReply[]> {
+		return readRasterPictures(await this.postForBytes('/api/raster/draw', req, signal));
 	}
 
 	/** Same-origin media URL (ARCHITECTURE §8, S04:MS-001). */

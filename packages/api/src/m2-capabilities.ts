@@ -103,6 +103,13 @@ export const M2FeaturesSchema = z.object({
 			cacheBytes: z.number().int().min(0),
 		})
 		.optional(),
+	/** Text, captions and shapes drawn without a browser (`/api/raster/*`). */
+	raster: z
+		.object({
+			state: z.enum(['ready', 'unavailable']),
+			reason: z.string().optional(),
+		})
+		.optional(),
 	/** Roto Brush / face tracking (`POST /api/roto/segment`). */
 	roto: z
 		.object({

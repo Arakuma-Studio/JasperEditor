@@ -5,13 +5,10 @@
 import { getTextAnimationSpec, type TEXT_ANIMATION_ORDERS } from '@jasper/project';
 import type { EasingParam } from 'animejs';
 import { spring, steps } from 'animejs/easings';
-import {
-	createPausedTimeline,
-	resolveEase,
-	seededRandom,
-	type TextUnit,
-	type Timeline,
-} from '../runtime/index.ts';
+import { resolveEase } from '../runtime/eases.ts';
+import { seededRandom } from '../runtime/random.ts';
+import type { TextUnit } from '../runtime/text.ts';
+import { createPausedTimeline, type Timeline } from '../runtime/timeline.ts';
 import {
 	REST_UNIT_VALUES,
 	type TextAnimationBuildContext,
