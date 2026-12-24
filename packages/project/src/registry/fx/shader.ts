@@ -1334,7 +1334,8 @@ export function fxClipContentTime(
  * at a fractional clip-local frame. `current` (the frame being drawn and its already-evaluated params) is returned
  * as is for that frame, so `paramsAt(ctx.frame)` is exactly `p`. Results are cached per frame. spatial-points:
  * `metricOf(name)` = the spatial metric of a point param (`effectParamMetric` with the clip's layer box), so sub-frame
- * samples follow the same arc-length timing as the frame (`evaluateEffectParam`).
+ * samples follow the same arc-length timing as the frame (`evaluateEffectParam`). Before every key and after every key
+ * the params do not change: all frames there get the same object.
  */
 export function fxParamsAtFn(
 	instance: { readonly params: Readonly<Record<string, Animatable<ParamValue>>> },
@@ -1344,12 +1345,25 @@ export function fxParamsAtFn(
 	metricOf?: (name: string) => SpatialMetric | undefined,
 ): FxParamsAt {
 	const cache = new Map<number, EffectParams>();
+	let first = Number.POSITIVE_INFINITY;
+	let last = Number.NEGATIVE_INFINITY;
+	for (const a of Object.values(instance.params)) {
+		if (expressionBindingOf(a)) {
+			first = Number.NEGATIVE_INFINITY;
+			last = Number.POSITIVE_INFINITY;
+			break;
+		}
+		if (!a.keyframes.length) continue;
+		first = Math.min(first, a.keyframes[0]!.time);
+		last = Math.max(last, a.keyframes[a.keyframes.length - 1]!.time);
+	}
 	return (frame: number) => {
 		if (current && frame === current.frame) return current.params;
-		const f = Number.isFinite(frame) ? frame : 0;
+		const at = Number.isFinite(frame) ? frame : 0;
+		const t = fxClipContentTime(clip, at, fps);
+		const f = t <= first ? Number.NEGATIVE_INFINITY : t >= last ? Number.POSITIVE_INFINITY : at;
 		const hit = cache.get(f);
 		if (hit) return hit;
-		const t = fxClipContentTime(clip, f, fps);
 		const out: Record<string, ParamValue> = {};
 		for (const [k, a] of Object.entries(instance.params)) {
 			const metric = metricOf && a.keyframes.length > 1 && !expressionBindingOf(a) ? metricOf(k) : undefined;
