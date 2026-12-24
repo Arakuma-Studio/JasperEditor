@@ -483,6 +483,8 @@ type EncodeParams = {
 	proresProfile?: 'hq' | '4444';
 	/** color-mgmt: bits per component (default 8; ProRes is always 10). */
 	bitDepth?: 8 | 10 | 12;
+	/** ProRes 4444 with its transparency. */
+	alpha?: boolean;
 	/** color-mgmt: H.273 code points of the output colour (default BT.709) for encoders that need them explicitly. */
 	colorCodes?: { primaries: number; trc: number; matrix: number };
 	/** color-mgmt: SVT-AV1 HDR metadata parameters (`mastering-display=…:content-light=…`). */
@@ -577,7 +579,7 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 		return ['-b:v', `${b}k`, '-maxrate', `${Math.round(b * 1.5)}k`, '-bufsize', `${b * 2}k`];
 	};
 	const enc = choice.encoder;
-	const pix = pixFmtFor(enc, p.proresProfile, p.bitDepth);
+	const pix = p.alpha ? 'yuva444p10le' : pixFmtFor(enc, p.proresProfile, p.bitDepth);
 	const pre: string[] = [];
 	let filters = [`format=${pix}`];
 	const video: string[] = ['-c:v', enc];

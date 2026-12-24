@@ -49,6 +49,7 @@ export function gpuEncoder(o: OutputSpec): GpuEncoder {
 		...(o.proresProfile ? { proresProfile: o.proresProfile } : {}),
 		...(o.noBFrames ? { noBFrames: true } : {}),
 		...(o.color ? { bitDepth: o.color.bitDepth } : {}),
+		...(o.alpha ? { alpha: true } : {}),
 	});
 	const filters = [
 		...(o.color
@@ -75,6 +76,7 @@ export async function gpuColor(o: OutputSpec, dir: string): Promise<Record<strin
 	const lut = await outputTable(c, dir);
 	return {
 		depth: c.bitDepth,
+		...(o.alpha ? { alpha: true } : {}),
 		color: {
 			primaries: c.codes.primaries,
 			transfer: c.codes.trc,
@@ -103,7 +105,7 @@ export function gpuRefusal(
 ): string | null {
 	if (!state.ready) return state.reason;
 	const seq = snapshot.settings;
-	if (o.alpha) return 'an alpha channel in the file';
+	if (still && o.alpha) return 'a transparent picture';
 	if (o.pixelAspect) return 'pixels that are not square';
 	// (a still is a picture for screens: its colours are converted on the other path)
 	if (still && o.color && (o.color.space.id !== 'rec709' || o.color.converts))

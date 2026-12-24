@@ -138,6 +138,52 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		expect(streams(gpu.file)).toEqual(streams(old.file));
 	});
 
+	it('a transparent ProRes 4444 keeps straight colours and the transparency of its layers', async () => {
+		const d = new DocBuilder('hd-1080p-30');
+		const { refs } = d.tx([
+			{ type: 'clip.addSolid', at: 0, duration: 15, track: 'V1', color: [0.8, 0.4, 0.2, 1], ref: '$s' },
+		]);
+		d.tx([
+			{ type: 'param.set', target: ['clip', refs.$s!, 'transform', 'scale'], value: 50 },
+			{ type: 'param.set', target: ['clip', refs.$s!, 'opacity'], value: 50 },
+		]);
+		const r = await app.inject({
+			method: 'POST',
+			url: '/api/exports',
+			headers: JSON_H,
+			payload: {
+				envelope: d.envelope(),
+				sequenceId: d.seqId,
+				settings: {
+					sequenceId: d.seqId,
+					range: { type: 'entire' },
+					container: 'mov',
+					engine: 'auto',
+					video: {
+						...{ codec: 'prores', proresProfile: '4444', alpha: true, width: 1920, height: 1080 },
+						...{ frameRate: { num: 30, den: 1 }, scaling: 'fit', quality: { mode: 'crf', value: 18 } },
+						encoderSpeed: 'fast',
+					},
+				},
+			},
+		});
+		expect(r.statusCode, r.body).toBe(202);
+		const { queue, exports } = coreServices(app);
+		const done = await queue.wait(r.json().id as string);
+		expect(done.result, JSON.stringify(done.error)).toMatchObject({ renderPath: 'gpu', frames: 15 });
+		const { stdout } = spawnSync(
+			'ffmpeg',
+			[
+				...['-v', 'error', '-i', (await exports.outputFile(done.id))!, '-frames:v', '1'],
+				...['-pix_fmt', 'rgba', '-f', 'rawvideo', '-'],
+			],
+			{ maxBuffer: 16 << 20 },
+		);
+		const at = (x: number, y: number) => [...stdout.subarray((y * 1920 + x) * 4, (y * 1920 + x) * 4 + 4)];
+		expect(at(20, 20)[3]).toBe(0);
+		for (const [i, v] of at(960, 540).entries()) expect(v).toBeCloseTo([204, 102, 51, 128][i]!, -0.6);
+	});
+
 	it('a clip it cannot draw takes today’s path within the same file, and is named', async () => {
 		const d = await doc('imports-interlaced.mkv');
 		const old = await run(d, 'native');

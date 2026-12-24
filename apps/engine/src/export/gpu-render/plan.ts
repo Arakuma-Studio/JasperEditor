@@ -35,6 +35,8 @@ export type PlanRequest = {
 	scale: number;
 	/** Bits per channel between passes. */
 	depth: 8 | 16;
+	/** The background is left out: the picture keeps its transparency. */
+	transparent: boolean;
 	/** Pieces that follow each other, every frame of them; or single frames. */
 	frames: readonly { start: number; end: number }[] | readonly number[];
 	/** By media id. */
@@ -214,6 +216,7 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 			end: pieces.at(-1)!.end,
 			scale: req.scale,
 			depth: req.depth,
+			transparent: req.transparent,
 			facts: (id) => req.facts[id] ?? null,
 			bakes,
 			assets: assets.forPlanner,

@@ -936,8 +936,9 @@ export async function planExport(input: PlanInput, deps: PlanDeps): Promise<Plan
 		normalize: audioOut.normalize,
 		...(video?.bitrateKbps ? { bitrateKbps: video.bitrateKbps } : {}),
 		...(video?.proresProfile ? { proresProfile: video.proresProfile } : {}),
+		// (a transparent master is a picture alone)
 		...(video?.alpha ? { alpha: true } : {}),
-		...(settings.videoOnly ? { videoOnly: true } : {}),
+		...(settings.videoOnly || video?.alpha ? { videoOnly: true } : {}),
 		...(video?.keyframeInterval ? { gop: video.keyframeInterval } : {}),
 		...(anamorphic ? { pixelAspect: { ...fmt.par } } : {}),
 	};
