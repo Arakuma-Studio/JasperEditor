@@ -7,7 +7,7 @@ use crate::cuda::Cuda;
 use crate::demux::Video;
 use crate::error::{with_patience, Error, Result};
 use crate::ff::FileSource;
-use crate::gl::yuv::Form;
+use crate::gl::yuv::{Form, Planes};
 use crate::gl::{Context, Device};
 use crate::nvdec::Nvdec;
 use crate::nvenc::{Encoder, Nvenc, Settings};
@@ -424,15 +424,16 @@ impl Machine {
         let table = setup.color.table()?.map(Arc::new);
         let output = || setup.output.clone().ok_or_else(|| Error::new("E_JOB_INVALID", "the setup names no output"));
         let cuts = setup.cuts.as_ref().map(|c| Cuts::new(c, h.start)).transpose()?;
-        let piped = |pixels, encoder: &[String]| -> Result<Out> {
-            let p = Piped { path: output()?, cuts: cuts.clone(), extension: setup.extension.clone().unwrap_or_else(|| "mp4".into()), size, fps, pixels, color: setup.color.clone(), encoder: encoder.to_vec(), first: h.start.into(), events: events.clone(), now: None };
+        let piped = |pixels: &str, encoder: &[String]| -> Result<Out> {
+            let p = Piped { path: output()?, cuts: cuts.clone(), extension: setup.extension.clone().unwrap_or_else(|| "mp4".into()), size, fps, pixels: pixels.into(), color: setup.color.clone(), encoder: encoder.to_vec(), first: h.start.into(), events: events.clone(), now: None };
             Ok(Out::Ffmpeg(p.open()?, vec![]))
         };
         let nvenc = self.nvenc.clone();
+        let planes = setup.ffmpeg.as_deref().filter(|_| !setup.stills && !self.opt.discard).and_then(|e| Planes::of(e, size));
         let mut out = match &nvenc {
             _ if self.opt.discard => Out::Nothing,
             _ if setup.stills => Out::Stills(setup.output.clone(), setup.picture, VecDeque::new()),
-            _ if setup.ffmpeg.is_some() => piped(if deep { "rgba64le" } else { "rgba" }, setup.ffmpeg.as_deref().unwrap_or_default())?,
+            _ if setup.ffmpeg.is_some() => piped(planes.map_or(if deep { "rgba64le" } else { "rgba" }, |p| p.1), setup.ffmpeg.as_deref().unwrap_or_default())?,
             Some(nv) => {
                 let files = Arc::new(Mutex::new(Files::new(output()?, cuts.clone(), setup.encoder.codec()?, size, fps, setup.depth, setup.color.clone(), h.start.into(), events.clone())));
                 let f = files.clone();
@@ -460,7 +461,7 @@ impl Machine {
             Out::Stills(..) => "stills",
             Out::Nothing => "none",
         };
-        self.renderer.begin(size, Form { rgba, deep, alpha: setup.alpha, bt2020: setup.color.matrix == 9, table: table.is_some() }, table)?;
+        self.renderer.begin(size, Form { rgba: rgba && planes.is_none(), deep, alpha: setup.alpha, bt2020: setup.color.matrix == 9, table: table.is_some(), planes: planes.map(|p| p.0) }, table)?;
         self.pool.begin(cancel.clone());
         self.shelf.begin(setup.raster.clone());
         let Self { renderer, pool, shelf, videos, opt, cuda, .. } = self;
@@ -595,6 +596,7 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
                 }
                 for (i, number) in numbers.iter().enumerate() {
                     let mut rgba = Vec::new();
+                    r.start_read(i)?;
                     r.read_back(i, &mut rgba)?;
                     if writing.len() >= 8 {
                         if let Some(t) = writing.pop_front() {
@@ -610,6 +612,12 @@ fn draw_all(r: &mut Renderer, rx: Receiver<Result<Message>>, out: &mut Out, batc
             Out::Ffmpeg(w, buf) => {
                 for i in 0..n {
                     let t = Instant::now();
+                    if i == 0 {
+                        r.start_read(0)?;
+                    }
+                    if i + 1 < n {
+                        r.start_read(i + 1)?;
+                    }
                     r.read_back(i, buf)?;
                     time.download += t.elapsed().as_secs_f64();
                     let t = Instant::now();

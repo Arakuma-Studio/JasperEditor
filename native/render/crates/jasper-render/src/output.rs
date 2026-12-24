@@ -66,8 +66,8 @@ pub struct Piped {
     pub extension: String,
     pub size: (u32, u32),
     pub fps: (u32, u32),
-    /// "nv12", "p010le", "rgba" or "rgba64le".
-    pub pixels: &'static str,
+    /// "nv12", "p010le", "rgba", "rgba64le" or planes.
+    pub pixels: String,
     pub color: OutputColor,
     pub encoder: Vec<String>,
     pub first: i64,
@@ -87,12 +87,12 @@ impl Piped {
 
     fn start(&mut self, n: u64) -> Result<()> {
         let path = self.cuts.as_ref().map_or_else(|| self.path.clone(), |_| chunk(&self.path, self.first + n as i64, &self.extension));
-        self.now = Some((ff::FileWriter::create(&part(&path), &path, self.size, self.fps, self.pixels, &self.color, &self.encoder)?, n, path));
+        self.now = Some((ff::FileWriter::create(&part(&path), &path, self.size, self.fps, &self.pixels, &self.color, &self.encoder)?, n, path));
         Ok(())
     }
 
-    /// Picture `n` of the output.
-    pub fn frame(&mut self, n: u64, data: &[u8]) -> Result<()> {
+    /// Picture `n` of the output. `data` comes back as an old buffer.
+    pub fn frame(&mut self, n: u64, data: &mut Vec<u8>) -> Result<()> {
         if n > 0 && self.cuts.as_ref().is_some_and(|c| c.at(n)) {
             self.close(n)?;
             self.start(n)?;

@@ -56,12 +56,37 @@ fn ten_bits_in_the_matrix_of_the_output() {
     assert_eq!([code(8) >> 6, code(48) >> 6, code(8) & 63], [765, 327, 0]);
 }
 
-#[test]
-fn straight_alpha_and_a_table() {
-    let table = std::env::temp_dir().join(format!("jasper-render-{}.cube", std::process::id()));
-    // Red is turned round, green and blue stay.
+/// A table that turns red round and leaves green and blue.
+fn table(name: &str) -> std::path::PathBuf {
+    let table = std::env::temp_dir().join(format!("jasper-render-{}-{name}.cube", std::process::id()));
     let lines: String = (0..8).map(|i| format!("{} {} {}\n", 1 - (i & 1), i >> 1 & 1, i >> 2)).collect();
     std::fs::write(&table, format!("TITLE \"x\"\nLUT_3D_SIZE 2\n{lines}")).unwrap();
+    table
+}
+
+#[test]
+fn planes_for_the_encoder() {
+    let table = table("planes");
+    // Cyan at a quarter, in 10 bits; the planes follow each other: Y, Cb, Cr, alpha.
+    for (name, across, down, planes) in [("yuva444p10le", 1, 1, 4), ("yuv422p10le", 2, 1, 3), ("yuv420p10le", 2, 2, 3)] {
+        let encoder = json!(["-c:v", "rawvideo", "-pix_fmt", name, "-f", "rawvideo"]);
+        let raw = bytes(name, &deep_scene(), 8, json!({ "depth": 16, "alpha": true, "color": { "lut": table }, "ffmpeg": encoder }));
+        let words: Vec<i32> = raw.chunks(2).map(|b| i32::from(u16::from_le_bytes([b[0], b[1]]))).collect();
+        let chroma = SIZE * SIZE / (across * down);
+        let frame = &words[6 * (SIZE * SIZE * (planes - 2) + 2 * chroma)..];
+        let (luma, less) = (SIZE * 8 + 8, SIZE / across * (8 / down) + 8 / across);
+        let got = [frame[luma], frame[SIZE * SIZE + less], frame[SIZE * SIZE + chroma + less]];
+        assert!(got.iter().zip([754, 615, 64]).all(|(g, w)| (g - w).abs() <= 1), "{name}: {got:?}");
+        if planes == 4 {
+            assert!((frame[SIZE * SIZE + 2 * chroma + luma] - 256).abs() <= 1, "{name}: alpha");
+        }
+    }
+    std::fs::remove_file(&table).unwrap();
+}
+
+#[test]
+fn straight_alpha_and_a_table() {
+    let table = table("alpha");
     let encoder = json!(["-c:v", "rawvideo", "-pix_fmt", "rgba64le", "-f", "rawvideo"]);
     let raw = bytes("alpha", &deep_scene(), 8, json!({ "depth": 16, "alpha": true, "color": { "lut": table }, "ffmpeg": encoder }));
     std::fs::remove_file(&table).unwrap();
