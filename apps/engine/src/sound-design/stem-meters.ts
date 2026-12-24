@@ -35,7 +35,8 @@ export type StemMeterRequest = {
 				layout: Layout;
 		  }
 		| { kind: 'file'; path: string; headerBytes: number };
-	clicks?: boolean;
+	/** The clicks too (`only`: and nothing else). */
+	clicks?: boolean | 'only';
 	presence?: boolean;
 	/** The sum of the channels over these stretches. */
 	captures?: { a: number; n: number }[];
@@ -66,11 +67,12 @@ export async function measureStem(req: StemMeterRequest, env: RenderEnv): Promis
 	const truePeak = peakHop > 0 ? new Float32Array(Math.ceil(samples / peakHop) + 1) : null;
 	const detector = truePeak ? new TruePeakDetector(sr, channels) : null;
 	const part = req.delivered ?? null;
-	const edges = part ? new EdgeTap(sr, channels) : null;
+	const edges = part ? new EdgeTap(sr, channels, part.to - part.from) : null;
 	const profile = part?.profile ? new ProfileMeter(sr, channels, part.profile) : null;
 	const push = (planar: Float32Array[], n: number, at: number) => {
-		curves.push(planar, n);
 		clicks?.push(planar, n);
+		if (req.clicks === 'only') return;
+		curves.push(planar, n);
 		presence?.push(planar, n);
 		for (const c of captures) {
 			const a = Math.max(at, c.a);
@@ -182,8 +184,14 @@ export class EdgeTap {
 	private blockCount = 0;
 	private blockSum = 0;
 	private blockFill = 0;
+	private seen = 0;
 	readonly sampleRate: number;
-	constructor(sampleRate: number, channels: number) {
+	/** `length` samples will be pushed (unknown: every one is read). */
+	constructor(
+		sampleRate: number,
+		channels: number,
+		private readonly length = 0,
+	) {
 		this.sampleRate = sampleRate;
 		this.headN = Math.max(1, Math.round(0.005 * sampleRate));
 		this.tailN = Math.max(1, Math.round(0.05 * sampleRate));
@@ -192,6 +200,12 @@ export class EdgeTap {
 		this.tail = Array.from({ length: channels }, () => new Float32Array(this.tailN));
 	}
 	push(planar: readonly Float32Array[], n: number): void {
+		this.seen += n;
+		// between the two ends nothing is kept: only the 10 ms blocks go on being counted
+		if (this.headLen === this.headN && this.seen < this.length - 2 * ENDING_FADE_BLOCKS * this.blockN) {
+			this.blockFill = (this.blockFill + n) % this.blockN;
+			return;
+		}
 		const chans = Math.max(1, this.tail.length);
 		for (let i = 0; i < n; i++) {
 			const h = this.headLen < this.headN;

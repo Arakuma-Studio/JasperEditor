@@ -68,6 +68,7 @@ them; without the binary the JavaScript mixer uses them too.
 `sound-design/check.ts` renders the mix it judges with `renderMixdown`, like the export, and measures each stem on a
 measurement worker (`stem-meters.ts`: curves, clicks, presence, edges, profile and true peak in one read). With the
 binary the stems come from one `jasper-audio` session per worker (`audio/native/stems.ts`), without it from the
-JavaScript mixer. The report is the same either way. Trial fixes are checked against a
+JavaScript mixer. The report is the same either way. Stems of the same clips are measured once, clicks on a worker of
+their own, and the cues are derived on the main thread while the workers measure. Trial fixes are checked against a
 document verified once at the start (`verifyDocument`), not in full each time, and the samples around an edit are read
 from the decoded files.
