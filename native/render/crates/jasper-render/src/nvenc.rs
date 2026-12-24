@@ -45,8 +45,8 @@ const PRESETS: [GUID; 7] = [
 #[serde(rename_all = "camelCase", default)]
 pub struct Settings {
     pub codec: String,
-    /// 1 (fastest) to 7 (best).
-    pub preset: u32,
+    /// 1 (fastest) to 7 (best). Absent: 3 with three B-frames for H.264, 4 for HEVC, the best sizes for their speed.
+    pub preset: Option<u32>,
     /// Constant quality 1..51.
     pub cq: f32,
     pub gop: u32,
@@ -60,18 +60,29 @@ pub struct Settings {
     pub temporal_aq: Option<bool>,
     pub lookahead: Option<u32>,
     pub b_ref: Option<bool>,
-    /// Peak bit rate. Absent = NVENC picks a level from the size and keeps under its limit, whatever the quality asked:
-    /// 1080p60 HEVC stops at about 17 Mbit/s, H.264 at about 41.
+    /// Peak bit rate. Absent = one that the quality does not reach. (Left to NVENC, the level would decide: 1080p60 HEVC
+    /// stops at about 17 Mbit/s and H.264 at about 41, whatever the quality asked.)
     pub max_mbps: Option<f32>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { codec: "h264".into(), preset: 4, cq: 18.0, gop: 120, b_frames: None, qp: None, aq: None, temporal_aq: None, lookahead: None, b_ref: None, max_mbps: None }
+        Self { codec: "h264".into(), preset: None, cq: 18.0, gop: 120, b_frames: None, qp: None, aq: None, temporal_aq: None, lookahead: None, b_ref: None, max_mbps: None }
     }
 }
 
 impl Settings {
+    /// The peak in bits per second. 1080p60 H.264 stays in level 4.2 and HEVC in level 4.1 (high tier) unless the quality is
+    /// so high that it needs more.
+    fn peak(&self, codec: Codec, size: (u32, u32), fps: (u32, u32)) -> u32 {
+        let auto = || {
+            let base = if codec == Codec::H264 { if self.cq < 17.0 { 100.0 } else { 62.0 } } else if self.cq < 20.0 { 100.0 } else { 40.0 };
+            let pixels = f64::from(size.0) * f64::from(size.1) * f64::from(fps.0) / f64::from(fps.1);
+            (base * (pixels / (1920.0 * 1080.0 * 60.0)).max(1.0)).min(240.0)
+        };
+        (self.max_mbps.map_or_else(auto, |m| f64::from(m.clamp(0.1, 800.0))) * 1e6) as u32
+    }
+
     pub fn codec(&self) -> Result<Codec> {
         match self.codec.as_str() {
             "h264" => Ok(Codec::H264),
@@ -234,7 +245,11 @@ impl Encoder {
     /// Opens a session. `on_packet` runs on the encoder's own thread, in decode order.
     pub fn new(nv: &Arc<Nvenc>, width: u32, height: u32, fps: (u32, u32), set: &Settings, mut on_packet: impl FnMut(Packet) -> Result<()> + Send + 'static) -> Result<Self> {
         let codec = set.codec()?;
-        if !(1..=7).contains(&set.preset) || !(set.cq > 0.0 && set.cq <= 51.0) || set.gop == 0 || set.qp.is_some_and(|q| q > 51) || set.b_frames.is_some_and(|b| b > 4) || set.aq.is_some_and(|a| a > 15) || set.lookahead.is_some_and(|l| l > 32) {
+        let (preset, b_frames, b_ref) = match (set.preset, codec) {
+            (None, Codec::H264) => (3, set.b_frames.or(Some(3)), set.b_ref.or(Some(true))),
+            (p, _) => (p.unwrap_or(4), set.b_frames, set.b_ref),
+        };
+        if !(1..=7).contains(&preset) || !(set.cq > 0.0 && set.cq <= 51.0) || set.gop == 0 || set.qp.is_some_and(|q| q > 51) || set.b_frames.is_some_and(|b| b > 4) || set.aq.is_some_and(|a| a > 15) || set.lookahead.is_some_and(|l| l > 32) {
             return Err(Error::new("E_JOB_INVALID", "encoder settings out of range"));
         }
         if width < SMALLEST.0 || height < SMALLEST.1 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || fps.0 == 0 || fps.1 == 0 {
@@ -256,7 +271,7 @@ impl Encoder {
             raw_stream: Box::new(null_mut()),
         };
         let guid = if codec == Codec::H264 { H264_GUID } else { HEVC_GUID };
-        let preset = PRESETS[set.preset as usize - 1];
+        let preset = PRESETS[preset as usize - 1];
         let mut pc: Box<NV_ENC_PRESET_CONFIG> = Box::new(zeroed());
         pc.version = ver(4) | HIGH;
         pc.presetCfg.version = ver(8) | HIGH;
@@ -265,10 +280,10 @@ impl Encoder {
         cfg.version = ver(8) | HIGH;
         cfg.profileGUID = if codec == Codec::H264 { H264_HIGH_GUID } else { HEVC_MAIN_GUID };
         cfg.gopLength = set.gop;
-        if let Some(b) = set.b_frames {
+        if let Some(b) = b_frames {
             cfg.frameIntervalP = b as i32 + 1;
         }
-        let b_ref = if set.b_ref == Some(true) { NV_ENC_BFRAME_REF_MODE_MIDDLE } else { NV_ENC_BFRAME_REF_MODE_DISABLED };
+        let b_ref = b_ref.map(|b| if b { NV_ENC_BFRAME_REF_MODE_MIDDLE } else { NV_ENC_BFRAME_REF_MODE_DISABLED });
         let rc = &mut cfg.rcParams;
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
         if let Some(a) = set.aq {
@@ -294,7 +309,7 @@ impl Encoder {
             rc.targetQuality = (q >> 8) as u8;
             rc.targetQualityLSB = (q & 255) as u8;
             rc.averageBitRate = 0;
-            rc.maxBitRate = set.max_mbps.map_or(0, |m| (m.clamp(0.1, 800.0) * 1e6) as u32);
+            rc.maxBitRate = set.peak(codec, (width, height), fps);
             rc.vbvBufferSize = rc.maxBitRate.saturating_mul(2);
         }
         let vui = NV_ENC_CONFIG_H264_VUI_PARAMETERS {
@@ -304,6 +319,8 @@ impl Encoder {
             colourPrimaries: NV_ENC_VUI_COLOR_PRIMARIES_BT709,
             transferCharacteristics: NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
             colourMatrix: NV_ENC_VUI_MATRIX_COEFFS_BT709,
+            // Tells the reorder depth: without it ffmpeg decodes the start of every file to guess it.
+            bitstreamRestrictionFlag: 1,
             ..Default::default()
         };
         // SAFETY: the union member that matches the codec GUID.
@@ -319,8 +336,8 @@ impl Encoder {
                 c.chromaFormatIDC = 1;
                 (c.maxNumRefFrames, c.numRefL0, c.numRefL1) = (0, 0, 0); // chosen by the driver
                 c.h264VUIParameters = vui;
-                if set.b_ref.is_some() {
-                    c.useBFramesAsRef = b_ref;
+                if let Some(b) = b_ref {
+                    c.useBFramesAsRef = b;
                 }
             } else {
                 let c = &mut cfg.encodeCodecConfig.hevcConfig;
@@ -332,8 +349,8 @@ impl Encoder {
                 c.sliceModeData = 1;
                 (c.maxNumRefFramesInDPB, c.numRefL0, c.numRefL1) = (0, 0, 0);
                 c.hevcVUIParameters = vui;
-                if set.b_ref.is_some() {
-                    c.useBFramesAsRef = b_ref;
+                if let Some(b) = b_ref {
+                    c.useBFramesAsRef = b;
                 }
             }
         }
@@ -475,31 +492,31 @@ impl Encoder {
 
     /// Encodes everything still held back and waits until the last packet was delivered.
     pub fn finish(mut self) -> Result<()> {
-        let mut pic: Box<NV_ENC_PIC_PARAMS> = Box::new(zeroed());
-        pic.version = ver(6) | HIGH;
-        pic.encodePicFlags = NV_ENC_PIC_FLAG_EOS as u32;
-        let r = if self.submitted > 0 { nv!(&self.s.nv, self.s.enc, nvEncEncodePicture(&mut *pic)) } else { Ok(()) };
-        self.stop(r.is_ok());
-        r?;
+        self.stop()?;
         match lock(&self.s.shared).error.take() {
             Some(e) => Err(e),
             None => Ok(()),
         }
     }
 
-    fn stop(&mut self, drain: bool) {
+    /// Ends the stream and takes every packet: the driver crashes when a session with pictures in flight is destroyed.
+    fn stop(&mut self) -> Result<()> {
+        let Some(t) = self.thread.take() else { return Ok(()) };
+        let mut pic: Box<NV_ENC_PIC_PARAMS> = Box::new(zeroed());
+        pic.version = ver(6) | HIGH;
+        pic.encodePicFlags = NV_ENC_PIC_FLAG_EOS as u32;
+        let r = if self.submitted > 0 { nv!(&self.s.nv, self.s.enc, nvEncEncodePicture(&mut *pic)) } else { Ok(()) };
         {
             let mut sh = lock(&self.s.shared);
-            if drain {
+            if r.is_ok() {
                 let Shared { pending, ready, .. } = &mut *sh;
                 ready.append(pending);
             }
             sh.done = true;
         }
         self.s.wake.notify_all();
-        if let Some(t) = self.thread.take() {
-            let _ = t.join();
-        }
+        let _ = t.join();
+        r
     }
 }
 
@@ -510,7 +527,11 @@ fn codec_b_ref(cfg: &NV_ENC_CONFIG, codec: Codec) -> bool {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
-        self.stop(false);
+        // Dropped before `finish`: nobody wants the rest.
+        if self.thread.is_some() {
+            lock(&self.s.shared).error.get_or_insert_with(|| Error::new("E_CANCELLED", "the render was stopped"));
+            let _ = self.stop();
+        }
     }
 }
 
@@ -527,7 +548,7 @@ impl Session {
                     if let Some(o) = sh.ready.pop_front() {
                         break o;
                     }
-                    if sh.done || sh.error.is_some() {
+                    if sh.done {
                         return Ok(());
                     }
                     sh = self.wake.wait(sh).unwrap_or_else(PoisonError::into_inner);
@@ -539,9 +560,9 @@ impl Session {
             nv!(&self.nv, self.enc, nvEncLockBitstream(&mut *l))?;
             // SAFETY: the driver's buffer is valid until unlocked.
             let data = unsafe { std::slice::from_raw_parts(l.bitstreamBufferPtr.cast::<u8>(), l.bitstreamSizeInBytes as usize) };
-            let r = on_packet(Packet { data, ts: l.outputTimeStamp, key: l.pictureType == NV_ENC_PIC_TYPE_IDR });
+            // After an error the rest is only taken out of the encoder.
+            let r = if lock(&self.shared).error.is_none() { on_packet(Packet { data, ts: l.outputTimeStamp, key: l.pictureType == NV_ENC_PIC_TYPE_IDR }) } else { Ok(()) };
             nv!(&self.nv, self.enc, nvEncUnlockBitstream(l.outputBitstream))?;
-            r?;
             // The picture of this packet is encoded: its input can be reused (others may still be waiting as B-frames).
             let mut freed = None;
             for i in 0..self.inputs.len() {
@@ -554,6 +575,9 @@ impl Session {
                 }
             }
             let mut sh = lock(&self.shared);
+            if let Err(e) = r {
+                sh.error.get_or_insert(e);
+            }
             sh.free_in.extend(freed);
             sh.free_out.push_back(out);
             drop(sh);
