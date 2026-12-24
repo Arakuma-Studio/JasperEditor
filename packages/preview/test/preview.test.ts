@@ -46,7 +46,7 @@ describe('the picture of a time', () => {
 					const time = at % (t + 50_000);
 					const frames = all.map((ts, i) => ({
 						ts,
-						dur: (all[i + 1] ?? ts + 20_000) - ts,
+						dur: (all[i + 1] ?? ts + (pick === 'at' ? 20_000 : gaps[0]!)) - ts,
 						exact: true,
 						last: i === all.length - 1,
 					}));
