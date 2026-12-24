@@ -328,7 +328,8 @@ impl Encoder {
             rc.targetQualityLSB = (q & 255) as u8;
             rc.averageBitRate = 0;
             rc.maxBitRate = set.peak(codec, (width, height), fps);
-            rc.vbvBufferSize = rc.maxBitRate.saturating_mul(2);
+            // More than 1.25 seconds of the peak raises the level.
+            rc.vbvBufferSize = rc.maxBitRate + rc.maxBitRate / 4;
         }
         let vui = NV_ENC_CONFIG_H264_VUI_PARAMETERS {
             videoSignalTypePresentFlag: 1,
