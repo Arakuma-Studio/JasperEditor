@@ -54,11 +54,17 @@ pub struct Settings {
     pub b_frames: Option<u32>,
     /// Constant QP instead of the constant-quality rate control.
     pub qp: Option<u32>,
+    /// Changes to the preset: spatial adaptive quantisation (strength 0 = off to 15), temporal, frames of look-ahead
+    /// (0 = off), and B-frames other pictures may refer to.
+    pub aq: Option<u32>,
+    pub temporal_aq: Option<bool>,
+    pub lookahead: Option<u32>,
+    pub b_ref: Option<bool>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { codec: "h264".into(), preset: 4, cq: 18.0, gop: 120, b_frames: None, qp: None }
+        Self { codec: "h264".into(), preset: 4, cq: 18.0, gop: 120, b_frames: None, qp: None, aq: None, temporal_aq: None, lookahead: None, b_ref: None }
     }
 }
 
@@ -135,8 +141,10 @@ pub struct Encoder {
     pub about: String,
 }
 
-/// Pictures in flight: more than the engine holds, so that the submitting thread never waits for a single one.
-const INPUTS: usize = 24;
+/// Pictures in flight: enough for the engine to work through while the renderer waits for something else (at least the
+/// first number, and as many as fit the bytes up to the second).
+const INPUTS: (usize, usize) = (24, 64);
+const INPUT_BYTES: usize = 256 << 20;
 
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -190,7 +198,7 @@ impl Encoder {
     /// Opens a session. `on_packet` runs on the encoder's own thread, in decode order.
     pub fn new(nv: &Arc<Nvenc>, width: u32, height: u32, fps: (u32, u32), set: &Settings, mut on_packet: impl FnMut(Packet) -> Result<()> + Send + 'static) -> Result<Self> {
         let codec = set.codec()?;
-        if !(1..=7).contains(&set.preset) || !(set.cq > 0.0 && set.cq <= 51.0) || set.gop == 0 || set.qp.is_some_and(|q| q > 51) || set.b_frames.is_some_and(|b| b > 4) {
+        if !(1..=7).contains(&set.preset) || !(set.cq > 0.0 && set.cq <= 51.0) || set.gop == 0 || set.qp.is_some_and(|q| q > 51) || set.b_frames.is_some_and(|b| b > 4) || set.aq.is_some_and(|a| a > 15) || set.lookahead.is_some_and(|l| l > 32) {
             return Err(Error::new("E_JOB_INVALID", "encoder settings out of range"));
         }
         if width < 160 || height < 64 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || fps.0 == 0 || fps.1 == 0 {
@@ -228,8 +236,20 @@ impl Encoder {
         if let Some(b) = set.b_frames {
             cfg.frameIntervalP = b as i32 + 1;
         }
+        let b_ref = if set.b_ref == Some(true) { NV_ENC_BFRAME_REF_MODE_MIDDLE } else { NV_ENC_BFRAME_REF_MODE_DISABLED };
         let rc = &mut cfg.rcParams;
         rc.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+        if let Some(a) = set.aq {
+            rc.set_enableAQ(u32::from(a > 0));
+            rc.set_aqStrength(a);
+        }
+        if let Some(t) = set.temporal_aq {
+            rc.set_enableTemporalAQ(t.into());
+        }
+        if let Some(l) = set.lookahead {
+            rc.set_enableLookahead(u32::from(l > 0));
+            rc.lookaheadDepth = l as u16;
+        }
         if let Some(q) = set.qp {
             rc.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
             rc.constQP = NV_ENC_QP { qpInterP: q, qpInterB: (q + 2).min(51), qpIntra: q.saturating_sub(2) };
@@ -267,6 +287,9 @@ impl Encoder {
                 c.chromaFormatIDC = 1;
                 (c.maxNumRefFrames, c.numRefL0, c.numRefL1) = (0, 0, 0); // chosen by the driver
                 c.h264VUIParameters = vui;
+                if set.b_ref.is_some() {
+                    c.useBFramesAsRef = b_ref;
+                }
             } else {
                 let c = &mut cfg.encodeCodecConfig.hevcConfig;
                 c.idrPeriod = set.gop;
@@ -277,6 +300,9 @@ impl Encoder {
                 c.sliceModeData = 1;
                 (c.maxNumRefFramesInDPB, c.numRefL0, c.numRefL1) = (0, 0, 0);
                 c.hevcVUIParameters = vui;
+                if set.b_ref.is_some() {
+                    c.useBFramesAsRef = b_ref;
+                }
             }
         }
         let reorder = u32::from(cfg.frameIntervalP > 1) * if cfg.frameIntervalP > 2 && codec_b_ref(cfg, codec) { 2 } else { 1 };
@@ -300,7 +326,8 @@ impl Encoder {
         // The engine keeps the look-ahead and the B-frame group before it gives the first packet back.
         let held = if cfg.rcParams.enableLookahead() != 0 { cfg.rcParams.lookaheadDepth as usize } else { 0 } + cfg.frameIntervalP.max(1) as usize;
         s.held = held;
-        for i in 0..INPUTS + held {
+        let inputs = (INPUT_BYTES / (width as usize * height as usize * 3 / 2)).clamp(INPUTS.0, INPUTS.1);
+        for i in 0..inputs + held {
             let buffer = nv.cuda.alloc_pitch(width as usize, height as usize * 3 / 2)?;
             let mut r = NV_ENC_REGISTER_RESOURCE { version: ver(4), resourceType: NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, width, height, pitch: buffer.pitch as u32, resourceToRegister: buffer.ptr as *mut c_void, bufferFormat: NV_ENC_BUFFER_FORMAT_NV12, bufferUsage: NV_ENC_INPUT_IMAGE, ..Default::default() };
             nv!(nv, enc, nvEncRegisterResource(&mut r))?;

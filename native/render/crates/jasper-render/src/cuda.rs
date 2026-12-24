@@ -2,7 +2,7 @@
 use crate::dylib;
 use crate::error::{Error, Result};
 use crate::sys::nv::{CUDA_MEMCPY2D, CUarray, CUcontext, CUdeviceptr, CUgraphicsResource, CUstream};
-use std::ffi::{CStr, c_char, c_int, c_uint};
+use std::ffi::{CStr, c_char, c_int, c_uint, c_void};
 use std::ptr::null_mut;
 use std::sync::Arc;
 
@@ -17,6 +17,8 @@ dylib! {
         fn ctx_set = "cuCtxSetCurrent"(ctx: CUcontext) -> c_int;
         fn mem_alloc_pitch = "cuMemAllocPitch_v2"(p: *mut CUdeviceptr, pitch: *mut usize, w: usize, h: usize, el: c_uint) -> c_int;
         fn mem_free = "cuMemFree_v2"(p: CUdeviceptr) -> c_int;
+        fn host_alloc = "cuMemHostAlloc"(p: *mut *mut c_void, bytes: usize, flags: c_uint) -> c_int;
+        fn host_free = "cuMemFreeHost"(p: *mut c_void) -> c_int;
         fn memcpy_2d = "cuMemcpy2D_v2"(c: *const CUDA_MEMCPY2D) -> c_int;
         fn memcpy_2d_async = "cuMemcpy2DAsync_v2"(c: *const CUDA_MEMCPY2D, s: CUstream) -> c_int;
         fn stream_create = "cuStreamCreate"(s: *mut CUstream, flags: c_uint) -> c_int;
@@ -88,6 +90,17 @@ impl Cuda {
         // SAFETY: valid out pointers.
         self.check(unsafe { (self.lib.mem_alloc_pitch)(&mut ptr, &mut pitch, width_bytes, rows, 16) }, "cuMemAllocPitch")?;
         Ok(Buffer { cuda: self.clone(), ptr, pitch })
+    }
+
+    /// Main memory the GPU can read by itself: copies from it do not occupy the calling thread.
+    pub fn alloc_host(self: &Arc<Self>, bytes: usize) -> Result<HostBuffer> {
+        self.bind()?;
+        let mut ptr = null_mut();
+        // SAFETY: valid out pointer.
+        self.check(unsafe { (self.lib.host_alloc)(&mut ptr, bytes.max(1), 0) }, "cuMemHostAlloc")?;
+        // SAFETY: a fresh allocation of that size.
+        unsafe { ptr.cast::<u8>().write_bytes(0, bytes) };
+        Ok(HostBuffer { cuda: self.clone(), ptr: ptr.cast(), bytes })
     }
 
     pub fn copy(&self, c: &CUDA_MEMCPY2D, stream: Option<&Stream>) -> Result<()> {
@@ -162,6 +175,37 @@ impl Drop for Buffer {
     }
 }
 
+/// Page-locked main memory.
+pub struct HostBuffer {
+    cuda: Arc<Cuda>,
+    ptr: *mut u8,
+    bytes: usize,
+}
+// SAFETY: plain memory, borrowed through `&self` and `&mut self`.
+unsafe impl Send for HostBuffer {}
+unsafe impl Sync for HostBuffer {}
+
+impl std::ops::Deref for HostBuffer {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        // SAFETY: owned, initialised, lives as long as self.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.bytes) }
+    }
+}
+impl std::ops::DerefMut for HostBuffer {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above, and borrowed mutably.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.bytes) }
+    }
+}
+impl Drop for HostBuffer {
+    fn drop(&mut self) {
+        let _ = self.cuda.bind();
+        // SAFETY: allocated by alloc_host, freed once.
+        unsafe { (self.cuda.lib.host_free)(self.ptr.cast()) };
+    }
+}
+
 pub struct Stream {
     cuda: Arc<Cuda>,
     pub raw: CUstream,
@@ -207,6 +251,11 @@ pub fn dev_to_dev(src: CUdeviceptr, src_pitch: usize, dst: CUdeviceptr, dst_pitc
 /// Device buffer to a mapped texture.
 pub fn dev_to_array(src: CUdeviceptr, src_pitch: usize, dst: CUarray, width: usize, rows: usize) -> CUDA_MEMCPY2D {
     CUDA_MEMCPY2D { srcMemoryType: DEVICE, srcDevice: src, srcPitch: src_pitch, dstMemoryType: ARRAY, dstArray: dst, WidthInBytes: width, Height: rows, ..Default::default() }
+}
+/// Main memory with tight rows to a mapped texture.
+pub fn host_to_array(src: &[u8], dst: CUarray, width: usize, rows: usize) -> CUDA_MEMCPY2D {
+    assert!(src.len() >= width * rows);
+    CUDA_MEMCPY2D { srcMemoryType: 1, srcHost: src.as_ptr().cast(), srcPitch: width, dstMemoryType: ARRAY, dstArray: dst, WidthInBytes: width, Height: rows, ..Default::default() }
 }
 /// Mapped texture to a device buffer.
 pub fn array_to_dev(src: CUarray, dst: CUdeviceptr, dst_pitch: usize, width: usize, rows: usize) -> CUDA_MEMCPY2D {

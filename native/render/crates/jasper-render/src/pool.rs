@@ -4,7 +4,7 @@
 //!
 //! No deadlock: each lane has its own stock of frame buffers, runs are finished in the order of their first need, and
 //! before the feeder blocks it tells the lanes (`kick`) to give out what they hold back for reordering.
-use crate::cuda::{Buffer, Cuda, Stream, dev_to_dev};
+use crate::cuda::{Buffer, Cuda, HostBuffer, Stream, dev_to_dev};
 use crate::demux::Video;
 use crate::error::{Error, Result};
 use crate::ff;
@@ -31,6 +31,8 @@ pub enum Layout {
 enum Data {
     Device(Buffer),
     Host(Vec<u8>),
+    /// Main memory the GPU reads by itself.
+    Pinned(HostBuffer),
 }
 
 /// A decoded frame; its memory goes back to the lane when dropped.
@@ -52,6 +54,7 @@ impl Frame {
         match &self.data {
             Some(Data::Device(b)) => Pixels::Device(b),
             Some(Data::Host(v)) => Pixels::Host(v),
+            Some(Data::Pinned(v)) => Pixels::Host(v),
             None => Pixels::Host(&[]),
         }
     }
@@ -77,6 +80,7 @@ struct Stock {
     state: Mutex<StockState>,
     wake: Condvar,
     limit: usize,
+    limit_rgba: usize,
     cancel: Arc<AtomicBool>,
 }
 
@@ -90,7 +94,7 @@ impl Stock {
             if let Some(i) = s.free.iter().rposition(|f| f.0 == shape) {
                 return Ok(s.free.swap_remove(i).1);
             }
-            if s.made < self.limit {
+            if s.made < if matches!(shape.2, Layout::Rgba | Layout::Rgba16) { self.limit_rgba } else { self.limit } {
                 s.made += 1;
                 break;
             }
@@ -210,8 +214,9 @@ pub struct Config {
     /// Software decoder lanes working next to the GPU (0 = only what the GPU cannot decode).
     pub cpu_lanes: usize,
     pub cpu_threads: u32,
-    /// Decoded frames each lane may hold.
+    /// Decoded frames each lane may hold: 4:2:0 pictures, and RGBA ones from ffmpeg.
     pub stock: usize,
+    pub stock_rgba: usize,
 }
 
 struct Shared {
@@ -375,7 +380,7 @@ impl Pool {
             return Ok(());
         }
         let sh = s.clone();
-        let stock = Arc::new(Stock { state: Mutex::default(), wake: Condvar::new(), limit: s.cfg.stock, cancel: s.cancel.clone() });
+        let stock = Arc::new(Stock { state: Mutex::default(), wake: Condvar::new(), limit: s.cfg.stock, limit_rgba: s.cfg.stock_rgba, cancel: s.cancel.clone() });
         self.lanes.push(std::thread::Builder::new().name(if gpu { "decode-gpu" } else { "decode-cpu" }.into()).spawn(move || lane(&sh, gpu, &stock))?);
         if gpu { self.made.0 += 1 } else { self.made.1 += 1 }
         Ok(())
@@ -565,13 +570,19 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
     }
 }
 
-fn host_frame(stock: &Arc<Stock>, size: (u32, u32), layout: Layout, bytes: usize, fill: impl FnOnce(&mut Vec<u8>) -> Result<bool>) -> Result<Option<Arc<Frame>>> {
-    let data = stock.take((size.0, size.1, layout), || Ok(Data::Host(vec![0; bytes])))?;
+fn host_frame(s: &Shared, stock: &Arc<Stock>, size: (u32, u32), layout: Layout, bytes: usize, fill: impl FnOnce(&mut [u8]) -> Result<bool>) -> Result<Option<Arc<Frame>>> {
+    let data = stock.take((size.0, size.1, layout), || match &s.cuda {
+        Some((c, _)) => c.alloc_host(bytes).map(Data::Pinned),
+        None => Ok(Data::Host(vec![0; bytes])),
+    })?;
     let mut f = Frame { width: size.0, height: size.1, layout, data: Some(data), stock: stock.clone() };
-    if let Some(Data::Host(v)) = &mut f.data {
-        if !fill(v)? {
-            return Ok(None);
-        }
+    let filled = match &mut f.data {
+        Some(Data::Host(v)) => fill(v)?,
+        Some(Data::Pinned(v)) => fill(v)?,
+        _ => false,
+    };
+    if !filled {
+        return Ok(None);
     }
     Ok(Some(Arc::new(f)))
 }
@@ -625,7 +636,7 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
         std::thread::scope(|sc| -> Result<()> {
             let reader = sc.spawn(|| -> Result<()> {
                 loop {
-                    let f = host_frame(stock, size, Layout::Nv12, bytes, |b| match output.read_exact(b) {
+                    let f = host_frame(s, stock, size, Layout::Nv12, bytes, |b| match output.read_exact(b) {
                         Ok(()) => Ok(true),
                         Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
                         Err(e) => Err(e.into()),
@@ -712,7 +723,7 @@ fn file_run(s: &Shared, src: &ff::FileSource, run: &Run, stock: &Arc<Stock>) -> 
         }
         let Some((reader, at)) = &mut open else { continue };
         loop {
-            let f = host_frame(stock, src.size, layout, src.frame_bytes(), |b| reader.next(b));
+            let f = host_frame(s, stock, src.size, layout, src.frame_bytes(), |b| reader.read(b));
             s.decoded.fetch_add(1, SeqCst);
             match f {
                 Ok(Some(f)) => {

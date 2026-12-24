@@ -41,7 +41,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64 }, batch: 8, window: 384, device: None, lenient: false, discard: false }
+        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_rgba: 24 }, batch: 8, window: 384, device: None, lenient: false, discard: false }
     }
 }
 
@@ -325,7 +325,7 @@ pub fn render(input: &mut (dyn Read + Send), opt: &Options) -> Result<Report> {
     let cancel = Arc::new(AtomicBool::new(false));
     let batch = opt.batch.clamp(1, 16);
     // Two batches of one source can be alive at once; with fewer buffers the renderer would wait for itself.
-    let cfg = Config { stock: opt.pool.stock.max(2 * batch + 2), gpu_lanes: opt.pool.gpu_lanes.max(1), ..opt.pool };
+    let cfg = Config { stock: opt.pool.stock.max(2 * batch + 2), stock_rgba: opt.pool.stock_rgba.max(2 * batch + 2), gpu_lanes: opt.pool.gpu_lanes.max(1), ..opt.pool };
     let mut pool = Pool::new(nvdec, cfg, cancel.clone());
     let mut shelf = Shelf::new(setup.raster.clone());
     let budget = shelf.budget.clone();

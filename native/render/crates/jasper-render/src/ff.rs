@@ -124,13 +124,13 @@ impl FileSource {
         c.args(["-fps_mode", "passthrough", "-f", "rawvideo", "-pix_fmt", if self.deep { "rgba64le" } else { "rgba" }, "-"]);
         let (process, _, out) = Process::start(c, false, true)?;
         let out = out.ok_or_else(|| Error::new("E_FFMPEG", "ffmpeg without output"))?;
-        Ok(FileReader { process: Some(process), out, bytes: self.frame_bytes() })
+        Ok(FileReader { process: Some(process), out })
     }
 
     /// The first picture.
     pub fn picture(&self) -> Result<Arc<crate::bakes::Pixels>> {
-        let mut buf = Vec::new();
-        if !self.reader(0, 1)?.next(&mut buf)? {
+        let mut buf = vec![0; self.frame_bytes()];
+        if !self.reader(0, 1)?.read(&mut buf)? {
             return Err(Error::new("E_MEDIA_INVALID", "a still without a picture"));
         }
         Ok(Arc::new(buf.into()))
@@ -141,13 +141,11 @@ impl FileSource {
 pub struct FileReader {
     process: Option<Process>,
     out: ChildStdout,
-    bytes: usize,
 }
 
 impl FileReader {
-    /// The next frame, or `None` at the end of the file.
-    pub fn next(&mut self, buf: &mut Vec<u8>) -> Result<bool> {
-        buf.resize(self.bytes, 0);
+    /// Fills `buf` with the next frame; false at the end of the file.
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<bool> {
         match self.out.read_exact(buf) {
             Ok(()) => Ok(true),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => match self.process.take() {

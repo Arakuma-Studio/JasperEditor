@@ -1,6 +1,6 @@
 //! Draws planned frames: brings pictures into textures, runs the passes and leaves NV12 pictures for the encoder.
 //! Everything here runs on the one thread that owns the OpenGL context.
-use crate::cuda::{Cuda, GlResource, Stream, array_to_dev, dev_to_array};
+use crate::cuda::{Cuda, GlResource, Stream, array_to_dev, dev_to_array, host_to_array};
 use crate::error::{Error, Result};
 use crate::gl::api::*;
 use crate::gl::program::{Program, Uniform};
@@ -149,6 +149,17 @@ fn format(s: Store) -> Format {
     }
 }
 
+/// Rows and format of the texture a frame is copied into, and the bytes of a row.
+fn stored_as(f: &Frame) -> (u32, Format, usize) {
+    let w = f.width as usize;
+    match f.layout {
+        Layout::Nv12 => (f.height * 3 / 2, Format::R8, w),
+        Layout::P016 => (f.height * 3 / 2, Format::R16ui, w * 2),
+        Layout::Rgba => (f.height, Format::Rgba8, w * 4),
+        Layout::Rgba16 => (f.height, Format::Rgba16ui, w * 8),
+    }
+}
+
 /// The uniform a shape declares against the one the program has.
 fn fits(kind: UniformType, u: Uniform) -> bool {
     let int = matches!(kind, UniformType::Int | UniformType::Bool | UniformType::Ivec2 | UniformType::Ivec3 | UniformType::Ivec4);
@@ -243,38 +254,42 @@ impl Renderer {
     }
 
     fn upload(&mut self, w: u32, h: u32, kind: Format, bytes: &[u8]) -> Result<Target> {
-        let (layout, element) = match kind {
+        let t = self.targets.take(&self.cx, w, h, kind, false)?;
+        self.fill(&t, bytes)?;
+        Ok(t)
+    }
+
+    fn fill(&self, t: &Target, bytes: &[u8]) -> Result<()> {
+        let (layout, element) = match t.format {
             Format::Rgba16ui => (RGBA_INTEGER, UNSIGNED_SHORT),
             Format::Rgba32f => (RGBA, FLOAT),
             Format::Rgba8 => (RGBA, UNSIGNED_BYTE),
             _ => (RED, UNSIGNED_BYTE),
         };
-        if (bytes.len() as u64) < u64::from(w) * u64::from(h) * kind.bytes() {
+        if (bytes.len() as u64) < u64::from(t.width) * u64::from(t.height) * t.format.bytes() {
             return Err(Error::new("E_INTERNAL", "short picture"));
         }
-        let t = self.targets.take(&self.cx, w, h, kind, false)?;
         // SAFETY: the buffer holds the whole picture (checked).
         unsafe {
             (self.cx.gl.ActiveTexture)(TEXTURE0);
             (self.cx.gl.BindTexture)(TEXTURE_2D, t.tex);
-            (self.cx.gl.TexSubImage2D)(TEXTURE_2D, 0, 0, 0, w as i32, h as i32, layout, element, bytes.as_ptr().cast());
+            (self.cx.gl.TexSubImage2D)(TEXTURE_2D, 0, 0, 0, t.width as i32, t.height as i32, layout, element, bytes.as_ptr().cast());
         }
-        Ok(t)
+        Ok(())
     }
 
-    /// Uploads stored RGBA and makes it an upright premultiplied picture.
-    fn ingest(&mut self, size: (u32, u32), deep: bool, bytes: &[u8], shader: &str, rotation: u32, store: Format) -> Result<Target> {
-        let raw = self.upload(size.0, size.1, if deep { Format::Rgba16ui } else { Format::Rgba8 }, bytes)?;
-        let (w, h) = if rotation % 180 == 90 { (size.1, size.0) } else { size };
-        let out = self.targets.take(&self.cx, w, h, store, false)?;
-        let p = self.programs.get(&self.cx, shader, None)?;
+    /// Uploads straight RGBA and premultiplies it.
+    fn ingest(&mut self, size: (u32, u32), bytes: &[u8]) -> Result<Target> {
+        let raw = self.upload(size.0, size.1, Format::Rgba8, bytes)?;
+        let out = self.targets.take(&self.cx, size.0, size.1, Format::Rgba8, false)?;
+        let p = self.programs.get(&self.cx, &yuv::from_rgba(false, transport::Alpha::Straight, false, 0), None)?;
         self.quick(p, &out, raw.tex, |p| p.set(&self.cx.gl, "u_size", &[size.0 as f32, size.1 as f32]))?;
         self.targets.give(raw);
         Ok(out)
     }
 
     fn shared(cx: &Context, interop: Option<&Interop>, w: u32, h: u32, format: Format, write: bool) -> Result<Shared> {
-        let tex = Target::new(cx, w, h * 3 / 2, format, false)?;
+        let tex = Target::new(cx, w, h, format, false)?;
         // 1 = read only, 2 = write discard (from CUDA's side).
         let res = interop.map(|i| i.cuda.register_texture(tex.tex, if write { 1 } else { 2 })).transpose()?;
         Ok(Shared { res, tex })
@@ -307,59 +322,55 @@ impl Renderer {
                 self.targets.give(t);
             }
         }
-        // Planar pictures go through one shared texture each; RGBA ones are uploaded directly.
-        let mut planar: Vec<(Arc<Frame>, usize, Shared)> = Vec::new();
+        // Each picture is copied into a texture as it is stored, and drawn from there as upright RGB.
+        let mut stored: Vec<(Arc<Frame>, usize, Shared)> = Vec::new();
         for (f, source) in wanted {
-            let SourceKind::Video { alpha, invert_alpha, rotation, store, .. } = &self.tables.sources[source].kind else { return Err(Error::new("E_INTERNAL", "a picture without a video source")) };
-            if matches!(f.layout, Layout::Rgba | Layout::Rgba16) {
-                let deep = f.layout == Layout::Rgba16;
-                let (shader, rotation, store) = (yuv::from_rgba(deep, *alpha, *invert_alpha, *rotation), *rotation, format(*store));
-                if let Pixels::Host(v) = f.pixels() {
-                    let t = self.ingest((f.width, f.height), deep, v, &shader, rotation, store)?;
-                    self.videos.push((f, source, t));
-                }
-                continue;
-            }
-            let format = if f.layout == Layout::P016 { Format::R16ui } else { Format::R8 };
-            let (w, h) = (f.width, f.height * 3 / 2);
-            let s = match self.inputs.iter().position(|s| (s.tex.width, s.tex.height, s.tex.format) == (w, h, format)) {
+            let (rows, format, row) = stored_as(&f);
+            let s = match self.inputs.iter().position(|s| (s.tex.width, s.tex.height, s.tex.format) == (f.width, rows, format)) {
                 Some(i) => self.inputs.swap_remove(i),
-                None => Self::shared(&self.cx, self.interop.as_ref(), w, f.height, format, false)?,
+                None => Self::shared(&self.cx, self.interop.as_ref(), f.width, rows, format, false)?,
             };
             if let Pixels::Host(v) = f.pixels() {
-                if v.len() < w as usize * h as usize {
+                if v.len() < row * rows as usize {
                     return Err(Error::new("E_INTERNAL", "short picture"));
                 }
-                // SAFETY: the buffer holds the whole 8-bit picture (checked; software decoding gives NV12 only).
-                unsafe {
-                    (self.cx.gl.ActiveTexture)(TEXTURE0);
-                    (self.cx.gl.BindTexture)(TEXTURE_2D, s.tex.tex);
-                    (self.cx.gl.TexSubImage2D)(TEXTURE_2D, 0, 0, 0, w as i32, h as i32, RED, UNSIGNED_BYTE, v.as_ptr().cast());
+                if s.res.is_none() {
+                    self.fill(&s.tex, v)?;
                 }
             }
-            planar.push((f, source, s));
+            stored.push((f, source, s));
         }
-        let mapped: Vec<_> = planar.iter().filter_map(|(f, _, s)| match f.pixels() { Pixels::Device(b) => s.res.as_ref().map(|r| (f, b, r)), Pixels::Host(_) => None }).collect();
+        let mapped: Vec<_> = stored.iter().filter_map(|(f, _, s)| s.res.as_ref().map(|r| (f, r))).collect();
         if let (Some(io), false) = (&self.interop, mapped.is_empty()) {
-            let list: Vec<_> = mapped.iter().map(|m| m.2).collect();
+            let list: Vec<_> = mapped.iter().map(|m| m.1).collect();
             io.cuda.with_mapped(&list, &io.stream, |arrays| {
-                for ((f, b, _), a) in mapped.iter().zip(arrays) {
-                    let width = f.width as usize * if f.layout == Layout::P016 { 2 } else { 1 };
-                    io.cuda.copy(&dev_to_array(b.ptr, b.pitch, *a, width, f.height as usize * 3 / 2), Some(&io.stream))?;
+                for ((f, _), a) in mapped.iter().zip(arrays) {
+                    let (rows, _, row) = stored_as(f);
+                    // The frames stay in `videos` until the stream has been waited for.
+                    let c = match f.pixels() {
+                        Pixels::Device(b) => dev_to_array(b.ptr, b.pitch, *a, row, rows as usize),
+                        Pixels::Host(v) => host_to_array(v, *a, row, rows as usize),
+                    };
+                    io.cuda.copy(&c, Some(&io.stream))?;
                 }
                 Ok(())
             })?;
         }
-        for (f, source, s) in planar {
-            let SourceKind::Video { color, rotation, store, .. } = &self.tables.sources[source].kind else { continue };
-            let p = self.programs.get(&self.cx, &yuv::to_rgb(f.layout == Layout::P016, color, *rotation), None)?;
+        for (f, source, s) in stored {
+            let SourceKind::Video { color, alpha, invert_alpha, rotation, store, .. } = &self.tables.sources[source].kind else { return Err(Error::new("E_INTERNAL", "a picture without a video source")) };
+            let planar = matches!(f.layout, Layout::Nv12 | Layout::P016);
+            let shader = if planar { yuv::to_rgb(f.layout == Layout::P016, color, *rotation) } else { yuv::from_rgba(f.layout == Layout::Rgba16, *alpha, *invert_alpha, *rotation) };
+            let p = self.programs.get(&self.cx, &shader, None)?;
             let (w, h) = if rotation % 180 == 90 { (f.height, f.width) } else { (f.width, f.height) };
             let out = self.targets.take(&self.cx, w, h, format(*store), false)?;
             let gl = &self.cx.gl;
             self.quick(p, &out, s.tex.tex, |p| {
                 p.set(gl, "u_size", &[f.width as f32, f.height as f32])?;
-                p.set(gl, "u_range", &yuv::range(color))?;
-                p.set(gl, "u_k", &yuv::matrix(color.matrix))
+                if planar {
+                    p.set(gl, "u_range", &yuv::range(color))?;
+                    p.set(gl, "u_k", &yuv::matrix(color.matrix))?;
+                }
+                Ok(())
             })?;
             self.inputs.push(s);
             self.videos.push((f, source, out));
@@ -379,7 +390,7 @@ impl Renderer {
         let block = |d: usize| self.tables.data.get(d).cloned().flatten().ok_or_else(|| Error::new("E_INTERNAL", "a data block is gone"));
         let (tex, target, bytes) = match (&s.kind, picture) {
             (SourceKind::Image { .. }, Picture::Raw(b)) => {
-                let t = self.ingest((w, h), false, &b.clone(), &yuv::from_rgba(false, transport::Alpha::Straight, false, 0), 0, Format::Rgba8)?;
+                let t = self.ingest((w, h), &b.clone())?;
                 (t.tex, Some(t), t.bytes())
             }
             (SourceKind::Baked { .. }, Picture::Raw(b)) => {
@@ -798,7 +809,7 @@ impl Renderer {
                 self.outputs.push(if self.rgba {
                     Shared { res: None, tex: Target::new(&self.cx, self.size.0, self.size.1, Format::Rgba8, false)? }
                 } else {
-                    Self::shared(&self.cx, self.interop.as_ref(), self.size.0, self.size.1, Format::R8, true)?
+                    Self::shared(&self.cx, self.interop.as_ref(), self.size.0, self.size.1 * 3 / 2, Format::R8, true)?
                 });
             }
             self.quick(finish, &self.outputs[at].tex, rgb.tex, |p| p.set(&self.cx.gl, "u_size", &[self.size.0 as f32, self.size.1 as f32]))?;
