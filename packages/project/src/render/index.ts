@@ -6,6 +6,7 @@ export * from './homography.ts';
 export * from './lowered.ts';
 export * from './plan.ts';
 export * from './previews.ts';
+export * from './occlusion.ts';
 export * from './scene.ts';
 export * from './shape.ts';
 export * from './snapshot.ts';

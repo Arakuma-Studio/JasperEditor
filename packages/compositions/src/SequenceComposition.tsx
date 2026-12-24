@@ -33,6 +33,8 @@ import {
 	fadeFactor,
 	flicksPerFrame,
 	hasActiveExpression,
+	hiddenFor,
+	hiddenSpans,
 	isAnimated,
 	isCssBlend,
 	isStencilBlend,
@@ -374,6 +376,22 @@ const ClipLayer = memo(function ClipLayer({
 	const remapped = fxRemapFrame(clip, props.effects, pictureLocal, fps);
 	const frameDependent = frameDependentIn(clip, doc.media);
 	if (!fontsReady) return null;
+	// a video entirely under an opaque one is neither decoded nor drawn (previews): it mounts again before it shows
+	if (
+		options.isPreview &&
+		clip.kind === 'video' &&
+		!entry &&
+		!matteTap &&
+		!compositeTap &&
+		!tap3d &&
+		hiddenFor(
+			hiddenSpans(doc).get(clip),
+			frame,
+			premountFrames(fps),
+			clip.start + clip.duration + (clip.tailHandle ?? 0),
+		)
+	)
+		return null;
 	let view: ReactNode;
 	if (remapped === null && pictureLocal !== localFrame)
 		view = (
