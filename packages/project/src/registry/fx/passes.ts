@@ -24,13 +24,15 @@ export function gaussianBlurPasses(opts: {
 	sigmaY?: FxBlurSigma;
 	scale?: number;
 	format?: 'rgba8' | 'rgba16f';
+	/** GLSL: moves the picture by this much, in uv. */
+	shift?: string;
 }): ShaderPass[] {
 	const scale = Math.min(1, Math.max(1e-3, opts.scale ?? 1));
 	const tex = (name: string) => `u_${name}`;
 	const frag = (inputTex: string, sigmaExpr = 'u_blurSigma') => `
 void main() {
   vec2 texel = 1.0 / vec2(textureSize(${inputTex}, 0));
-  fragColor = fx_gaussian1d(${inputTex}, v_uv, u_blurDir, texel, ${sigmaExpr} * (vec2(textureSize(${inputTex}, 0)).x / u_resolution.x));
+  fragColor = fx_gaussian1d(${inputTex}, ${opts.shift && inputTex === tex(opts.input) ? `v_uv - ${opts.shift}` : 'v_uv'}, u_blurDir, texel, ${sigmaExpr} * (vec2(textureSize(${inputTex}, 0)).x / u_resolution.x));
 }`;
 	const pass = (inputTex: string, output: string, dir: [number, number], s: FxBlurSigma): ShaderPass =>
 		typeof s === 'number'

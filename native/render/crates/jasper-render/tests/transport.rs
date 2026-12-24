@@ -3,6 +3,7 @@ use jasper_render::error::Result;
 use jasper_render::transport::{Frame, Reader, Ref, SourceKind};
 
 const RANGE: &[u8] = include_bytes!("range.bin");
+const LIST: &[u8] = include_bytes!("list.bin");
 
 fn read(bytes: &[u8]) -> (Vec<Frame>, Result<()>) {
     let mut r = match Reader::new(bytes) {
@@ -43,19 +44,21 @@ fn reads_what_the_planner_writes() {
 
 #[test]
 fn damaged_streams_end_in_an_error() {
-    for cut in 0..RANGE.len() {
-        assert!(read(&RANGE[..cut]).1.is_err());
-    }
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    for _ in 0..200_000 {
-        let mut bad = RANGE.to_vec();
-        for _ in 0..3 {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            let at = (seed >> 8) as usize % bad.len();
-            bad[at] = seed as u8;
+    for whole in [RANGE, LIST] {
+        for cut in 0..whole.len() {
+            assert!(read(&whole[..cut]).1.is_err());
         }
-        assert!(read(&bad).0.len() <= 3);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..200_000 {
+            let mut bad = whole.to_vec();
+            for _ in 0..3 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let at = (seed >> 8) as usize % bad.len();
+                bad[at] = seed as u8;
+            }
+            assert!(read(&bad).0.len() <= 4);
+        }
     }
 }

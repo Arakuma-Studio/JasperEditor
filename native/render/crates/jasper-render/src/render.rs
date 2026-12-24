@@ -7,7 +7,7 @@ use crate::gl::program::{Program, Uniform};
 use crate::gl::{Context, Format, Programs, Target, Targets, yuv};
 use crate::plan::{Act, Plan};
 use crate::pool::{Frame, Layout, Pixels};
-use crate::transport::{self, Blend, Data, Dim, Filter, Pass, Ref, Shape, Source, SourceKind, Store, UniformType};
+use crate::transport::{self, Blend, Data, DepthUse, Dim, Filter, List, Mesh, Pass, Ref, Shape, Source, SourceKind, Store, UniformType, Wrap};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
@@ -62,6 +62,7 @@ pub struct Grown {
     pub shapes: Vec<Shape>,
     pub sources: Vec<Source>,
     pub data: Vec<Option<Data>>,
+    pub meshes: Vec<Mesh>,
 }
 
 /// One output frame ready to draw.
@@ -101,12 +102,30 @@ struct BoundSampler {
     count: usize,
     filter: Filter,
     mips: bool,
+    wrap: Wrap,
+}
+
+/// A video picture as RGBA, for the source it belongs to.
+struct Video {
+    frame: Arc<Frame>,
+    source: usize,
+    target: Target,
+    /// The last job of the batch that shows it.
+    last: usize,
 }
 
 struct Static {
     tex: u32,
     /// Pictures can also be drawn from (mipmaps, output); tables cannot.
     target: Option<Target>,
+    bytes: u64,
+    used: u64,
+}
+
+/// A mesh on the GPU.
+struct Solid {
+    vao: u32,
+    buffers: [u32; 2],
     bytes: u64,
     used: u64,
 }
@@ -118,12 +137,19 @@ pub struct Renderer {
     /// Output picture of each frame of the last batch.
     shown: Vec<usize>,
     interop: Option<Interop>,
-    videos: Vec<(Arc<Frame>, usize, Target)>,
+    videos: Vec<Video>,
+    /// Frames whose picture was taken over: their copies into textures may still run.
+    taken: Vec<Arc<Frame>>,
     statics: HashMap<(usize, i32), Static>,
     static_bytes: u64,
     static_limit: u64,
-    arrays: HashMap<(u32, u32, u32, bool), u32>,
+    arrays: HashMap<(u32, u32, u32, bool, Format), u32>,
     layer_fbo: u32,
+    /// Draws nothing but covering triangles.
+    vao: u32,
+    /// The buffers of the draw list being drawn.
+    list_fbo: u32,
+    solids: HashMap<usize, Solid>,
     held: HashMap<u64, Target>,
     targets: Targets,
     programs: Programs,
@@ -131,11 +157,14 @@ pub struct Renderer {
     /// The shape that last set the uniforms of each program.
     last_shape: Vec<usize>,
     dummy: [u32; 3],
-    samplers: [[u32; 2]; 2],
+    /// By wrap, filter and mipmaps.
+    samplers: [[[u32; 2]; 2]; 3],
     tables: Grown,
     pbo: Option<(u32, usize)>,
     pub cx: Context,
     size: (u32, u32),
+    /// The job of the batch being drawn.
+    job: usize,
     /// Finished frames are RGBA for main memory instead of NV12 for an encoder.
     rgba: bool,
     clock: u64,
@@ -146,6 +175,7 @@ fn format(s: Store) -> Format {
         Store::Rgba8 => Format::Rgba8,
         Store::Rgba16f => Format::Rgba16f,
         Store::Rgba32f => Format::Rgba32f,
+        Store::Depth24 => Format::Depth24,
     }
 }
 
@@ -172,7 +202,7 @@ impl Renderer {
             Some(c) => Some(Interop { cuda: c.clone(), stream: c.stream()? }),
             None => None,
         };
-        let (mut dummy, mut samplers, mut layer_fbo, mut vao) = ([0u32; 3], [[0u32; 2]; 2], 0, 0);
+        let (mut dummy, mut samplers, mut fbos, mut vao) = ([0u32; 3], [[[0u32; 2]; 2]; 3], [0u32; 2], 0);
         let zero = [0u8; 4];
         let gl = &cx.gl;
         // SAFETY: names written to locals; 1x1 textures from a 4-byte pixel.
@@ -186,20 +216,25 @@ impl Renderer {
                 (gl.TexStorage3D)(t, 1, RGBA8, 1, 1, 1);
                 (gl.TexSubImage3D)(t, 0, 0, 0, 0, 1, 1, 1, RGBA, UNSIGNED_BYTE, zero.as_ptr().cast());
             }
-            for (nearest, row) in samplers.iter_mut().enumerate() {
-                (gl.GenSamplers)(2, row.as_mut_ptr());
-                let f = if nearest == 1 { NEAREST } else { LINEAR };
-                for (mips, s) in row.iter().enumerate() {
-                    let min = if mips == 1 { LINEAR_MIPMAP_LINEAR } else { f };
-                    for (p, v) in [(0x2801, min), (0x2800, f), (0x2802, 0x812F), (0x2803, 0x812F), (0x8072, 0x812F)] {
-                        (gl.SamplerParameteri)(*s, p, v);
+            for (wrap, rows) in samplers.iter_mut().enumerate() {
+                let (x, y) = (if wrap == Wrap::Clamp as usize { 0x812F } else { 0x2901 }, if wrap == Wrap::Repeat as usize { 0x2901 } else { 0x812F });
+                for (nearest, row) in rows.iter_mut().enumerate() {
+                    (gl.GenSamplers)(2, row.as_mut_ptr());
+                    let f = if nearest == 1 { NEAREST } else { LINEAR };
+                    for (mips, s) in row.iter().enumerate() {
+                        let min = if mips == 1 { LINEAR_MIPMAP_LINEAR } else { f };
+                        for (p, v) in [(0x2801, min), (0x2800, f), (0x2802, x), (0x2803, y), (0x8072, 0x812F)] {
+                            (gl.SamplerParameteri)(*s, p, v);
+                        }
                     }
                 }
             }
-            (gl.GenFramebuffers)(1, &mut layer_fbo);
+            (gl.GenFramebuffers)(2, fbos.as_mut_ptr());
             (gl.GenVertexArrays)(1, &mut vao);
             (gl.BindVertexArray)(vao);
-            (gl.Disable)(0x0B71); // depth
+            (gl.Disable)(DEPTH_TEST);
+            (gl.DepthFunc)(0x0203); // LEQUAL
+            (gl.ClearDepthf)(1.0);
             (gl.Disable)(0x0BD0); // dithering
             (gl.PixelStorei)(0x0CF5, 1);
             (gl.PixelStorei)(0x0D05, 1);
@@ -212,11 +247,15 @@ impl Renderer {
             shown: vec![],
             interop,
             videos: vec![],
+            taken: vec![],
             statics: HashMap::new(),
             static_bytes: 0,
             static_limit,
             arrays: HashMap::new(),
-            layer_fbo,
+            layer_fbo: fbos[0],
+            vao,
+            list_fbo: fbos[1],
+            solids: HashMap::new(),
             held: HashMap::new(),
             targets: Targets::new(texture_limit + static_limit),
             programs: Programs::default(),
@@ -228,6 +267,7 @@ impl Renderer {
             pbo: None,
             cx,
             size: (0, 0),
+            job: 0,
             rgba: false,
             clock: 0,
         })
@@ -238,14 +278,18 @@ impl Renderer {
         if let Some(io) = &self.interop {
             io.stream.sync()?;
         }
-        for (_, _, t) in std::mem::take(&mut self.videos) {
-            self.targets.give(t);
+        self.taken.clear();
+        for v in std::mem::take(&mut self.videos) {
+            self.targets.give(v.target);
         }
         for (_, t) in std::mem::take(&mut self.held) {
             self.targets.give(t);
         }
         for k in self.statics.keys().copied().collect::<Vec<_>>() {
             self.forget(k);
+        }
+        for k in self.solids.keys().copied().collect::<Vec<_>>() {
+            self.drop_solid(k);
         }
         self.tables = Grown::default();
         self.bound.clear();
@@ -343,30 +387,32 @@ impl Renderer {
         if let Some(io) = &self.interop {
             io.stream.sync()?;
         }
-        let mut wanted: Vec<(Arc<Frame>, usize)> = Vec::new();
-        for j in jobs {
+        self.taken.clear();
+        let mut wanted: Vec<(Arc<Frame>, usize, usize)> = Vec::new();
+        for (n, j) in jobs.iter().enumerate() {
             for (u, p) in j.frame.sources.iter().zip(&j.pictures) {
                 if let Picture::Video(f) = p {
-                    if !wanted.iter().any(|x| x.1 == u.source && Arc::ptr_eq(&x.0, f)) {
-                        wanted.push((f.clone(), u.source));
+                    match wanted.iter_mut().find(|x| x.1 == u.source && Arc::ptr_eq(&x.0, f)) {
+                        Some(x) => x.2 = n,
+                        None => wanted.push((f.clone(), u.source, n)),
                     }
                 }
             }
         }
         let mut k = 0;
         while k < self.videos.len() {
-            let v = &self.videos[k];
-            if let Some(i) = wanted.iter().position(|x| x.1 == v.1 && Arc::ptr_eq(&x.0, &v.0)) {
-                wanted.swap_remove(i);
+            let v = &mut self.videos[k];
+            if let Some(i) = wanted.iter().position(|x| x.1 == v.source && Arc::ptr_eq(&x.0, &v.frame)) {
+                v.last = wanted.swap_remove(i).2;
                 k += 1;
             } else {
-                let (_, _, t) = self.videos.swap_remove(k);
-                self.targets.give(t);
+                let v = self.videos.swap_remove(k);
+                self.targets.give(v.target);
             }
         }
         // Each picture is copied into a texture as it is stored, and drawn from there as upright RGB.
-        let mut stored: Vec<(Arc<Frame>, usize, Shared)> = Vec::new();
-        for (f, source) in wanted {
+        let mut stored: Vec<(Arc<Frame>, usize, usize, Shared)> = Vec::new();
+        for (f, source, last) in wanted {
             let (rows, format, row) = stored_as(&f);
             let s = match self.inputs.iter().position(|s| (s.tex.width, s.tex.height, s.tex.format) == (f.width, rows, format)) {
                 Some(i) => self.inputs.swap_remove(i),
@@ -380,9 +426,9 @@ impl Renderer {
                     self.fill(&s.tex, v)?;
                 }
             }
-            stored.push((f, source, s));
+            stored.push((f, source, last, s));
         }
-        let mapped: Vec<_> = stored.iter().filter_map(|(f, _, s)| s.res.as_ref().map(|r| (f, r))).collect();
+        let mapped: Vec<_> = stored.iter().filter_map(|(f, _, _, s)| s.res.as_ref().map(|r| (f, r))).collect();
         if let (Some(io), false) = (&self.interop, mapped.is_empty()) {
             let list: Vec<_> = mapped.iter().map(|m| m.1).collect();
             io.cuda.with_mapped(&list, &io.stream, |arrays| {
@@ -398,7 +444,7 @@ impl Renderer {
                 Ok(())
             })?;
         }
-        for (f, source, s) in stored {
+        for (f, source, last, s) in stored {
             let SourceKind::Video { color, alpha, invert_alpha, rotation, store, .. } = &self.tables.sources[source].kind else { return Err(Error::new("E_INTERNAL", "a picture without a video source")) };
             let planar = matches!(f.layout, Layout::Nv12 | Layout::P016);
             let shader = if planar { yuv::to_rgb(f.layout == Layout::P016, color, *rotation) } else { yuv::from_rgba(f.layout == Layout::Rgba16, *alpha, *invert_alpha, *rotation) };
@@ -415,7 +461,7 @@ impl Renderer {
                 Ok(())
             })?;
             self.inputs.push(s);
-            self.videos.push((f, source, out));
+            self.videos.push(Video { frame: f, source, target: out, last });
         }
         self.cx.check("input frames")
     }
@@ -500,7 +546,7 @@ impl Renderer {
             e.message = format!("{}: {}", s.label, e.message);
             e
         };
-        let source = &self.tables.programs[s.program];
+        let source = usize::try_from(s.program).ok().and_then(|p| self.tables.programs.get(p)).ok_or_else(|| Error::new("E_INTERNAL", "a shape without a program"))?;
         let program = self.programs.get(&self.cx, &source.fragment, source.vertex.as_deref()).map_err(named)?;
         self.last_shape.resize(self.last_shape.len().max(program + 1), usize::MAX);
         let p = self.programs.at(program);
@@ -527,7 +573,7 @@ impl Renderer {
                 if p.samplers[unit].target != target {
                     return Err(named(Error::new("E_SHADER", format!("sampler {} is declared with another kind", x.name))));
                 }
-                samplers.push(BoundSampler { unit: unit as u32, dim: x.dim, first, count: x.inputs(), filter: x.filter, mips: x.mips });
+                samplers.push(BoundSampler { unit: unit as u32, dim: x.dim, first, count: x.inputs(), filter: x.filter, mips: x.mips, wrap: x.wrap });
             }
             first += x.inputs();
         }
@@ -608,7 +654,7 @@ impl Renderer {
     fn source(&mut self, job: &Job, i: usize) -> Result<(u32, Option<Target>)> {
         let (u, p) = (&job.frame.sources[i], &job.pictures[i]);
         if let Picture::Video(f) = p {
-            let t = self.videos.iter().find(|v| v.1 == u.source && Arc::ptr_eq(&v.0, f)).ok_or_else(|| Error::new("E_INTERNAL", "a video picture is gone"))?.2;
+            let t = self.videos.iter().find(|v| v.source == u.source && Arc::ptr_eq(&v.frame, f)).ok_or_else(|| Error::new("E_INTERNAL", "a video picture is gone"))?.target;
             return Ok((t.tex, Some(t)));
         }
         if matches!(p, Picture::Absent) {
@@ -637,8 +683,8 @@ impl Renderer {
             Ref::Pass(p) => done[p] = Some(m),
             Ref::Source(s) => {
                 let source = job.frame.sources[s];
-                if let Some(v) = self.videos.iter_mut().find(|v| v.2.tex == t.tex) {
-                    v.2 = m;
+                if let Some(v) = self.videos.iter_mut().find(|v| v.target.tex == t.tex) {
+                    v.target = m;
                 } else if let Some(x) = self.statics.get_mut(&(source.source, source.index)) {
                     self.static_bytes += m.bytes() - x.bytes;
                     (x.tex, x.target, x.bytes) = (m.tex, Some(m), m.bytes());
@@ -671,12 +717,13 @@ impl Renderer {
             layers.push(self.picture(job, *r, done)?.1);
         }
         let Some(size) = layers.iter().flatten().map(|t| (t.width, t.height)).next() else { return Ok(self.dummy[1]) };
-        if layers.iter().flatten().any(|t| (t.width, t.height) != size || t.format != Format::Rgba8) {
+        let fmt = layers.iter().flatten().map(|t| t.format).next().unwrap_or_default();
+        if layers.iter().flatten().any(|t| (t.width, t.height) != size || t.format != fmt) || !matches!(fmt, Format::Rgba8 | Format::Rgba16f) {
             return Err(Error::new("E_JOB_INVALID", "the layers of an array sampler have different sizes or formats"));
         }
         let gl = &self.cx.gl;
         let (w, h, n) = (size.0 as i32, size.1 as i32, layers.len() as u32);
-        let tex = *self.arrays.entry((size.0, size.1, n, s.mips)).or_insert_with(|| {
+        let tex = *self.arrays.entry((size.0, size.1, n, s.mips, fmt)).or_insert_with(|| {
             let mut t = 0;
             let levels = if s.mips { 32 - size.0.max(size.1).leading_zeros() } else { 1 };
             // SAFETY: a name written to a local; at most 8 layers of a size that exists as a texture already.
@@ -684,7 +731,7 @@ impl Renderer {
                 (gl.GenTextures)(1, &mut t);
                 (gl.ActiveTexture)(TEXTURE0);
                 (gl.BindTexture)(TEXTURE_2D_ARRAY, t);
-                (gl.TexStorage3D)(TEXTURE_2D_ARRAY, levels as i32, RGBA8, w, h, n as i32);
+                (gl.TexStorage3D)(TEXTURE_2D_ARRAY, levels as i32, fmt.internal(), w, h, n as i32);
             }
             t
         });
@@ -721,34 +768,281 @@ impl Renderer {
         }
     }
 
+    /// The input of a pass that only copies it, when it is a video picture nobody else needs.
+    fn take_over(&mut self, job: &Job, i: usize) -> Option<Target> {
+        let p = &job.frame.passes[i];
+        let input = *p.inputs.first()?;
+        let (Ref::Source(s), Ref::Empty) = (input, p.base) else { return None };
+        let Picture::Video(f) = &job.pictures[s] else { return None };
+        let source = job.frame.sources[s].source;
+        let k = self.videos.iter().position(|v| v.source == source && Arc::ptr_eq(&v.frame, f))?;
+        let v = &self.videos[k];
+        let fits = (v.target.width, v.target.height, v.target.format) == (p.width, p.height, format(self.tables.shapes[p.shape].format));
+        // Another use of the frame may name the same picture.
+        let same = |r: Ref| matches!(r, Ref::Source(o) if job.frame.sources[o].source == source && matches!(&job.pictures[o], Picture::Video(g) if Arc::ptr_eq(f, g)));
+        let read = |n: usize| job.plan.acts[n] == Act::Draw && job.frame.passes[n].inputs.iter().any(|r| same(*r));
+        if !fits || v.last > self.job || same(job.frame.output) || (i + 1..job.frame.passes.len()).any(read) {
+            return None;
+        }
+        let v = self.videos.swap_remove(k);
+        self.taken.push(v.frame);
+        Some(Target { fresh_mips: false, ..v.target })
+    }
+
+    /// The textures a pass or a draw reads, in the order of its bound samplers. Making mipmaps or arrays binds other
+    /// framebuffers.
+    fn textures(&mut self, job: &Job, shape: usize, inputs: &[Ref], done: &mut [Option<Target>]) -> Result<Vec<u32>> {
+        let samplers = self.bound[shape].as_ref().map(|b| b.samplers.clone()).unwrap_or_default();
+        // A picture that gets mipmaps takes another texture: before anybody asks for its name.
+        for s in samplers.iter().filter(|s| s.mips && s.dim == Dim::D2) {
+            if let (_, Some(t)) = self.picture(job, inputs[s.first], done)? {
+                if !t.fresh_mips {
+                    self.with_mips(job, inputs[s.first], done, t)?;
+                }
+            }
+        }
+        samplers
+            .iter()
+            .map(|s| match s.dim {
+                Dim::Array => self.array(job, *s, inputs, done),
+                Dim::D3 if inputs[s.first] == Ref::Empty => Ok(self.dummy[2]),
+                _ => Ok(self.picture(job, inputs[s.first], done)?.0),
+            })
+            .collect()
+    }
+
+    /// Makes the program of a shape active with these uniforms and textures.
+    fn ready(&mut self, shape: usize, values: &[u32], textures: &[u32]) -> Result<()> {
+        let Some(bound) = &self.bound[shape] else { return Err(Error::new("E_INTERNAL", "an unbound shape")) };
+        let gl = &self.cx.gl;
+        self.programs.at(bound.program).activate(gl);
+        if self.last_shape[bound.program] != shape {
+            // What another shape left behind must not reach this one.
+            for u in &bound.zero {
+                u.set(gl, &vec![0; u.words()]);
+            }
+            self.last_shape[bound.program] = shape;
+        }
+        for (u, at, words) in &bound.uniforms {
+            u.set(gl, &values[*at..at + words]);
+        }
+        // SAFETY: names of this context.
+        unsafe {
+            for (s, tex) in bound.samplers.iter().zip(textures) {
+                (gl.ActiveTexture)(TEXTURE0 + s.unit);
+                (gl.BindTexture)(match s.dim { Dim::D2 => TEXTURE_2D, Dim::D3 => TEXTURE_3D, Dim::Array => TEXTURE_2D_ARRAY }, *tex);
+                (gl.BindSampler)(s.unit, self.samplers[s.wrap as usize][usize::from(s.filter == Filter::Nearest)][usize::from(s.mips)]);
+            }
+        }
+        Ok(())
+    }
+
+    fn blending(&self, blend: Blend) {
+        let gl = &self.cx.gl;
+        // SAFETY: no pointers.
+        unsafe {
+            if blend == Blend::Replace {
+                (gl.Disable)(BLEND);
+            } else {
+                (gl.Enable)(BLEND);
+                (gl.BlendEquation)(match blend { Blend::Max => 0x8008, Blend::Min => 0x8007, _ => 0x8006 });
+                (gl.BlendFunc)(1, if blend == Blend::Over { 0x0303 } else { 1 });
+            }
+        }
+    }
+
+    /// The vertices of a mesh and how many indices it has, uploaded on first use.
+    fn solid(&mut self, mesh: usize) -> Result<(u32, i32)> {
+        let m = &self.tables.meshes[mesh];
+        let count = m.count as i32;
+        if let Some(s) = self.solids.get_mut(&mesh) {
+            s.used = self.clock;
+            return Ok((s.vao, count));
+        }
+        let block = |d: usize| self.tables.data.get(d).cloned().flatten().ok_or_else(|| Error::new("E_INTERNAL", "a mesh is gone"));
+        let (vertices, indices) = (block(m.vertices)?, block(m.indices)?);
+        let (gl, mut vao, mut buffers) = (&self.cx.gl, 0, [0u32; 2]);
+        // SAFETY: names written to locals; both blocks are passed with their length, and the reader checked that every
+        // attribute lies inside a vertex and every index names one.
+        unsafe {
+            (gl.GenVertexArrays)(1, &mut vao);
+            (gl.BindVertexArray)(vao);
+            (gl.GenBuffers)(2, buffers.as_mut_ptr());
+            for (target, name, b) in [(ARRAY_BUFFER, buffers[0], &vertices.bytes), (ELEMENT_ARRAY_BUFFER, buffers[1], &indices.bytes)] {
+                (gl.BindBuffer)(target, name);
+                (gl.BufferData)(target, b.len() as isize, b.as_ptr().cast(), 0x88E4);
+            }
+            for a in &m.attributes {
+                (gl.EnableVertexAttribArray)(a.location);
+                (gl.VertexAttribPointer)(a.location, a.size as i32, FLOAT, 0, m.stride as i32 * 4, (a.offset as usize * 4) as *const _);
+            }
+            (gl.BindVertexArray)(self.vao);
+            (gl.BindBuffer)(ARRAY_BUFFER, 0);
+        }
+        let bytes = (vertices.bytes.len() + indices.bytes.len()) as u64;
+        self.static_bytes += bytes;
+        self.solids.insert(mesh, Solid { vao, buffers, bytes, used: self.clock });
+        self.cx.check("mesh")?;
+        Ok((vao, count))
+    }
+
+    fn drop_solid(&mut self, mesh: usize) {
+        let Some(s) = self.solids.remove(&mesh) else { return };
+        self.static_bytes -= s.bytes;
+        // SAFETY: own names, deleted once.
+        unsafe {
+            (self.cx.gl.DeleteVertexArrays)(1, &s.vao);
+            (self.cx.gl.DeleteBuffers)(2, s.buffers.as_ptr());
+        }
+    }
+
+    /// Meshes only this frame draws, drawn or not (its result may have been kept), and those not drawn for long.
+    fn drop_solids(&mut self, frame: &transport::Frame) {
+        for mesh in frame.passes.iter().flat_map(|p| &p.draws).filter_map(|d| d.mesh) {
+            let m = &self.tables.meshes[mesh];
+            let (blocks, mut once) = ([m.vertices, m.indices], false);
+            for d in blocks {
+                let data = &mut self.tables.data[d];
+                once |= data.as_ref().is_none_or(|d| d.transient);
+                if data.as_ref().is_some_and(|d| d.transient) {
+                    *data = None;
+                }
+            }
+            if once {
+                self.drop_solid(mesh);
+            }
+        }
+        for k in self.solids.iter().filter(|(_, s)| s.used + UNUSED < self.clock).map(|(k, _)| *k).collect::<Vec<_>>() {
+            self.drop_solid(k);
+        }
+    }
+
+    /// Samples a buffer of this format can have, up to `want`.
+    fn samples_of(&self, format: Format, want: u32) -> u32 {
+        if want < 2 {
+            return 1;
+        }
+        let (mut most, mut own) = (0, 0);
+        // SAFETY: one integer each.
+        unsafe {
+            (self.cx.gl.GetIntegerv)(0x8D57, &mut most);
+            (self.cx.gl.GetInternalformativ)(RENDERBUFFER, format.internal(), 0x80A9, 1, &mut own);
+        }
+        want.min(most.min(own).max(1) as u32)
+    }
+
+    /// Draws a list into a new target.
+    fn list(&mut self, job: &Job, p: &Pass, list: List, inputs: &[Ref], done: &mut [Option<Target>]) -> Result<Target> {
+        let fmt = format(self.tables.shapes[p.shape].format);
+        for d in &p.draws {
+            self.bind(d.shape)?;
+        }
+        let own = |s: &Self, d: &transport::Draw| d.first..d.first + s.tables.shapes[d.shape].inputs;
+        // Twice: a picture that gets mipmaps for one draw has another name for the draws before it.
+        for d in &p.draws {
+            self.textures(job, d.shape, &inputs[own(self, d)], done)?;
+        }
+        let mut textures = Vec::with_capacity(p.draws.len());
+        for d in &p.draws {
+            textures.push(self.textures(job, d.shape, &inputs[own(self, d)], done)?);
+        }
+        let out = Target { fresh_mips: false, ..self.targets.take(&self.cx, p.width, p.height, fmt, false)? };
+        let depth_only = fmt == Format::Depth24;
+        let samples = if depth_only { 1 } else { self.samples_of(fmt, list.samples).min(self.samples_of(Format::Depth24, list.samples)) };
+        let color = if samples > 1 { Some(self.targets.take_buffer(&self.cx, p.width, p.height, fmt, samples)?) } else { None };
+        let depth = if list.depth && !depth_only { Some(self.targets.take_buffer(&self.cx, p.width, p.height, Format::Depth24, samples)?) } else { None };
+        let gl = &self.cx.gl;
+        // SAFETY: names of this context.
+        unsafe {
+            if depth_only {
+                (gl.BindFramebuffer)(FRAMEBUFFER, out.fbo);
+            } else {
+                (gl.BindFramebuffer)(FRAMEBUFFER, self.list_fbo);
+                match color {
+                    Some(c) => (gl.FramebufferRenderbuffer)(FRAMEBUFFER, COLOR_ATTACHMENT0, RENDERBUFFER, c.tex),
+                    None => (gl.FramebufferTexture2D)(FRAMEBUFFER, COLOR_ATTACHMENT0, TEXTURE_2D, out.tex, 0),
+                }
+                (gl.FramebufferRenderbuffer)(FRAMEBUFFER, DEPTH_ATTACHMENT, RENDERBUFFER, depth.map_or(0, |d| d.tex));
+            }
+            if (gl.CheckFramebufferStatus)(FRAMEBUFFER) != 0x8CD5 {
+                return Err(Error::new("E_NO_GPU", format!("this GPU cannot draw into {fmt:?} with {samples} samples and depth")));
+            }
+            (gl.Disable)(SCISSOR_TEST);
+            (gl.DepthMask)(1);
+            (gl.Clear)(DEPTH_BUFFER_BIT | if depth_only { 0 } else { COLOR_BUFFER_BIT });
+        }
+        for (d, tex) in p.draws.iter().zip(&textures) {
+            let (vao, count) = match d.mesh {
+                Some(m) => self.solid(m)?,
+                None => (self.vao, 3),
+            };
+            self.ready(d.shape, &d.values, tex)?;
+            let s = &self.tables.shapes[d.shape];
+            self.blending(s.blend);
+            let Some(how) = s.draw else { return Err(Error::new("E_INTERNAL", "a draw without its state")) };
+            let gl = &self.cx.gl;
+            // SAFETY: a mesh whose indices were checked; the rest are numbers.
+            unsafe {
+                (gl.Viewport)(d.viewport[0], d.viewport[1], d.viewport[2], d.viewport[3]);
+                (if how.depth == DepthUse::None { gl.Disable } else { gl.Enable })(DEPTH_TEST);
+                (gl.DepthMask)(u8::from(how.depth == DepthUse::Write));
+                match how.offset {
+                    Some([factor, units]) => {
+                        (gl.Enable)(POLYGON_OFFSET_FILL);
+                        (gl.PolygonOffset)(factor, units);
+                    }
+                    None => (gl.Disable)(POLYGON_OFFSET_FILL),
+                }
+                (gl.BindVertexArray)(vao);
+                if d.mesh.is_some() {
+                    (gl.DrawElements)(TRIANGLES, count, UNSIGNED_INT, std::ptr::null());
+                } else {
+                    (gl.DrawArrays)(TRIANGLES, 0, count);
+                }
+            }
+        }
+        // SAFETY: names of this context; the copy has the same size and format.
+        unsafe {
+            let (gl, w, h) = (&self.cx.gl, p.width as i32, p.height as i32);
+            (gl.BindVertexArray)(self.vao);
+            (gl.Disable)(POLYGON_OFFSET_FILL);
+            (gl.Disable)(DEPTH_TEST);
+            (gl.Disable)(BLEND);
+            (gl.DepthMask)(1);
+            if color.is_some() {
+                (gl.BindFramebuffer)(FRAMEBUFFER, out.fbo);
+                (gl.BindFramebuffer)(READ_FRAMEBUFFER, self.list_fbo);
+                (gl.BlitFramebuffer)(0, 0, w, h, 0, 0, w, h, COLOR_BUFFER_BIT, NEAREST as u32);
+            }
+        }
+        for b in [color, depth].into_iter().flatten() {
+            self.targets.give(b);
+        }
+        self.cx.check("a draw list")?;
+        Ok(out)
+    }
+
     fn pass(&mut self, job: &Job, i: usize, done: &mut [Option<Target>]) -> Result<Target> {
         let p: &Pass = &job.frame.passes[i];
         let plan = &job.plan;
-        self.bind(p.shape)?;
+        if self.tables.shapes[p.shape].copy {
+            if let Some(t) = self.take_over(job, i) {
+                return Ok(t);
+            }
+        }
         let real = |r: Ref| match r {
             Ref::Pass(j) => Ref::Pass(if let Act::Same(k) = plan.acts[j] { k } else { j }),
             r => r,
         };
         let inputs: Vec<Ref> = p.inputs.iter().map(|r| real(*r)).collect();
-        // Everything it reads, before the target is chosen (making mipmaps or arrays binds other framebuffers).
-        let samplers = self.bound[p.shape].as_ref().map(|b| b.samplers.clone()).unwrap_or_default();
-        let mut textures = Vec::with_capacity(samplers.len());
-        for s in &samplers {
-            let tex = match s.dim {
-                Dim::Array => self.array(job, *s, &inputs, done)?,
-                Dim::D3 if inputs[s.first] == Ref::Empty => self.dummy[2],
-                _ => {
-                    let (tex, t) = self.picture(job, inputs[s.first], done)?;
-                    match t {
-                        Some(t) if s.mips && !t.fresh_mips => self.with_mips(job, inputs[s.first], done, t)?.tex,
-                        _ => tex,
-                    }
-                }
-            };
-            textures.push(tex);
+        if let Some(l) = self.tables.shapes[p.shape].list {
+            return self.list(job, p, l, &inputs, done);
         }
+        self.bind(p.shape)?;
+        // Everything it reads, before the target is chosen.
+        let textures = self.textures(job, p.shape, &inputs, done)?;
         let shape = &self.tables.shapes[p.shape];
-        let (fmt, blend, own_vertex) = (format(shape.format), shape.blend, self.tables.programs[shape.program].vertex.is_some());
+        let (fmt, blend, own_vertex) = (format(shape.format), shape.blend, self.tables.programs[shape.program as usize].vertex.is_some());
         let whole = p.region == [0, 0, p.width, p.height];
         let base = real(p.base);
         let t = match base {
@@ -777,7 +1071,8 @@ impl Renderer {
             }
         };
         let t = Target { fresh_mips: false, ..t };
-        let Some(bound) = &self.bound[p.shape] else { return Err(Error::new("E_INTERNAL", "an unbound shape")) };
+        self.ready(p.shape, &p.values, &textures)?;
+        self.blending(blend);
         let gl = &self.cx.gl;
         // SAFETY: names of this context; counts and regions were checked by the reader.
         unsafe {
@@ -788,32 +1083,6 @@ impl Renderer {
             } else {
                 (gl.Enable)(SCISSOR_TEST);
                 (gl.Scissor)(p.region[0] as i32, p.region[1] as i32, p.region[2] as i32, p.region[3] as i32);
-            }
-            if blend == Blend::Replace {
-                (gl.Disable)(BLEND);
-            } else {
-                (gl.Enable)(BLEND);
-                (gl.BlendEquation)(match blend { Blend::Max => 0x8008, Blend::Min => 0x8007, _ => 0x8006 });
-                (gl.BlendFunc)(1, if blend == Blend::Over { 0x0303 } else { 1 });
-            }
-        }
-        self.programs.at(bound.program).activate(gl);
-        if self.last_shape[bound.program] != p.shape {
-            // What another shape left behind must not reach this one.
-            for u in &bound.zero {
-                u.set(gl, &vec![0; u.words()]);
-            }
-            self.last_shape[bound.program] = p.shape;
-        }
-        for (u, at, words) in &bound.uniforms {
-            u.set(gl, &p.values[*at..at + words]);
-        }
-        // SAFETY: as above.
-        unsafe {
-            for (s, tex) in bound.samplers.iter().zip(textures) {
-                (gl.ActiveTexture)(TEXTURE0 + s.unit);
-                (gl.BindTexture)(match s.dim { Dim::D2 => TEXTURE_2D, Dim::D3 => TEXTURE_3D, Dim::Array => TEXTURE_2D_ARRAY }, tex);
-                (gl.BindSampler)(s.unit, self.samplers[usize::from(s.filter == Filter::Nearest)][usize::from(s.mips)]);
             }
             (gl.DrawArraysInstanced)(TRIANGLES, 0, if own_vertex { p.draw.0 as i32 } else { 3 }, if own_vertex { p.draw.1 as i32 } else { 1 });
         }
@@ -830,6 +1099,7 @@ impl Renderer {
             self.tables.shapes.extend(g.shapes);
             self.tables.sources.extend(g.sources);
             self.tables.data.extend(g.data);
+            self.tables.meshes.extend(g.meshes);
         }
         let list: Vec<&Job> = jobs.iter().flatten().collect();
         self.bring_in(&list)?;
@@ -839,7 +1109,7 @@ impl Renderer {
         if let Some(&last) = self.shown.last() {
             self.outputs.swap(0, last);
         }
-        let mut at = 0;
+        let (mut at, mut drawn) = (0, 0);
         self.shown.clear();
         for (i, job) in jobs.iter().enumerate() {
             let Some(job) = job else {
@@ -847,6 +1117,8 @@ impl Renderer {
                 continue;
             };
             self.clock += 1;
+            self.job = drawn;
+            drawn += 1;
             let (rgb, owned) = self.draw(job).map_err(|mut e| {
                 e.message = format!("frame {}: {}", job.frame.frame, e.message);
                 e
@@ -873,6 +1145,7 @@ impl Renderer {
                     }
                 }
             }
+            self.drop_solids(&job.frame);
             self.cx.check("passes")?;
         }
         // SAFETY: no arguments.

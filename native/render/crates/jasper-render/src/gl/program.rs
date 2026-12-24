@@ -158,7 +158,7 @@ impl Program {
 
 impl Uniform {
     pub fn is_int(self) -> bool {
-        !matches!(self.kind, FLOAT | 0x8B50..=0x8B52 | 0x8B5B)
+        !matches!(self.kind, FLOAT | 0x8B50..=0x8B52 | 0x8B5B | 0x8B5C)
     }
     /// 32-bit words of one element.
     pub fn width(self) -> usize {
@@ -167,6 +167,7 @@ impl Uniform {
             0x8B51 | 0x8B54 | 0x8B58 => 3,
             0x8B52 | 0x8B55 | 0x8B59 => 4,
             0x8B5B => 9,
+            0x8B5C => 16,
             _ => 1,
         }
     }
@@ -175,7 +176,7 @@ impl Uniform {
     }
     /// Whether values can be written at all (matrices of other sizes and unsigned numbers are not part of the contract).
     pub fn known(self) -> bool {
-        matches!(self.kind, FLOAT | 0x1404 | 0x8B50..=0x8B59 | 0x8B5B)
+        matches!(self.kind, FLOAT | 0x1404 | 0x8B50..=0x8B59 | 0x8B5B | 0x8B5C)
     }
 
     /// Writes whole elements (integers as their bits); the program must be active.
@@ -193,7 +194,8 @@ impl Uniform {
                 (2, _) => (gl.Uniform2fv)(l, n, f),
                 (3, _) => (gl.Uniform3fv)(l, n, f),
                 (4, _) => (gl.Uniform4fv)(l, n, f),
-                _ => (gl.UniformMatrix3fv)(l, n, 0, f),
+                (9, _) => (gl.UniformMatrix3fv)(l, n, 0, f),
+                _ => (gl.UniformMatrix4fv)(l, n, 0, f),
             }
         }
     }
