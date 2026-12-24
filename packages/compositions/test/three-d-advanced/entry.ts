@@ -1,3 +1,4 @@
+import { advanced3d } from '@jasper/frame-program';
 import {
 	anim,
 	type CameraState,
@@ -30,7 +31,7 @@ import {
 	type AdvancedMember,
 	renderAdvancedGL,
 } from '../../src/three-d/advanced.ts';
-import { type LoadedModel, modelToLayer } from '../../src/three-d/model-loader.ts';
+import type { LoadedModel } from '../../src/three-d/model-loader.ts';
 
 const W = 96;
 const H = 64;
@@ -342,7 +343,7 @@ function members(s: Scene): AdvancedMember[] {
 				pictureWidth: 1,
 				pictureHeight: 1,
 				layerToPicture: [1, 0, 0, 0, 1, 0, 0, 0, 1],
-				world: mat4Mul(world, modelToLayer(l.model.model.bounds, { width: W, height: H })),
+				world: mat4Mul(world, advanced3d.modelToLayer(l.model.model.bounds, { width: W, height: H })),
 				mesh: null,
 				model: l.model,
 				material: materialAt(t.material, 0),

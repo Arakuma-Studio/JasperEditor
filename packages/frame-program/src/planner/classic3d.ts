@@ -28,6 +28,7 @@ import {
 	SPAN_ROW,
 } from '../three-d/classic.ts';
 import { memberPlane, sceneLightsAt } from '../three-d/scene.ts';
+import { drawAdvanced3d } from './advanced3d.ts';
 import type { Rect, Size } from './emit.ts';
 import type { LayerPicture, LayerPlanner } from './layer.ts';
 import { uniform } from './plan-passes.ts';
@@ -50,12 +51,9 @@ export function drawRun3d(
 	const { doc, env, out } = scene;
 	const { emit } = env;
 	const refuse = (clipId: string, detail: string) => emit.refuse(clipId, '3D layer', detail);
-	if (doc.scene3d?.renderer === 'advanced') {
-		refuse(members[0]!, 'Advanced 3D is not a frame program');
-		return null;
-	}
+	if (doc.scene3d?.renderer === 'advanced') return drawAdvanced3d(scene, members, layer, frame, backdrop);
 	const camera = activeCameraAt(doc, frame);
-	const draft = !!doc.scene3d?.draft;
+	const draft = env.preview && !!doc.scene3d?.draft;
 	const setup: ClassicSetup = {
 		width: out.width,
 		height: out.height,

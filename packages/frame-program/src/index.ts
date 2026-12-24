@@ -15,6 +15,8 @@ export type { PlanAssets, PlanOptions } from './planner/options.ts';
 export { type PreparedRange, planRange, prepareRange } from './planner/range.ts';
 export * from './shaders/flow.ts';
 export * from './shaders/lut.ts';
+export * as advanced3d from './three-d/advanced.ts';
 export * from './three-d/classic.ts';
+export * as hdr3d from './three-d/hdr.ts';
 export * from './three-d/scene.ts';
 export * from './transport.ts';

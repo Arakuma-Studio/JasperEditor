@@ -8,7 +8,7 @@
 // - Where the scope cannot run (no WebGL2 / lost context, no HTML-in-Canvas: a Player in a browser without the flag),
 //   3D layers draw themselves through their 3D homography (CSS matrix3d: no depth sort across layers, no lights,
 //   shadows or depth of field) with a chip saying so; renders fail with WEBGL_UNAVAILABLE / THREE_D_UNSUPPORTED.
-import { memberPlane, sceneLightsAt } from '@jasper/frame-program';
+import { advanced3d, memberPlane, sceneLightsAt } from '@jasper/frame-program';
 import {
 	ADVANCED_MAX_LIGHTS,
 	ADVANCED_MAX_SHADOW_TILES,
@@ -82,7 +82,7 @@ import {
 import { hdrAt, type LoadedHdr } from './env-loader.ts';
 import { extrudedMesh, geometryAt } from './extruded.ts';
 import { type GlPlane, renderClassicGL } from './gl.ts';
-import { type LoadedModel, modelAt, modelToLayer } from './model-loader.ts';
+import { type LoadedModel, modelAt } from './model-loader.ts';
 
 type HubPicture = {
 	canvas: HTMLCanvasElement;
@@ -312,7 +312,7 @@ export const fx3dRun = createEffect<Fx3DParams, null>({
 						pictureWidth: 1,
 						pictureHeight: 1,
 						layerToPicture: [1, 0, 0, 0, 1, 0, 0, 0, 1],
-						world: mat4Mul(m.world, modelToLayer(model.model.bounds, setup.frame)),
+						world: mat4Mul(m.world, advanced3d.modelToLayer(model.model.bounds, setup.frame)),
 						mesh: null,
 						model,
 						material: m.material,

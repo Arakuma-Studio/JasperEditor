@@ -4,7 +4,7 @@
 // Everything is little-endian and 4-byte aligned. A stream is a sequence of chunks:
 //   u32 kind, u32 byteLength, payload (byteLength bytes, padded with zeros to a multiple of 4)
 //   1 HEAD   JSON `RangeHeader`; the first chunk
-//   2 TABLES JSON `{programs?, shapes?, sources?, bakes?, refusals?}`: arrays to APPEND to the tables of those names
+//   2 TABLES JSON `{programs?, shapes?, sources?, bakes?, meshes?, refusals?}`: arrays to APPEND to the tables of those names
 //   3 DATA   u32 flags (1 = transient), then the bytes of the next `DataBlock`
 //   4 FRAME  a frame record, below
 //   5 END    u32 number of frames; the last chunk. A stream without it is incomplete
@@ -14,9 +14,13 @@
 //   per pass:    u32 shape, u32 width, u32 height, i32 region x, y, width, height, i32 base,
 //                u32 vertices, u32 instances, u64 key (low word first),
 //                i32 inputs × n, 32-bit values × m   (n and m follow from the shape)
+//                and for a shape with `list`: u32 draws, then per draw: u32 shape, i32 mesh,
+//                i32 viewport x, y, width, height, i32 inputs × n, 32-bit values × m (of the shape of the draw)
 //   per refusal: u32 index into the `refusals` table
 import {
 	type DataBlock,
+	DRAW_LIST_VERSION,
+	type DrawRecord,
 	FRAME_PROGRAM_VERSION,
 	type FrameRange,
 	type FrameRecord,
@@ -42,6 +46,7 @@ export const UNIFORM_WORDS: Readonly<Record<UniformType, number>> = {
 	vec3: 3,
 	vec4: 4,
 	mat3: 9,
+	mat4: 16,
 	int: 1,
 	bool: 1,
 	ivec2: 2,
@@ -58,11 +63,12 @@ export const shapeWords = (s: PassShape): number =>
 const HEAD_WORDS = 6;
 const SOURCE_WORDS = 5;
 const PASS_WORDS = 12;
+const DRAW_WORDS = 6;
 const HIGH = 2 ** 32;
 
 /** Writes one range. Every method returns the bytes to send, in order. */
 export class RangeWriter {
-	private sent = { programs: 0, shapes: 0, sources: 0, bakes: 0, data: 0 };
+	private sent = { programs: 0, shapes: 0, sources: 0, bakes: 0, meshes: 0, data: 0 };
 	private refusals = new Map<string, number>();
 	private fresh: Refusal[] = [];
 	private frames = 0;
@@ -87,7 +93,7 @@ export class RangeWriter {
 			return i;
 		});
 		const grown: Record<string, unknown[]> = {};
-		for (const k of ['programs', 'shapes', 'sources', 'bakes'] as const) {
+		for (const k of ['programs', 'shapes', 'sources', 'bakes', 'meshes'] as const) {
 			if (this.tables[k].length > this.sent[k]) grown[k] = this.tables[k].slice(this.sent[k]);
 			this.sent[k] = this.tables[k].length;
 		}
@@ -107,7 +113,11 @@ export class RangeWriter {
 
 	private record(r: FrameRecord, refusals: number[]): Uint8Array {
 		let n = HEAD_WORDS + r.sources.length * SOURCE_WORDS + refusals.length;
-		for (const p of r.passes) n += PASS_WORDS + p.inputs.length + p.values.length;
+		for (const p of r.passes) {
+			n += PASS_WORDS + p.inputs.length + p.values.length;
+			if (p.draws) for (const d of p.draws) n += DRAW_WORDS + d.inputs.length + d.values.length;
+			if (p.draws) n++;
+		}
 		const u = new Uint32Array(2 + n);
 		const f = new Float32Array(u.buffer);
 		u[0] = CHUNK.frame;
@@ -126,10 +136,15 @@ export class RangeWriter {
 			u[o++] = s.time; // modulo 2^32: the low word of the two's complement
 			u[o++] = Math.floor(s.time / HIGH);
 		}
-		for (const p of r.passes) {
-			const shape = this.tables.shapes[p.shape]!;
+		const { shapes } = this.tables;
+		const check = (p: { shape: number; inputs: readonly number[]; values: Float32Array }) => {
+			const shape = shapes[p.shape]!;
 			if (p.inputs.length !== shapeInputs(shape) || p.values.length !== shapeWords(shape))
 				throw new Error(`frame ${r.frame}: a pass does not match its shape (${shape.label})`);
+			return shape;
+		};
+		for (const p of r.passes) {
+			if (!!check(p).list !== !!p.draws) throw new Error(`frame ${r.frame}: draws without a list`);
 			u[o++] = p.shape;
 			u[o++] = p.width;
 			u[o++] = p.height;
@@ -142,6 +157,17 @@ export class RangeWriter {
 			for (const x of p.inputs) u[o++] = x;
 			f.set(p.values, o);
 			o += p.values.length;
+			if (!p.draws) continue;
+			u[o++] = p.draws.length;
+			for (const d of p.draws) {
+				check(d);
+				u[o++] = d.shape;
+				u[o++] = d.mesh;
+				for (const x of d.viewport) u[o++] = x;
+				for (const x of d.inputs) u[o++] = x;
+				f.set(d.values, o);
+				o += d.values.length;
+			}
 		}
 		for (const x of refusals) u[o++] = x;
 		return new Uint8Array(u.buffer);
@@ -159,7 +185,10 @@ const json = (kind: number, value: unknown) =>
 	chunk(kind, [], new TextEncoder().encode(JSON.stringify(value)));
 const data = (d: DataBlock) => chunk(CHUNK.data, [d.transient ? 1 : 0], d.bytes);
 
-/** The whole stream of a range at once. */
+/**
+ * The whole stream of a range at once, every table before the first frame: an executor that frees transient data after the
+ * next frame can only draw ranges of one frame written like this. `RangeWriter` writes along with the planner.
+ */
 export function encodeRange(range: FrameRange): Uint8Array {
 	const w = new RangeWriter(range.tables);
 	const parts = [w.head(range.header), ...range.frames.flatMap((f) => w.frame(f)), w.end()];
@@ -185,10 +214,10 @@ export function decodeRange(bytes: Uint8Array): FrameRange {
 	const f = new Float32Array(src.buffer, src.byteOffset, src.length / 4);
 	const text = new TextDecoder();
 	let header: RangeHeader | null = null;
-	const tables: RangeTables = { programs: [], shapes: [], sources: [], data: [], bakes: [] };
+	const tables: RangeTables = { programs: [], shapes: [], sources: [], data: [], bakes: [], meshes: [] };
 	const refusals: Refusal[] = [];
 	const frames: FrameRecord[] = [];
-	const sizes: { inputs: number; words: number }[] = [];
+	const sizes: { inputs: number; words: number; list: boolean }[] = [];
 	let done = false;
 	let at = 0;
 	while (at < u.length && !done) {
@@ -201,13 +230,15 @@ export function decodeRange(bytes: Uint8Array): FrameRange {
 		const payload = src.subarray(body * 4, body * 4 + length);
 		if (kind === CHUNK.head) {
 			header = JSON.parse(text.decode(payload)) as RangeHeader;
-			if (header.version !== FRAME_PROGRAM_VERSION) bad(`version ${header.version}`);
+			if (header.version !== FRAME_PROGRAM_VERSION && header.version !== DRAW_LIST_VERSION)
+				bad(`version ${header.version}`);
 		} else if (!header) bad('no header');
 		else if (kind === CHUNK.tables) {
 			const t = JSON.parse(text.decode(payload)) as Partial<RangeTables> & { refusals?: Refusal[] };
-			for (const k of ['programs', 'shapes', 'sources', 'bakes'] as const)
+			for (const k of ['programs', 'shapes', 'sources', 'bakes', 'meshes'] as const)
 				for (const x of t[k] ?? []) (tables[k] as unknown[]).push(x);
-			for (const s of t.shapes ?? []) sizes.push({ inputs: shapeInputs(s), words: shapeWords(s) });
+			for (const s of t.shapes ?? [])
+				sizes.push({ inputs: shapeInputs(s), words: shapeWords(s), list: !!s.list });
 			refusals.push(...(t.refusals ?? []));
 		} else if (kind === CHUNK.data)
 			tables.data.push({ bytes: payload.slice(4), ...(u[body]! & 1 ? { transient: true } : {}) });
@@ -247,6 +278,26 @@ export function decodeRange(bytes: Uint8Array): FrameRange {
 					values: f.slice(p + size.inputs, p + size.inputs + size.words),
 				});
 				o = p + size.inputs + size.words;
+				if (!size.list) continue;
+				need(1);
+				const draws: DrawRecord[] = [];
+				for (let n = u[o++]!; n > 0; n--) {
+					need(DRAW_WORDS);
+					const own = sizes[u[o]!] ?? bad('unknown draw shape');
+					const mesh = i32[o + 1]!;
+					if (mesh !== -1 && !tables.meshes[mesh]) bad('unknown mesh');
+					const d = o + DRAW_WORDS;
+					need(DRAW_WORDS + own.inputs + own.words);
+					draws.push({
+						shape: u[o]!,
+						mesh,
+						viewport: [i32[o + 2]!, i32[o + 3]!, i32[o + 4]!, i32[o + 5]!],
+						inputs: Array.from(i32.subarray(d, d + own.inputs)),
+						values: f.slice(d + own.inputs, d + own.inputs + own.words),
+					});
+					o = d + own.inputs + own.words;
+				}
+				passes[passes.length - 1]!.draws = draws;
 			}
 			need(nr);
 			const unsupported = Array.from(u.subarray(o, o + nr), (x) => refusals[x] ?? bad('unknown refusal'));

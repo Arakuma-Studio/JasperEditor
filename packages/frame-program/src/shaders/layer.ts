@@ -32,7 +32,23 @@ void main() {
   // A pixel-aligned layer reads texel centres exactly.
   vec2 snap = floor(c) + 0.5;
   vec2 cc = mix(c, snap, step(abs(c - snap), vec2(1e-3)));
-  vec4 s = texture(u_in, cc / u_placeSize) * (cov * k.x * k.y * u_placeOpacity);
+  vec2 dx = dFdx(c);
+  vec2 dy = dFdy(c);
+  float m = sqrt(max(dot(dx, dx), dot(dy, dy)));
+  vec4 s;
+  if (m > 2.0) {
+    // Four quarters of the output pixel, each from the mip level of its own size: one sample at the level of the whole
+    // pixel is visibly softer. From 2 to 2.5 picture pixels per output pixel they part gradually.
+    float apart = 0.25 * min(2.0 * (m - 2.0), 1.0);
+    vec2 a = (dx + dy) * apart / u_placeSize;
+    vec2 b = (dx - dy) * apart / u_placeSize;
+    vec2 uv = cc / u_placeSize;
+    vec2 gx = 0.5 * dx / u_placeSize;
+    vec2 gy = 0.5 * dy / u_placeSize;
+    s = 0.25 * (textureGrad(u_in, uv + a, gx, gy) + textureGrad(u_in, uv - a, gx, gy) +
+      textureGrad(u_in, uv + b, gx, gy) + textureGrad(u_in, uv - b, gx, gy));
+  } else s = texture(u_in, cc / u_placeSize);
+  s *= cov * k.x * k.y * u_placeOpacity;
   fragColor = s + u_under * (1.0 - s.a);
 }
 `;
@@ -96,4 +112,16 @@ export const COPY_FS = `${PRE}uniform sampler2D u_in;
 uniform vec2 u_offset;
 uniform vec2 u_size;
 void main() { fragColor = texture(u_in, (gl_FragCoord.xy - u_offset) / u_size); }
+`;
+
+/** A picture premultiplied over the colour `u_matte` (After Effects' "matted with color"), premultiplied over black. */
+export const UNMATTE_FS = `${PRE}uniform sampler2D u_in;
+uniform vec3 u_matte;
+uniform int u_invert;
+void main() {
+  vec4 c = texelFetch(u_in, ivec2(gl_FragCoord.xy), 0);
+  vec3 s = clamp((c.rgb - (1.0 - c.a) * u_matte) / max(c.a, 1.0 / 255.0), 0.0, 1.0);
+  float a = u_invert == 1 ? 1.0 - c.a : c.a;
+  fragColor = vec4(s * a, a);
+}
 `;
