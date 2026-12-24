@@ -258,6 +258,8 @@ export class PageDriver {
 		for (let i = 0; ; i++) {
 			if ((await this.evaluate(expression)) === true) return;
 			if (performance.now() - start > this.timeoutMs) throw this.timeout(what);
+			// (what it waits for may come with a frame)
+			if (this.controlled) await this.drawFrame();
 			await this.patience(i);
 		}
 	}
