@@ -14,30 +14,14 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { cp, rename } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { EngineJob, ExportSettings } from '../../../packages/api/src/index.ts';
 import { startEngine } from '../../../apps/engine/src/index.ts';
 import type { JobContext } from '../../../apps/engine/src/jobs/types.ts';
 import { coreServices } from '../../../apps/engine/src/tools/services.ts';
+import type { EngineJob, ExportSettings } from '../../../packages/api/src/index.ts';
 import { arg, codeOf, commitOf, flag, ROOT } from './cli.ts';
 import { type Doc, type PickedFrame, pickFrames, pickRanges, sequenceFrames } from './features.ts';
+import { frameFile, type Manifest } from './manifest.ts';
 
-export const frameFile = (frame: number) => `f${String(frame).padStart(6, '0')}.png`;
-export type Manifest = {
-	/** The checkout, and the last commit that changed what renders in it (apps, packages, native). */
-	commit: string;
-	code: string;
-	at: string;
-	projectId: string;
-	sequenceId: string;
-	documentSha256: string;
-	path: string;
-	graphics: string;
-	width: number;
-	height: number;
-	frames: (PickedFrame & { file: string; sha256: string; ms: number; warnings?: string[] })[];
-	failed: { frame: number; error: string }[];
-	mix?: { file: string; sha256: string; ms: number; result: unknown };
-};
 const sha = (file: string) => createHash('sha256').update(readFileSync(file)).digest('hex');
 
 /** The engine's own steps of a Remotion still, which its API reaches only when the export planner picks that path. */
@@ -55,7 +39,8 @@ async function main() {
 	const appdir = arg('appdir');
 	const projectId = arg('project');
 	const out = arg('out');
-	if (!appdir || !projectId || !out) throw new Error('Usage: golden.ts --appdir <copy> --project <id> --out <dir>');
+	if (!appdir || !projectId || !out)
+		throw new Error('Usage: golden.ts --appdir <copy> --project <id> --out <dir>');
 	const width = Number(arg('width') ?? 0);
 	for (const d of ['frames', 'range-frames']) mkdirSync(join(out, d), { recursive: true });
 	const engine = await startEngine({ appdir, port: Number(arg('port') ?? 0), logger: false });
@@ -71,7 +56,10 @@ async function main() {
 		const at = arg('at');
 		const all = pickFrames(seq, Number(arg('frames') ?? 60));
 		const picked: PickedFrame[] = at ? at.split(',').map((f) => ({ frame: Number(f), features: [] })) : all;
-		const ranges = pickRanges(seq, Math.round((10 * seq.settings.frameRate.num) / seq.settings.frameRate.den));
+		const ranges = pickRanges(
+			seq,
+			Math.round((10 * seq.settings.frameRate.num) / seq.settings.frameRate.den),
+		);
 		writeFileSync(join(out, 'ranges.json'), `${JSON.stringify(ranges, null, '\t')}\n`);
 		const perRange = at ? 0 : Number(arg('range-frames') ?? 10);
 		const frames: (PickedFrame & { file: string })[] = [
@@ -116,7 +104,8 @@ async function main() {
 			});
 			if (planned.plan.path !== 'remotion') throw new Error(`planned on ${planned.plan.path}`);
 			const space = planned.snapshot.settings.color?.space;
-			if (space && space !== 'rec709') throw new Error(`working space ${space}: the display rendition is not drawn here`);
+			if (space && space !== 'rec709')
+				throw new Error(`working space ${space}: the display rendition is not drawn here`);
 			const prepared = await exports.prepareForRemotion(planned, ctx);
 			const tmp = join(await ctx.scratchDir(), 'still.png');
 			await core.remotion.renderStill({
@@ -162,7 +151,9 @@ async function main() {
 				const ms = Math.round(performance.now() - t0);
 				manifest.frames.push({ ...next, sha256: sha(output), ms, ...(warnings.length ? { warnings } : {}) });
 				save();
-				console.log(`frame ${next.frame} ${ms} ms${warnings.length ? ` ${warnings.join('; ').slice(0, 200)}` : ''}`);
+				console.log(
+					`frame ${next.frame} ${ms} ms${warnings.length ? ` ${warnings.join('; ').slice(0, 200)}` : ''}`,
+				);
 			}
 		};
 		await Promise.all(Array.from({ length: Number(arg('parallel') ?? 4) }, worker));

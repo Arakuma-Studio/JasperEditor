@@ -24,4 +24,5 @@ export function commitOf(dir: string): string {
 }
 
 /** The last commit that changed the product in a checkout: the same for every commit that only touches the tools. */
-export const codeOf = (dir: string) => gitIn(dir)('log', '-1', '--format=%h', '--abbrev=9', '--', 'apps', 'packages', 'native');
+export const codeOf = (dir: string) =>
+	gitIn(dir)('log', '-1', '--format=%h', '--abbrev=9', '--', 'apps', 'packages', 'native');

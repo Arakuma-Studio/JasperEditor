@@ -57,7 +57,8 @@ const animated = (o: Record<string, Anim> | undefined) =>
 export function sequenceFrames(seq: DocSequence): number {
 	const video = new Set(seq.videoTracks.map((t) => t.id));
 	let end = 0;
-	for (const c of Object.values(seq.clips)) if (video.has(c.trackId)) end = Math.max(end, c.start + c.duration);
+	for (const c of Object.values(seq.clips))
+		if (video.has(c.trackId)) end = Math.max(end, c.start + c.duration);
 	return end;
 }
 
@@ -71,7 +72,8 @@ export function featureSpans(seq: DocSequence): Span[] {
 		add(`layer:${c.kind}`);
 		if (animated(c.transform)) add(`motion@${c.kind}`);
 		if ((c.opacity?.keyframes?.length ?? 0) > 0) add(`fade@${c.kind}`);
-		if (c.speed && (c.speed.rate !== 1 || c.speed.reverse) && c.speed.rate !== undefined) add(`speed@${c.kind}`);
+		if (c.speed && (c.speed.rate !== 1 || c.speed.reverse) && c.speed.rate !== undefined)
+			add(`speed@${c.kind}`);
 		if (c.frameHold) add(`hold@${c.kind}`);
 		if (c.blendMode && c.blendMode !== 'normal') add(`blend:${c.blendMode}`);
 		const on = (c.effects ?? []).filter((e) => e.enabled !== false);
@@ -85,8 +87,16 @@ export function featureSpans(seq: DocSequence): Span[] {
 		const cut = inc ? inc.start : outg ? outg.start + outg.duration : null;
 		if (cut === null) continue;
 		const before =
-			t.alignment === 'start-at-cut' ? 0 : t.alignment === 'end-at-cut' ? t.duration : Math.floor(t.duration / 2);
-		out.push({ key: `transition:${t.effectId}:${t.alignment}`, start: cut - before, end: cut - before + t.duration });
+			t.alignment === 'start-at-cut'
+				? 0
+				: t.alignment === 'end-at-cut'
+					? t.duration
+					: Math.floor(t.duration / 2);
+		out.push({
+			key: `transition:${t.effectId}:${t.alignment}`,
+			start: cut - before,
+			end: cut - before + t.duration,
+		});
 	}
 	return out;
 }
@@ -135,9 +145,7 @@ export function pickFrames(seq: DocSequence, max = 60): PickedFrame[] {
 		.sort((a, b) => a - b)
 		.map((frame) => ({
 			frame,
-			features: [
-				...new Set(spans.filter((s) => s.start <= frame && frame < s.end).map((s) => s.key)),
-			].sort(),
+			features: [...new Set(spans.filter((s) => s.start <= frame && frame < s.end).map((s) => s.key))].sort(),
 		}));
 }
 
@@ -148,8 +156,17 @@ export type PickedRange = { name: string; start: number; end: number; why: strin
  * how many of them it has — less `avoid`.
  */
 const RANGE_KINDS: { name: string; want: RegExp[]; avoid: RegExp[]; count?: true }[] = [
-	{ name: 'cuts-subtitles', want: [/^layer:video$/, /^layer:text$/], avoid: [/^layer:(?!video|text)/, /^transition:/, /ultra-key|damage|blur/] },
-	{ name: 'busy-adjustments', count: true, want: [/^layer:adjustment$/, /^transition:/], avoid: [/^layer:composition$/, /ultra-key|damage/] },
+	{
+		name: 'cuts-subtitles',
+		want: [/^layer:video$/, /^layer:text$/],
+		avoid: [/^layer:(?!video|text)/, /^transition:/, /ultra-key|damage|blur/],
+	},
+	{
+		name: 'busy-adjustments',
+		count: true,
+		want: [/^layer:adjustment$/, /^transition:/],
+		avoid: [/^layer:composition$/, /ultra-key|damage/],
+	},
 	{ name: 'composition-card', want: [/^layer:composition$/], avoid: [/ultra-key|damage/] },
 	{ name: 'stills', want: [/^layer:still$/, /@still$/], avoid: [/^layer:composition$/] },
 	{ name: 'ultra-key', want: [/ultra-key/], avoid: [/^layer:composition$/, /damage/] },
@@ -177,7 +194,9 @@ export function pickRanges(seq: DocSequence, frames: number): PickedRange[] {
 		const within = (list: Span[], a: number) => list.filter((s) => s.start >= a && s.end <= a + len).length;
 		let best = { start: 0, score: Number.NEGATIVE_INFINITY };
 		for (const start of new Set(starts)) {
-			const score = want.reduce((sum, w) => sum + (kind.count ? within(w, start) : covered(w, start)), 0) - 4 * covered(avoid, start);
+			const score =
+				want.reduce((sum, w) => sum + (kind.count ? within(w, start) : covered(w, start)), 0) -
+				4 * covered(avoid, start);
 			if (score > best.score + 1e-9) best = { start, score };
 		}
 		const end = best.start + len;
@@ -189,7 +208,10 @@ export function pickRanges(seq: DocSequence, frames: number): PickedRange[] {
 			name: kind.name,
 			start: best.start,
 			end,
-			why: [...counts].map(([k, n]) => `${n}× ${k}`).sort().join(', '),
+			why: [...counts]
+				.map(([k, n]) => `${n}× ${k}`)
+				.sort()
+				.join(', '),
 		});
 	}
 	return out;

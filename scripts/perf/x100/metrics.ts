@@ -3,7 +3,7 @@
 import { diffImages, type Rgba8 } from '../../../packages/testkit/src/index.ts';
 
 export type PictureMetrics = {
-	/** Mean SSIM of the Y, U and V planes at 4:4:4 (ffmpeg's `ssim`, as the parity tests measure it). */
+	/** Mean SSIM of the BT.709 Y, U and V planes at 4:4:4 (ffmpeg's `ssim`, as the parity tests measure it). */
 	ssim: number;
 	/** Lowest mean SSIM (luma) of a 64×64 tile, and the tile's top-left corner: a small wrong layer shows here first. */
 	worstTile: { ssim: number; x: number; y: number };
@@ -146,7 +146,12 @@ export type SoundMetrics = {
 const MAX_LAG = 2400;
 
 /** `ref` and `cand`: interleaved float samples with `channels` channels at one rate. */
-export function compareSound(ref: Float32Array, cand: Float32Array, channels: number, rate: number): SoundMetrics {
+export function compareSound(
+	ref: Float32Array,
+	cand: Float32Array,
+	channels: number,
+	rate: number,
+): SoundMetrics {
 	const mono = (x: Float32Array) => {
 		const n = Math.floor(x.length / channels);
 		const out = new Float32Array(n);

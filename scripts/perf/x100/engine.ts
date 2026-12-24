@@ -158,7 +158,8 @@ export function watchMachine(pid: number): { stop(): MachineUse } {
 			}
 		}
 		const inTree = (p: number): boolean => {
-			for (let q: number | undefined = p, i = 0; q && i < 64; q = parent.get(q), i++) if (q === pid) return true;
+			for (let q: number | undefined = p, i = 0; q && i < 64; q = parent.get(q), i++)
+				if (q === pid) return true;
 			return false;
 		};
 		let rss = 0;
@@ -223,4 +224,7 @@ export function watchMachine(pid: number): { stop(): MachineUse } {
 }
 
 /** Load averages (1, 5, 15 min). */
-export const loadNow = () => (existsSync('/proc/loadavg') ? readFileSync('/proc/loadavg', 'utf8').trim().split(' ').slice(0, 3).join(' ') : '');
+export const loadNow = () =>
+	existsSync('/proc/loadavg')
+		? readFileSync('/proc/loadavg', 'utf8').trim().split(' ').slice(0, 3).join(' ')
+		: '';

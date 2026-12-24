@@ -13,7 +13,6 @@ import { extname, join } from 'node:path';
 import { drawText } from '../../../apps/mcp/src/pixel-font.ts';
 import { downscale } from '../../../apps/mcp/src/still-sheet.ts';
 import {
-	decodePng,
 	diffImage,
 	encodePng,
 	ffmpegPath,
@@ -49,7 +48,16 @@ export function pictureFailures(m: PictureMetrics, profile: string): string[] {
 
 const SOUND = new Set(['.wav', '.flac', '.m4a', '.aac', '.opus']);
 
-type FrameSource = { frames: number[]; read(frames: number[]): AsyncGenerator<{ frame: number; img: Rgba8 }> };
+const ffmpeg = (): string => {
+	const ff = ffmpegPath();
+	if (!ff) throw new Error('ffmpeg is not installed');
+	return ff;
+};
+
+type FrameSource = {
+	frames: number[];
+	read(frames: number[]): AsyncGenerator<{ frame: number; img: Rgba8 }>;
+};
 
 function folder(dir: string): FrameSource {
 	const files = new Map<number, string>();
@@ -60,21 +68,38 @@ function folder(dir: string): FrameSource {
 	return {
 		frames: [...files.keys()].sort((a, b) => a - b),
 		async *read(frames) {
-			for (const frame of frames) yield { frame, img: flatten(decodePng(readFileSync(files.get(frame)!))) };
+			for (const frame of frames) yield { frame, img: await readPng(files.get(frame)!) };
 		},
 	};
 }
 
+/** A PNG's pixels over black. Decoded by ffmpeg: the repository's own decoder takes a second for a 1080p frame. */
+async function readPng(file: string): Promise<Rgba8> {
+	const png = readFileSync(file);
+	const [width, height] = [png.readUInt32BE(16), png.readUInt32BE(20)];
+	const child = spawn(ffmpeg(), ['-v', 'error', '-i', file, '-pix_fmt', 'rgba', '-f', 'rawvideo', '-'], {
+		stdio: ['ignore', 'pipe', 'inherit'],
+	});
+	const chunks: Buffer[] = [];
+	for await (const c of child.stdout) chunks.push(c as Buffer);
+	const img = rgba8(width, height, new Uint8Array(Buffer.concat(chunks)));
+	for (let i = 3; i < img.data.length; i += 4) if (img.data[i] !== 255) return flatten(img);
+	return img;
+}
+
 function video(file: string, start: number): FrameSource {
-	const ff = ffmpegPath();
-	if (!ff) throw new Error('ffmpeg is not installed');
+	const ff = ffmpeg();
 	const probe = spawnSync(
 		ff.replace(/ffmpeg([^/]*)$/, 'ffprobe$1'),
 		// biome-ignore format: one argument list
 		['-v', 'error', '-select_streams', 'v:0', '-count_packets', '-show_entries', 'stream=width,height,nb_read_packets', '-of', 'json', file],
 		{ encoding: 'utf8' },
 	);
-	const s = JSON.parse(probe.stdout).streams?.[0] as { width: number; height: number; nb_read_packets: string };
+	const s = JSON.parse(probe.stdout).streams?.[0] as {
+		width: number;
+		height: number;
+		nb_read_packets: string;
+	};
 	if (!s) throw new Error(`${file}: no picture`);
 	const count = Number(s.nb_read_packets);
 	return {
@@ -100,7 +125,10 @@ function video(file: string, start: number): FrameSource {
 					off += take;
 					if (filled === bytes) {
 						if (wanted.has(n)) {
-							yield { frame: n + start, img: rgba8(s.width, s.height, new Uint8Array(buf.buffer, buf.byteOffset, bytes)) };
+							yield {
+								frame: n + start,
+								img: rgba8(s.width, s.height, new Uint8Array(buf.buffer, buf.byteOffset, bytes)),
+							};
 							buf = Buffer.alloc(bytes);
 						}
 						filled = 0;
@@ -115,8 +143,8 @@ function video(file: string, start: number): FrameSource {
 const source = (path: string, start: number): FrameSource =>
 	statSync(path).isDirectory() ? folder(path) : video(path, start);
 
-/** Fits `img` to `width` × `height` (box filter; a smaller picture is centred on black). */
-function fit(img: Rgba8, width: number): Rgba8 {
+/** `img` at most `width` wide (box filter). */
+function shrink(img: Rgba8, width: number): Rgba8 {
 	return img.width <= width ? img : downscale(img, width);
 }
 function paste(to: Rgba8, img: Rgba8, x: number, y: number) {
@@ -126,7 +154,8 @@ function paste(to: Rgba8, img: Rgba8, x: number, y: number) {
 
 type Row = { frame: number; m: PictureMetrics; failures: string[] };
 /** Worst first: by how far the frame is past its limits, then by its worst tile. */
-const badness = (r: Row) => r.failures.length * 10 + r.m.over24 * 100 + (1 - r.m.ssim) * 20 + (1 - r.m.worstTile.ssim);
+const badness = (r: Row) =>
+	r.failures.length * 10 + r.m.over24 * 100 + (1 - r.m.ssim) * 20 + (1 - r.m.worstTile.ssim);
 
 export async function compareFrames(opts: {
 	ref: string;
@@ -143,7 +172,8 @@ export async function compareFrames(opts: {
 	const b = source(opts.cand, opts.candStart ?? 0);
 	const has = new Set(b.frames);
 	const common = a.frames.filter((f) => has.has(f)).filter((_, i) => i % (opts.every ?? 1) === 0);
-	const missing = statSync(opts.ref).isDirectory() && !opts.partial ? a.frames.filter((f) => !has.has(f)) : [];
+	const missing =
+		statSync(opts.ref).isDirectory() && !opts.partial ? a.frames.filter((f) => !has.has(f)) : [];
 	const rows: Row[] = [];
 	const kept: { row: Row; cells: Rgba8[] }[] = [];
 	const other = b.read(common);
@@ -157,7 +187,7 @@ export async function compareFrames(opts: {
 		const row = { frame, m, failures: pictureFailures(m, opts.profile) };
 		rows.push(row);
 		if (opts.sheet && m.max > 0) {
-			kept.push({ row, cells: [img, cand, diffImage(img, cand)].map((i) => fit(i, 640)) });
+			kept.push({ row, cells: [img, cand, diffImage(img, cand)].map((i) => shrink(i, 640)) });
 			kept.sort((x, y) => badness(y.row) - badness(x.row));
 			kept.length = Math.min(kept.length, opts.worst);
 		}
@@ -177,15 +207,26 @@ export async function compareFrames(opts: {
 		writeFileSync(opts.sheet, encodePng(sheet));
 	}
 	const failed = rows.filter((r) => r.failures.length);
-	return { pass: failed.length === 0 && missing.length === 0 && rows.length > 0, compared: rows.length, missing, rows };
+	return {
+		pass: failed.length === 0 && missing.length === 0 && rows.length > 0,
+		compared: rows.length,
+		missing,
+		rows,
+	};
 }
 
 function decodeSound(file: string): Float32Array {
-	const r = spawnSync(ffmpegPath()!, ['-v', 'error', '-i', file, '-map', '0:a:0', '-ac', '2', '-ar', '48000', '-f', 'f32le', '-'], {
-		maxBuffer: 4 * 1024 ** 3,
-	});
+	const r = spawnSync(
+		ffmpeg(),
+		['-v', 'error', '-i', file, '-map', '0:a:0', '-ac', '2', '-ar', '48000', '-f', 'f32le', '-'],
+		{
+			maxBuffer: 4 * 1024 ** 3,
+		},
+	);
 	if (r.status !== 0) throw new Error(`${file}: ${r.stderr}`);
-	return new Float32Array(r.stdout.buffer.slice(r.stdout.byteOffset, r.stdout.byteOffset + r.stdout.byteLength));
+	return new Float32Array(
+		r.stdout.buffer.slice(r.stdout.byteOffset, r.stdout.byteOffset + r.stdout.byteLength),
+	);
 }
 
 export function compareSoundFiles(ref: string, cand: string, profile: string) {
@@ -195,9 +236,11 @@ export function compareSoundFiles(ref: string, cand: string, profile: string) {
 	const lag = Math.max(0, ...m.lag.map((l) => Math.abs(l.samples)));
 	if (lag > SOUND_LIMITS.lag) failures.push(`off by ${m.lag.map((l) => l.samples).join(' / ')} samples`);
 	if (profile === 'delivered') {
-		if (!(m.residualDb < SOUND_LIMITS.deliveredResidualDb)) failures.push(`residual ${m.residualDb.toFixed(1)} dB`);
+		if (!(m.residualDb < SOUND_LIMITS.deliveredResidualDb))
+			failures.push(`residual ${m.residualDb.toFixed(1)} dB`);
 	} else {
-		if (m.samples.ref !== m.samples.cand) failures.push(`${m.samples.cand} samples, reference ${m.samples.ref}`);
+		if (m.samples.ref !== m.samples.cand)
+			failures.push(`${m.samples.cand} samples, reference ${m.samples.ref}`);
 		if (!(m.peakError < (profile === 'exact' ? 1e-9 : SOUND_LIMITS.peakError)))
 			failures.push(`peak error ${m.peakError.toExponential(2)}`);
 	}
@@ -219,13 +262,18 @@ export function compareSoundFiles(ref: string, cand: string, profile: string) {
 
 async function main() {
 	const [ref, cand] = [arg('ref'), arg('cand')];
-	if (!ref || !cand) throw new Error('Usage: compare.ts --ref <file|folder> --cand <file|folder> [--out <dir>]');
+	if (!ref || !cand)
+		throw new Error('Usage: compare.ts --ref <file|folder> --cand <file|folder> [--out <dir>]');
 	const profile = arg('profile') ?? 'parity';
 	if (!['parity', 'exact', 'delivered'].includes(profile)) throw new Error(`Unknown profile ${profile}`);
 	const out = arg('out');
 	if (out) mkdirSync(out, { recursive: true });
 	const save = (r: unknown) =>
-		out && writeFileSync(join(out, 'compare.json'), `${JSON.stringify(r, (_, v) => (v === Number.POSITIVE_INFINITY ? 'inf' : v === Number.NEGATIVE_INFINITY ? '-inf' : v), '\t')}\n`);
+		out &&
+		writeFileSync(
+			join(out, 'compare.json'),
+			`${JSON.stringify(r, (_, v) => (v === Number.POSITIVE_INFINITY ? 'inf' : v === Number.NEGATIVE_INFINITY ? '-inf' : v), '\t')}\n`,
+		);
 	if (SOUND.has(extname(ref).toLowerCase())) {
 		const r = compareSoundFiles(ref, cand, profile);
 		save(r);
@@ -253,8 +301,11 @@ async function main() {
 			`${failures.length ? 'FAIL' : 'ok  '} ${String(frame).padStart(6)}  SSIM ${m.ssim.toFixed(4)}  tile ${m.worstTile.ssim.toFixed(2)}  PSNR ${m.psnr.toFixed(1).padStart(5)}  max ${String(m.max).padStart(3)}  mean ${m.mean.toFixed(3)}  ≤3 ${m.within3.toFixed(4)}  >24 ${m.over24.toFixed(5)}${failures.length ? `  ${failures.join('; ')}` : ''}`,
 		);
 	const failed = r.rows.filter((x) => x.failures.length).length;
-	if (r.missing.length) console.log(`${r.missing.length} reference frames are missing: ${r.missing.slice(0, 20).join(', ')}`);
-	console.log(`${r.pass ? 'PASS' : 'FAIL'} ${r.compared - failed} of ${r.compared} frames within the ${profile} limits`);
+	if (r.missing.length)
+		console.log(`${r.missing.length} reference frames are missing: ${r.missing.slice(0, 20).join(', ')}`);
+	console.log(
+		`${r.pass ? 'PASS' : 'FAIL'} ${r.compared - failed} of ${r.compared} frames within the ${profile} limits`,
+	);
 	return r.pass;
 }
 
