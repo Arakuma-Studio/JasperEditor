@@ -7,22 +7,24 @@
 // (anchor point grouping, fill & stroke order, inter-character blending); Path Options on a mask path.
 // The same component draws the Program preview and every export (layer bake in headless Chrome), so both match.
 import {
-	buildPresetAnimators,
 	charTransforms,
 	clipLayerId,
+	cssMatrix2d,
 	cssMatrix3d,
 	evaluate,
-	FLICKS_PER_SECOND,
+	FAUX_ITALIC_SLANT,
+	fauxBoldWidth,
+	glyphSize,
 	invertMatrix,
 	isVerticalText,
 	type Keyframe,
 	type LaidGlyph,
+	legacyAnimators,
 	type Mask,
 	maskPathInPixels,
 	PathMeasure,
 	type PlacedGlyph,
 	placeGlyphs,
-	presetForLegacy,
 	type RenderTextAnimation,
 	type ResolvedTextShadow,
 	type RGBA,
@@ -53,7 +55,7 @@ import {
 	TileFilter,
 } from './paint.tsx';
 import { type ReportSpans, typesetSpans, useReportSpans } from './spans.ts';
-import { charFlowCss, FAUX_ITALIC_SLANT, fauxBoldWidth, glyphSize, variationSettings } from './typography.ts';
+import { charFlowCss, variationSettings } from './typography.ts';
 
 type Fonts = LayerProps['fonts'];
 
@@ -88,45 +90,6 @@ function drawnText(glyphs: TypesetLayout['glyphs'], i: number, text: string): st
 	const joins = (g: (typeof glyphs)[number] | undefined) =>
 		!!g && !g.isSpace && g.lineIndex === glyphs[i]!.lineIndex && JOINING.test(g.text);
 	return `${joins(prev) ? '\u200d' : ''}${text}${joins(next) ? '\u200d' : ''}`;
-}
-
-/**
- * Legacy In/Out text animations on a typeset clip are drawn in their animator form (the same conversion as the
- * `textAnimator.convertLegacy` command), windows anchored like the presets (In at the clip start, Out at its end).
- */
-export function legacyAnimators(
-	clip: { clipId: string; duration: number; sourceIn: number; speed: { rate: number; reverse: boolean } },
-	animation: RenderTextAnimation | undefined,
-	fps: number,
-): TextAnimatorGroup[] {
-	if (!animation) return [];
-	const out: TextAnimatorGroup[] = [];
-	let n = 0;
-	const F = FLICKS_PER_SECOND / fps;
-	for (const side of ['in', 'out'] as const) {
-		const a = animation[side];
-		if (!a || a.frames < 1) continue;
-		const preset = presetForLegacy(a.preset, side);
-		if (!preset) continue;
-		const startFrame = side === 'in' ? 0 : clip.duration - 1 - a.frames;
-		const time = (f: number) =>
-			clip.sourceIn + (clip.speed.reverse ? clip.duration - 1 - f : f) * F * clip.speed.rate;
-		const groups = buildPresetAnimators(preset, {
-			newId: (p) => `${p}_legacy_${n++}`,
-			start: time(startFrame),
-			flicksPerSecond:
-				(((clip.speed.reverse ? -1 : 1) * (FLICKS_PER_SECOND * (a.frames / fps))) / preset.duration) *
-				clip.speed.rate,
-			snap: (t) => Math.round(t),
-			threeD: false,
-		});
-		const unit = a.params.unit;
-		const based =
-			unit === 'char' ? 'characters' : unit === 'word' ? 'words' : unit === 'line' ? 'lines' : undefined;
-		if (based) for (const g of groups) for (const s of g.selectors) s.basedOn = based;
-		out.push(...groups);
-	}
-	return out;
 }
 
 /** The typeset drawing of a text layer at one frame. */
@@ -487,7 +450,8 @@ export function TypesetText({
 						left: 0,
 						top: 0,
 						transformOrigin: '0 0',
-						transform: cssMatrix3d(g.m),
+						// A 3D matrix makes Chrome resample every character: slightly soft and up to half a pixel off.
+						transform: threeD ? cssMatrix3d(g.m) : cssMatrix2d(g.m),
 						...(threeD ? { backfaceVisibility: 'visible' } : {}),
 					}}
 				>

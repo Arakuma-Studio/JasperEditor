@@ -30,6 +30,7 @@ import {
 	appearanceWantsTextSpans,
 	type FxTextSpans,
 	isVerticalText,
+	needsTypeset,
 	sourceTextAt,
 	type TextStyle,
 	TITLE_LOOK_EFFECT_ID,
@@ -67,7 +68,6 @@ import {
 	useReportSpans,
 } from './text/spans.ts';
 import { fontFamilyFor, type TypesetSourceProps, TypesetText } from './text/TypesetText.tsx';
-import { needsTypeset } from './text/typography.ts';
 
 type TextSource = Extract<LayerProps['clip']['source'], { text: unknown }>;
 type Fonts = LayerProps['fonts'];

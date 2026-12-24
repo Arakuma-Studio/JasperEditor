@@ -19,6 +19,7 @@
     "format": "biome format --write .",
     "build": "pnpm -r --if-present build",
     "mg:build": "node scripts/mg-build.mjs",
+    "raster:build": "node scripts/raster-build.mjs",
     "fixtures": "node scripts/make-fixtures.mjs",
     "ffmpeg:lgpl": "node scripts/ffmpeg/fetch-or-build-lgpl.mjs",
     "ffmpeg:check": "node scripts/ffmpeg/check-lgpl.mjs",
