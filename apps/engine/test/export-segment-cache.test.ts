@@ -25,6 +25,7 @@ beforeAll(async () => {
 afterAll(closeApps);
 afterEach(() => {
 	delete process.env.JASPER_EXPORT_SEGMENT_CACHE;
+	delete process.env.JASPER_EXPORT_SEGMENT_SLOTS;
 });
 
 /** Six clips of 25 frames on V1, a solid moving across all of them on V2, a tone; at 29.97 fps. */
@@ -60,13 +61,17 @@ async function doc() {
 	return { d, clip: (i: number) => r.refs[`$c${i}`]! };
 }
 
-async function run(d: DocBuilder, cache: string, codec: 'h264' | 'prores' = 'h264') {
+/**
+ * Exports `d`. `failFrom`: composites fail from that one on; the export then reports how many failed instead of a file.
+ */
+async function exportOf(d: DocBuilder, cache: string, codec: 'h264' | 'prores', failFrom = Infinity) {
 	process.env.JASPER_EXPORT_SEGMENT_CACHE = cache;
 	const core = coreServices(app);
 	const encoded: string[] = [];
 	const ffmpeg = core.ffmpeg.run;
 	core.ffmpeg.run = (args, options) => {
 		if (/\/picture\.(mp4|mov)$/.test(args.at(-1) ?? '')) encoded.push(args.at(-1)!);
+		if (encoded.length >= failFrom) return Promise.reject(new Error('the encoder broke'));
 		return ffmpeg.call(core.ffmpeg, args, options);
 	};
 	onTestFinished(() => {
@@ -98,6 +103,11 @@ async function run(d: DocBuilder, cache: string, codec: 'h264' | 'prores' = 'h26
 	expect(r.statusCode, r.body).toBe(202);
 	const done = await core.queue.wait(r.json().id as string);
 	core.ffmpeg.run = ffmpeg;
+	return { done, encoded, core };
+}
+
+async function run(d: DocBuilder, cache: string, codec: 'h264' | 'prores' = 'h264') {
+	const { done, encoded, core } = await exportOf(d, cache, codec);
 	expect(done.error, JSON.stringify(done.error)).toBeUndefined();
 	return {
 		encoded: encoded.length,
@@ -172,6 +182,18 @@ describe('export segment cache', { timeout: 600_000 }, () => {
 		for (const [i, t] of times.entries()) expect(t).toBeCloseTo((i * 1001) / 30000, 5);
 		expect(packets[0]!.flags).toContain('K');
 		expect(packets.filter((p) => p.flags.includes('K')).length).toBeGreaterThanOrEqual(encoded);
+	});
+
+	it('a failed export keeps the chunks it finished', async () => {
+		const { d } = await doc();
+		// (a sequence of its own: nothing of it is cached yet)
+		d.tx([{ type: 'clip.addSolid', at: 0, duration: 150, track: 'V3', color: [0.1, 0.2, 0.9, 0.5] }]);
+		process.env.JASPER_EXPORT_SEGMENT_SLOTS = '8'; // one chunk at a time
+		const { done } = await exportOf(d, '0.5-2', 'h264', 3);
+		expect(done.state).toBe('failed');
+		const next = await run(d, '0.5-2');
+		expect(next.result.reusedFrames).toBeGreaterThan(0);
+		expect(next.result.frames).toBe(150);
 	});
 
 	it('ProRes: the joined chunks decode to the frames of an export rendered whole', async () => {

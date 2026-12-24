@@ -43,5 +43,5 @@ The job result says `reusedFrames`; the job log says how many chunks were copied
 ## Tests
 
 `apps/engine/test/segment-cache.test.ts` (cuts as properties, keys, damaged files), `export-segment-cache.test.ts` (real
-exports: nothing encoded for an unchanged project, only the edited chunks after an edit, SSIM against a whole render at
+exports: nothing encoded for an unchanged project, only the edited chunks after an edit, a failed export's chunks reused, SSIM against a whole render at
 every frame, times at 29.97 fps, ProRes frames identical to a whole render), `cache.test.ts` (size limit).
