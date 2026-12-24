@@ -1,8 +1,9 @@
+import { packedMasks } from '@jasper/frame-program';
 import { boxToCanvas, packMasks, prepareMasks, type ResolvedMask, rasterizeMaskPack } from '@jasper/project';
 import { Internals } from 'remotion';
 import { cssFilter } from '../../src/color/effects.ts';
 import { fxHost } from '../../src/fx/host.ts';
-import { fxMaskApply, fxMasked, packedMasks, runMaskPass } from '../../src/fx/mask.ts';
+import { fxMaskApply, fxMasked, runMaskPass } from '../../src/fx/mask.ts';
 
 type Job = {
 	masks: ResolvedMask[];

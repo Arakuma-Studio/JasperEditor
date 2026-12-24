@@ -241,7 +241,8 @@ export type FrameRecord = {
 	sources: SourceUse[];
 	passes: PassRecord[];
 	/**
-	 * The finished picture: always opaque, `width` × `height` of the header. `EMPTY` = opaque black. May be a source ref when one opaque source fills the frame unchanged.
+	 * The finished picture, `width` × `height` of the header. Executors ignore its alpha: premultiplied, it is the picture
+	 * over black. `EMPTY` = black. May be a source ref when one opaque source fills the frame unchanged.
 	 */
 	output: ResourceRef;
 	unsupported: Refusal[];
