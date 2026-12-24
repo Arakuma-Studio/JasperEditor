@@ -651,6 +651,7 @@ All JSON bodies validated with zod; errors `{code, message, detail?, retryable}`
 | `GET /api/browse/roots`, `/api/browse/list?path=&all=`, `/api/browse/info?path=`, `/api/browse/thumbnail?path=&width=`, `/api/browse/file?path=` | Media Browser: places, a folder's sub-folders and importable files, the ffprobe summary, a JPEG thumbnail and the bytes (Range) of a video / audio / picture file on the engine host; local mode only, path rules of D-47 | polish |
 | `GET /media/:key`, `/media/:key/proxy/:tier`, `/media/:key/poster.jpg`, `/media/:key/sprite.json`, `/media/:key/sprite/:n.jpg`, `/media/:key/peaks.json`, `/media/:key/peaks/:stream.bin`, `/media/:key/playback-audio.json`, `/media/:key/playback-audio/:stream.wav` | Range, ETag, immutable caching for derivatives (S04:MS-002) | 2F |
 | `GET /api/jobs?active=1&projectId=`, `GET /api/jobs/:id`, `POST /api/jobs/:id/cancel`, `POST /api/jobs/:id/retry` | `EngineJob` (S04 §17.1) | 2F |
+| `PUT /api/documents` | envelope → `{ref}`; exports, plans, stills and still sheets accept `{ref, revision}` (docs/wp-notes/render-documents.md) | 2F |
 | `POST /api/exports/plan` | `{envelope, sequenceId, settings: ExportSettings}` → `RenderPlan` (S04:RP-010) | 2F |
 | `POST /api/exports` | `{envelope, sequenceId, settings, planId?}` → `EngineJob` | 2F |
 | `GET /renders/:jobId/output` | download (Range) | 2F |
