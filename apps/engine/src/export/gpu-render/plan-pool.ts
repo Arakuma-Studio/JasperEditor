@@ -1,4 +1,4 @@
-// Planning threads: started on first use, ended after a while without work. A thread that dies fails its pieces, never
+// Planning threads: one is kept ready, the others start when they are needed and end after a while without work. A thread that dies fails its pieces, never
 // the engine; where none can start (vitest, `JASPER_GPU_PLAN_WORKER=off`) pieces are planned in this thread.
 import type { Worker } from 'node:worker_threads';
 import { JobError } from '../../jobs/types.ts';
@@ -25,6 +25,11 @@ export class PlanPool {
 			new URL('./gpu-plan-worker.mjs', import.meta.url),
 			new URL('./plan-worker.ts', import.meta.url),
 		);
+	}
+
+	/** Starts the first thread: loading the planner takes longer than planning a still. */
+	warm(): void {
+		if (this.module && !this.threads.length) this.start(this.module);
 	}
 
 	plan(req: PlanRequest): Promise<PlanResult> {
@@ -70,7 +75,7 @@ export class PlanPool {
 			if (m.error === undefined) w?.resolve(m.result as PlanResult);
 			else w?.reject(new JobError('GPU_PLAN_FAILED', m.error.split('\n')[0]!, false, { stack: m.error }));
 			if (t.open.size) return;
-			t.idle = setTimeout(() => this.end(t, 'it was idle'), IDLE_MS);
+			t.idle = setTimeout(() => this.threads.length > 1 && this.end(t, 'it was idle'), IDLE_MS);
 			t.idle.unref();
 		});
 		worker.on('error', (e) => this.end(t, e.message));

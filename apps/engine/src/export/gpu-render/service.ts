@@ -79,7 +79,8 @@ export class GpuRenderService {
 	state(): Promise<GpuState> {
 		this.probe ??= this.ask().then((s) => {
 			this.last = s;
-			if (!s.ready) this.o.log?.(`not used: ${s.reason}`);
+			if (s.ready) this.plans.warm();
+			else this.o.log?.(`not used: ${s.reason}`);
 			return s;
 		});
 		return this.probe;
@@ -176,8 +177,10 @@ export class GpuRenderService {
 			for (let run = queue.shift(); run && !stopped; run = queue.shift()) {
 				const waiting = new Map(run.map((p) => [p.start, p]));
 				const files: Promise<void>[] = [];
+				const since = Date.now();
 				try {
 					const plan = await this.plan(planned, run, scale);
+					const planMs = Date.now() - since;
 					const next = run[plan.pieces];
 					if (next) {
 						refused.push({ ...next, refusals: plan.refused });
@@ -189,7 +192,7 @@ export class GpuRenderService {
 					const first = mine[0]!.start;
 					const folder = join(dir, `run-${plan.job}`);
 					await mkdir(folder, { recursive: true });
-					await this.run(
+					const seconds = await this.run(
 						plan,
 						planned,
 						{
@@ -210,6 +213,9 @@ export class GpuRenderService {
 							},
 						},
 						ctx.signal,
+					);
+					ctx.log(
+						`gpu: frames ${first}-${mine.at(-1)!.end}: planned in ${planMs} ms, drawn in ${Math.round(seconds * 1000)} ms, ${Date.now() - since} ms in all`,
 					);
 					drawn.set(first, mine.at(-1)!.end - first);
 					progress();
@@ -364,16 +370,17 @@ export class GpuRenderService {
 		return plan.pieces === n ? { ...plan, refused: bad[n]! } : plan;
 	}
 
+	/** Seconds the renderer took. */
 	private async run(
 		plan: PlanResult & { job: number },
 		planned: Drawing,
 		setup: Record<string, unknown>,
 		events: Parameters<RenderProcess['run']>[3],
 		signal: AbortSignal,
-	): Promise<void> {
+	): Promise<number> {
 		const stored = await this.capture(plan, planned, signal);
 		const raster = resolveRasterBinary({ env: this.o.env });
-		await this.process!.run(
+		const report = await this.process!.run(
 			plan.job,
 			{
 				...setup,
@@ -386,6 +393,7 @@ export class GpuRenderService {
 			events,
 			signal,
 		);
+		return report.seconds;
 	}
 
 	/** The web pages a plan shows, captured: messages that tell where their pictures are. */
