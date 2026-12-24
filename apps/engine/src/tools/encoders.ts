@@ -845,7 +845,9 @@ export function audioEncodeArgs(audioEncoder: string, kbps: number, channels = 2
 		];
 	if (audioEncoder === 'pcm_s16le' || audioEncoder === 'pcm_s24le' || audioEncoder === 'pcm_f32le')
 		return ['-c:a', audioEncoder];
-	return ['-c:a', 'aac', '-b:a', `${kbps}k`];
+	// No synthesised noise (PNS): every decoder makes up its own, other in each decode, so neither the true peak nor the
+	// sound of the file would be what was measured. Without it the same bits hold the treble better.
+	return ['-c:a', 'aac', '-b:a', `${kbps}k`, '-aac_pns', '0'];
 }
 
 const hwCache = new Map<string, Promise<HwTestResult[]>>();

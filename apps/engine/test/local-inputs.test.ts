@@ -280,6 +280,16 @@ const NOT_FFMPEG: Record<string, string> = {
 	'processing/remote.ts': 'ssh / scp / rsync (the remote side runs jasper-proc, which guards its ffmpeg)',
 	'processing/proc/dejudder/pool.ts': 'worker threads',
 	'routes/gaps.ts': 'the OS file opener',
+	'audio/native/session.ts':
+		'jasper-audio (its ffmpeg arguments come restricted from forTool, native/job.ts and mix.ts)',
+	'tracking/native.ts':
+		'jasper-track (its ffmpeg arguments come restricted from rawCommand, tracking/service.ts)',
+	'export/gpu-render/process.ts': 'jasper-render (ff.rs restricts its ffmpeg)',
+	'raster/process.ts': 'jasper-raster',
+	'tools/gpu-memory.ts': 'nvidia-smi',
+	'web-capture/cdp.ts': 'the capture browser',
+	'web-capture/service.ts': 'the capture browser, for its version',
+	'web-capture/shell-download.ts': 'the capture browser, for its version',
 };
 
 /** Files that start ffmpeg / ffprobe themselves. */

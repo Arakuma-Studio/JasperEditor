@@ -195,7 +195,6 @@ describe('media runtime sync (S01:LIFE-050)', () => {
 							status: 'processing',
 							// zod 4 records keyed by an enum are exhaustive: the engine reports every kind.
 							derivatives: {
-								keyframes: { state: 'ready', progress: 1 },
 								poster: { state: 'queued', progress: 0 },
 								sprite: { state: 'queued', progress: 0 },
 								peaks: { state: 'running', progress: 0.5 },
