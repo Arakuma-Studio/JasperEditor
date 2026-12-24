@@ -50,7 +50,7 @@ function run(cmd, args) {
 
 function main() {
 	// Without cargo these say so and go on: the engine takes its other paths. Up to date, they take a moment.
-	run('node', ['scripts/native-build.mjs', 'raster', 'render']);
+	run('node', ['scripts/native-build.mjs', 'all']);
 	for (const b of BUILDS)
 		if (stale(b.out, b.from)) {
 			console.log(`[start] building ${b.of} (${b.script})`);
