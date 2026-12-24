@@ -29,8 +29,21 @@ refused stretches ◀───────────────────�
   scrubbing copy's, then by a finished older frame; after 45 late ones playback goes on with copies until it stops.
 - **Moving playhead**: the copy, or a decoded picture within 1.5 s.
 - **Standing**: the copy at once, then the exact picture of the original. `shown.exact` says which one is on screen.
-- **An edit or a drag**: a new snapshot is prepared again; decoded frames, textures and compiled programs stay. A range
-  plans one frame when it is asked for, so nothing else is planned again.
+- **An edit**: a new snapshot is prepared again; decoded frames, textures and compiled programs stay. A range plans one
+  frame when it is asked for, so nothing else is planned again.
+- **A drag**: `use-gesture-pictures.ts` builds the snapshot of the playhead's frame alone from the session's transient
+  document, once per screen refresh, and `engine.setGesture` draws it as a range of its own. The Program monitor keeps the
+  committed document meanwhile and only the transform handles follow. A gesture the engine cannot draw is reported
+  (`gesture-refused`) and goes through the monitor's document as before.
+- **The engine does not answer** (it restarts): requests of pictures and media are repeated until it does (`patient` in
+  `shelf.ts`). What it answers with an error is a refusal.
+
+A result drawn from stand-ins is never reused for a later frame (`RangeState.loose`): the paused frame would stay soft.
+
+The Program monitor's engine starts with the route (`preview-engine/spare.ts`), while the project is still read.
+
+Asking the native renderer for the paused frame (`POST /api/stills`) was tried and not adopted: 0.3 to 1.8 s a frame on a
+loaded machine (7.6 s the first), slower than the exact picture the worker makes itself.
 
 ## Scrubbing copies
 
