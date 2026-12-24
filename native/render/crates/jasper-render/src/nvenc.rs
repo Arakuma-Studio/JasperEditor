@@ -125,6 +125,8 @@ struct Session {
     shared: Mutex<Shared>,
     wake: Condvar,
     stream: Stream,
+    /// The driver is given this address, not the value.
+    raw_stream: Box<CUstream>,
 }
 // SAFETY: NVENC allows one thread to submit and another to lock bitstreams; the raw pointers are only used so.
 unsafe impl Send for Session {}
@@ -151,6 +153,8 @@ pub const SMALLEST: (u32, u32) = (160, 64);
 /// first number, and as many as fit the bytes up to the second).
 const INPUTS: (usize, usize) = (24, 64);
 const INPUT_BYTES: usize = 256 << 20;
+/// With less than a batch of the renderer it would wait for itself.
+const FEWEST_INPUTS: usize = 16;
 
 fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -236,6 +240,8 @@ impl Encoder {
         if width < SMALLEST.0 || height < SMALLEST.1 || width > 8192 || height > 8192 || width % 2 != 0 || height % 2 != 0 || fps.0 == 0 || fps.1 == 0 {
             return Err(Error::new("E_JOB_INVALID", format!("cannot encode {width}x{height}")));
         }
+        nv.cuda.bind()?;
+        let stream = nv.cuda.stream()?;
         let enc = nv.session()?;
         // From here the session is destroyed by Session::drop.
         let mut s = Session {
@@ -246,7 +252,8 @@ impl Encoder {
             held: 0,
             shared: Mutex::new(Shared { free_in: vec![], free_out: VecDeque::new(), pending: VecDeque::new(), ready: VecDeque::new(), done: false, error: None }),
             wake: Condvar::new(),
-            stream: nv.cuda.stream()?,
+            stream,
+            raw_stream: Box::new(null_mut()),
         };
         let guid = if codec == Codec::H264 { H264_GUID } else { HEVC_GUID };
         let preset = PRESETS[set.preset as usize - 1];
@@ -344,8 +351,8 @@ impl Encoder {
         init.encodeConfig = cfg;
         init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
         nv!(nv, enc, nvEncInitializeEncoder(&mut *init))?;
-        let mut raw = s.stream.raw;
-        let p: NV_ENC_CUSTREAM_PTR = (&raw mut raw).cast();
+        *s.raw_stream = s.stream.raw;
+        let p: NV_ENC_CUSTREAM_PTR = (&raw mut *s.raw_stream).cast();
         nv!(nv, enc, nvEncSetIOCudaStreams(p, p))?;
 
         // The engine keeps the look-ahead and the B-frame group before it gives the first packet back.
@@ -353,7 +360,12 @@ impl Encoder {
         s.held = held;
         let inputs = (INPUT_BYTES / (width as usize * height as usize * 3 / 2)).clamp(INPUTS.0, INPUTS.1);
         for i in 0..inputs + held {
-            let buffer = nv.cuda.alloc_pitch(width as usize, height as usize * 3 / 2)?;
+            let buffer = match nv.cuda.alloc_pitch(width as usize, height as usize * 3 / 2) {
+                Ok(b) => b,
+                // Fewer than wished for: enough for a batch of the renderer and what the engine holds back.
+                Err(e) if e.code == "E_GPU_MEMORY" && i >= FEWEST_INPUTS + held => break,
+                Err(e) => return Err(e),
+            };
             let mut r = NV_ENC_REGISTER_RESOURCE { version: ver(4), resourceType: NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR, width, height, pitch: buffer.pitch as u32, resourceToRegister: buffer.ptr as *mut c_void, bufferFormat: NV_ENC_BUFFER_FORMAT_NV12, bufferUsage: NV_ENC_INPUT_IMAGE, ..Default::default() };
             nv!(nv, enc, nvEncRegisterResource(&mut r))?;
             s.inputs.push(Mutex::new(Input { buffer, registered: r.registeredResource, mapped: null_mut(), ts: 0 }));

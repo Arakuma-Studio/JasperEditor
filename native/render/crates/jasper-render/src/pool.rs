@@ -4,7 +4,7 @@
 //!
 //! No deadlock: each lane has its own stock of frame buffers, runs are finished in the order of their first need, and
 //! before the feeder blocks it tells the lanes (`kick`) to give out what they hold back for reordering.
-use crate::cuda::{Buffer, Cuda, HostBuffer, Stream, dev_to_dev};
+use crate::cuda::{Buffer, Cuda, HostBuffer, Stream, dev_to_dev, dev_to_host};
 use crate::demux::Video;
 use crate::error::{Error, Result};
 use crate::ff;
@@ -125,7 +125,21 @@ impl Stock {
             s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
         }
         drop(s);
-        make()
+        match make() {
+            Ok(d) => {
+                let (n, real) = d.bytes();
+                if real != host {
+                    held.fetch_sub(bytes, SeqCst);
+                    self.held[usize::from(real)].fetch_add(n, SeqCst);
+                }
+                Ok(d)
+            }
+            Err(e) => {
+                lock(&self.state).made -= 1;
+                held.fetch_sub(bytes, SeqCst);
+                Err(e)
+            }
+        }
     }
 }
 
@@ -317,6 +331,10 @@ impl Pool {
     pub fn new(cuda: Option<(Arc<Cuda>, Arc<Nvdec>)>, cfg: Config) -> Self {
         let shared = Shared { cuda, gpu: Queue::default(), cpu: Queue::default(), over: Arc::default(), held: Arc::default(), open: Mutex::new(0), closed: Condvar::new(), cfg, decoded: AtomicU64::new(0), wanted: AtomicU64::new(0), runs: AtomicU64::new(0) };
         Self { shared: Arc::new(shared), media: vec![], active: vec![], lanes: vec![], made: (0, 0), cancel: Arc::default() }
+    }
+
+    pub fn decoder(&self) -> Option<(Arc<Cuda>, Arc<Nvdec>)> {
+        self.shared.cuda.clone()
     }
 
     /// Starts another job: its files are added anew, the decoders stay. `cancel` stops it at any time.
@@ -511,12 +529,19 @@ impl Sink for LaneSink {
     fn picture(&mut self, p: &Picture, stream: &Stream) -> Result<()> {
         let layout = if p.deep { Layout::P016 } else { Layout::Nv12 };
         let (width, rows) = (p.width as usize * if p.deep { 2 } else { 1 }, p.height as usize * 3 / 2);
-        let data = self.stock.take((p.width, p.height, layout), (width * rows) as u64, false, &self.cancel, || self.cuda.alloc_pitch(width, rows).map(Data::Device))?;
-        if let Data::Device(b) = &data {
-            self.cuda.copy(&dev_to_dev(p.ptr, p.pitch, b.ptr, b.pitch, width, rows), Some(stream))?;
-            // The renderer reads the buffer from another stream.
-            stream.sync()?;
-        }
+        let mut data = self.stock.take((p.width, p.height, layout), (width * rows) as u64, false, &self.cancel, || match self.cuda.alloc_pitch(width, rows) {
+            // The card is full: this frame waits in main memory.
+            Err(e) if e.code == "E_GPU_MEMORY" => self.cuda.alloc_host(width * rows).map(Data::Pinned),
+            r => r.map(Data::Device),
+        })?;
+        let copy = match &mut data {
+            Data::Device(b) => dev_to_dev(p.ptr, p.pitch, b.ptr, b.pitch, width, rows),
+            Data::Pinned(b) => dev_to_host(p.ptr, p.pitch, b, width, rows),
+            Data::Host(b) => dev_to_host(p.ptr, p.pitch, b, width, rows),
+        };
+        self.cuda.copy(&copy, Some(stream))?;
+        // The renderer reads the buffer from another stream.
+        stream.sync()?;
         let f = Frame { width: p.width, height: p.height, layout, data: Some(data), stock: self.stock.clone() };
         if let Some(n) = self.expected.pop_front() {
             n.1.put(Ok(Arc::new(f)));
@@ -559,7 +584,9 @@ fn lane(s: &Arc<Shared>, gpu: bool, stock: &Arc<Stock>) {
         q.backlog.fetch_sub(run.left.swap(0, SeqCst), SeqCst);
         if let Err(e) = r {
             let held: Vec<Need> = decoder.take().map(|mut d| d.1.sink().expected.drain(..).collect()).unwrap_or_default();
-            if gpu && e.code == "E_MEDIA_UNSUPPORTED" {
+            // No room for a decoder is no reason to stop either: the software one gives the same bits.
+            let full = e.code == "E_GPU_MEMORY" && matches!(&run.media, Media::Video(v) if matches!(v.codec, crate::demux::Codec::H264 | crate::demux::Codec::Hevc));
+            if gpu && (e.code == "E_MEDIA_UNSUPPORTED" || full) {
                 // The software decoder takes over; the frames promised so far come from it.
                 lock(&s.cpu.runs).push_back((run, held));
                 s.cpu.wake.notify_one();

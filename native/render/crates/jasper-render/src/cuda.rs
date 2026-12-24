@@ -48,7 +48,7 @@ impl Cuda {
         // SAFETY: plain calls with valid out pointers.
         unsafe {
             let ok = |r: c_int, what: &str| {
-                if r == 0 { Ok(()) } else { Err(Error::new("E_NO_NVIDIA", format!("{what} failed")).detail(format!("CUDA error {r}"))) }
+                if r == 0 { Ok(()) } else { Err(Error::new(if r == 2 { "E_GPU_MEMORY" } else { "E_NO_NVIDIA" }, format!("{what} failed")).detail(format!("CUDA error {r}"))) }
             };
             ok((lib.init)(0), "cuInit")?;
             let mut dev = 0;
@@ -157,6 +157,10 @@ impl Cuda {
                 arrays.push(a);
             }
             let out = out.and_then(|()| f(&arrays));
+            if out.is_err() {
+                // Copies already queued still read what the caller is about to give up.
+                let _ = stream.sync();
+            }
             self.check((self.lib.gfx_unmap)(n, raw.as_mut_ptr(), stream.raw), "cuGraphicsUnmapResources")?;
             out
         }
@@ -272,7 +276,7 @@ pub fn host_to_array(src: &[u8], dst: CUarray, width: usize, rows: usize) -> CUD
 pub fn array_to_dev(src: CUarray, dst: CUdeviceptr, dst_pitch: usize, width: usize, rows: usize) -> CUDA_MEMCPY2D {
     CUDA_MEMCPY2D { srcMemoryType: ARRAY, srcArray: src, dstMemoryType: DEVICE, dstDevice: dst, dstPitch: dst_pitch, WidthInBytes: width, Height: rows, ..Default::default() }
 }
-/// Device buffer to main memory (tests and checksums only).
+/// Device buffer to main memory with tight rows (checks, and frames for which the GPU has no room).
 pub fn dev_to_host(src: CUdeviceptr, src_pitch: usize, dst: &mut [u8], width: usize, rows: usize) -> CUDA_MEMCPY2D {
     assert!(dst.len() >= width * rows);
     CUDA_MEMCPY2D { srcMemoryType: DEVICE, srcDevice: src, srcPitch: src_pitch, dstMemoryType: 1, dstHost: dst.as_mut_ptr().cast(), dstPitch: width, WidthInBytes: width, Height: rows, ..Default::default() }

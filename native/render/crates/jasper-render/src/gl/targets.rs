@@ -94,8 +94,9 @@ impl Target {
                 }
             }
         }
-        cx.check("texture")?;
-        Ok(Self { tex, fbo, width, height, format, mipmaps, samples: 0, fresh_mips: false })
+        let t = Self { tex, fbo, width, height, format, mipmaps, samples: 0, fresh_mips: false };
+        cx.check("texture").inspect_err(|_| t.delete(gl))?;
+        Ok(t)
     }
 
     /// A buffer to draw into with up to `samples` samples per pixel, never read as a texture.
@@ -110,8 +111,9 @@ impl Target {
             (gl.BindRenderbuffer)(RENDERBUFFER, name);
             (gl.RenderbufferStorageMultisample)(RENDERBUFFER, if samples > 1 { samples as i32 } else { 0 }, format.internal(), width as i32, height as i32);
         }
-        cx.check("buffer")?;
-        Ok(Self { tex: name, fbo: 0, width, height, format, mipmaps: false, samples: samples.max(1), fresh_mips: false })
+        let t = Self { tex: name, fbo: 0, width, height, format, mipmaps: false, samples: samples.max(1), fresh_mips: false };
+        cx.check("buffer").inspect_err(|_| t.delete(gl))?;
+        Ok(t)
     }
 
     pub fn delete(self, gl: &Gl) {
@@ -164,9 +166,26 @@ impl Targets {
         if self.used + need > self.limit {
             return Err(Error::new("E_GPU_MEMORY", "a frame needs more texture memory than allowed"));
         }
-        let t = if samples > 0 { Target::buffer(cx, width, height, format, samples)? } else { Target::new(cx, width, height, format, mipmaps)? };
+        let make = || if samples > 0 { Target::buffer(cx, width, height, format, samples) } else { Target::new(cx, width, height, format, mipmaps) };
+        let t = match make() {
+            Err(e) if e.code == "E_GPU_MEMORY" && !self.free.is_empty() => {
+                self.clear(cx);
+                make()?
+            }
+            r => r?,
+        };
         self.used += t.bytes();
         Ok(t)
+    }
+
+    /// Gives the memory of every free texture back to the driver.
+    pub fn clear(&mut self, cx: &Context) {
+        for t in std::mem::take(&mut self.free) {
+            self.used -= t.bytes();
+            t.delete(&cx.gl);
+        }
+        // SAFETY: no arguments; the memory is free once the commands that used it have ended.
+        unsafe { (cx.gl.Finish)() };
     }
 
     pub fn give(&mut self, t: Target) {
