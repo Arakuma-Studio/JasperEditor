@@ -1,5 +1,6 @@
 // In and Out animations of plain text (`AnimatedText` in `packages/compositions/src/layers/TextLayer.tsx`): the text is
 // cut into characters, words or lines, laid out once, and every piece is drawn as its own box on whole pixels.
+// anime-allow: pure functions of the frame number, the same ones the layer components draw with
 import {
 	type ActiveTextAnimation,
 	activeTextAnimation,
