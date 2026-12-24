@@ -250,6 +250,7 @@ export const DROP_SHADOW = defineShaderEffect({
 	gpu: {
 		timeInvariant: true,
 		padding: (p) => dropShadowPadding(p),
+		reach: (p) => Math.max(...Object.values(dropShadowPadding(p))),
 		uniforms: (p, ctx) => {
 			const [x, y] = dropShadowOffset(p);
 			return { u_offsetPx: [x * ctx.pxScale, y * ctx.pxScale] };

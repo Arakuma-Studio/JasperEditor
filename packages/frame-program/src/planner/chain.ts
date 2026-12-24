@@ -62,6 +62,7 @@ import { PREMULTIPLIED_LUT_FS } from '../shaders/lut.ts';
 import type { Input, Rect, Size } from './emit.ts';
 import {
 	type Bounds,
+	grown,
 	intersect,
 	type Map3,
 	mappedBounds,
@@ -123,7 +124,8 @@ export class EffectChain {
 		props: ResolvedLayerProps;
 		at: Map<string, FxParamsAt | undefined>;
 	} | null = null;
-	private last: { effects: readonly ResolvedEffect[]; box: object; chain: ChainPlan } | null = null;
+	private last: { effects: readonly ResolvedEffect[]; box: object; shown: number; chain: ChainPlan } | null =
+		null;
 	/** The effects of the clip that show other frames of it. */
 	private readonly timed: boolean;
 
@@ -201,9 +203,11 @@ export class EffectChain {
 	/** The steps of `effects` (a subset of the clip's stack) and the canvas they need; null = nothing to run. */
 	plan(f: ChainFrame, effects: readonly ResolvedEffect[], masks: readonly ResolvedMask[]): ChainPlan | null {
 		const { props } = f;
-		const hit = this.last;
-		if (hit && hit.effects === effects && hit.box === props.box) return hit.chain;
 		const { doc, env, fps } = this.scene;
+		// At full size the effects see every pixel of their layer: drawn smaller, its edges came out softer.
+		const shown = env.scale < 1 ? this.shownScale(f) : 1;
+		const hit = this.last;
+		if (hit && hit.effects === effects && hit.box === props.box && hit.shown === shown) return hit.chain;
 		const plan = planLayerFx(effects, {
 			registry: defaultEffectRegistry,
 			gpu: 'ok',
@@ -220,16 +224,17 @@ export class EffectChain {
 		})!;
 		if (!plan.steps.length && !plan.cssEffects.length) return null;
 		const p = plan.padding;
+		const k = env.scale * this.workScale(f, plan, shown);
 		// Whole canvas pixels: the layer's own pixels stay on the grid.
-		const grid = (v: number) => Math.ceil(Math.ceil(v) * env.scale) / env.scale;
+		const grid = (v: number) => Math.ceil(Math.ceil(v) * k) / k;
 		const layout = fxCanvasLayout(
 			props.box,
 			{ left: grid(p.left), top: grid(p.top), right: grid(p.right), bottom: grid(p.bottom) },
 			FX_MAX_CANVAS,
-			env.scale,
+			k,
 		);
 		const chain: ChainPlan = { plan, layout, still: plan.timeDependent ? null : new Map() };
-		this.last = plan.timeDependent ? null : { effects, box: props.box, chain };
+		this.last = plan.timeDependent ? null : { effects, box: props.box, shown, chain };
 		return chain;
 	}
 
@@ -257,13 +262,18 @@ export class EffectChain {
 		let cur = start;
 		let unit: Input | null = null;
 		plan.steps.forEach((s, i) => {
-			const { move, gp } = steps[i]!;
+			const { move, gp, reach } = steps[i]!;
 			if (move) {
 				const next = moved(cur, move.m, move.back, move.opacity);
 				// The canvas ends where nothing is or nobody looks.
 				const free =
 					need[i]!.inside || mapsInside(next.inv, inkOf(next), [-0.5, -0.5, size.width + 1, size.height + 1]);
-				cur = free ? next : settle(emit, 'picture', next, size, need[i]!.region);
+				cur = free
+					? next
+					: settle(emit, 'picture', next, size, need[i]!.region, [
+							layout.cssWidth * pxScale,
+							layout.cssHeight * pxScale,
+						]);
 				return;
 			}
 			cur = settle(emit, 'picture', cur, size, i ? need[i - 1]!.region : input);
@@ -303,7 +313,11 @@ export class EffectChain {
 			const masked = s.masks?.length ? s.masks : null;
 			if (masked) unit ??= from;
 			if (s.kind === 'gpu' && gp) {
-				const area = masked ? null : blurredArea(s.fx.effectId, gp, cur, box, pxScale, size);
+				const area = masked
+					? null
+					: reach !== undefined
+						? grown(ink, reach, size)
+						: blurredArea(s.fx.effectId, gp, cur, box, pxScale, size);
 				const r = area && region ? intersect(area, region) : (area ?? (masked ? undefined : region));
 				if (area && (!r || !(r[2] > 0))) {
 					done(EMPTY, { ink: [0, 0, 0, 0] });
@@ -320,7 +334,7 @@ export class EffectChain {
 					layerToComp: f.layerToComp,
 					compSize: this.scene.doc.settings,
 				});
-				const ref = this.shader(f, s, gp, builtins, time?.get(s.fx.id), from, r ?? undefined, ingest);
+				const ref = this.shader(f, s, gp, builtins, time?.get(s.fx.id), from, r ?? undefined, reach, ingest);
 				done(ref, area ? { ink: area } : {});
 			} else if (s.kind === 'lut') {
 				const lut = this.runLut(s.effects);
@@ -353,6 +367,46 @@ export class EffectChain {
 		return cur;
 	}
 
+	/** How large the frame shows a layer px, in steps of a quarter octave rounded up; at most 1. */
+	private shownScale({ layerToComp: m }: ChainFrame): number {
+		if (this.clip.threeD || m[6] || m[7]) return 1;
+		const [a, b, c, d] = [m[0]!, m[1]!, m[3]!, m[4]!];
+		// The larger singular value: no direction loses pixels.
+		const s = (a * a + b * b + c * c + d * d) / 2;
+		const most = Math.sqrt(s + Math.sqrt(Math.max(0, s * s - (a * d - b * c) ** 2)));
+		return most > 0 ? Math.min(1, 2 ** (Math.ceil(Math.log2(most) * 4 - 1e-6) / 4)) : 1;
+	}
+
+	/** The part of the layer's resolution its effects are drawn at: less only where the frame shows no more of it. */
+	private workScale(f: ChainFrame, plan: LayerFxPlan, shown: number): number {
+		if (shown >= 1) return 1;
+		let k = shown;
+		for (const s of plan.steps) {
+			if (s.kind !== 'gpu') continue;
+			const p = s.fx.params;
+			if (s.fx.effectId === 'jasper.transform') {
+				if (p.skew) return 1;
+				// It may show its input enlarged.
+				k *=
+					Math.max(100, Math.abs(Number(p.scaleHeight ?? 100)), Math.abs(Number(p.scaleWidth ?? 100))) / 100;
+			} else if (s.fx.effectId !== 'jasper.s.shake') {
+				const reach = s.spec.gpu?.reach?.(p, {
+					...f.props.box,
+					pxScale: 1,
+					fps: this.scene.fps,
+					frame: f.local,
+				});
+				if (reach === undefined || !Number.isFinite(reach)) return 1;
+			}
+		}
+		return Math.min(1, k);
+	}
+
+	private context(f: ChainFrame, layout: FxCanvasLayout) {
+		const { width, height } = f.props.box;
+		return { width, height, pxScale: layout.pxScale, fps: this.scene.fps, frame: f.local };
+	}
+
 	/** What a step does this frame: a move of the picture, or the passes of its shader. */
 	private ready(f: ChainFrame, s: FxStep, layout: FxCanvasLayout, still: ChainPlan['still']): Ready {
 		const plain = s.kind !== 'mask' && !s.masks?.length;
@@ -360,10 +414,15 @@ export class EffectChain {
 			const [m, back] = flip(s, layout.box);
 			return { move: { m, back, opacity: 1 } };
 		}
-		if (s.kind !== 'gpu') return { local: s.kind !== 'flip' };
+		if (s.kind !== 'gpu') return s.kind === 'flip' ? {} : { reach: 0 };
 		const gp = this.effectPlan(f, s, layout, still);
 		const move = plain ? moveOf(s.fx.effectId, gp, layout.box, layout.pxScale) : null;
-		return move ? { move } : { gp };
+		if (move) return { move };
+		const reach = s.spec.gpu?.reach?.(s.fx.params, this.context(f, layout));
+		if (reach === undefined || !Number.isFinite(reach)) return { gp };
+		// Passes of a lower resolution reach a texel or two further.
+		const coarse = Math.max(...gp.passes.map((p) => layout.width / p.width));
+		return { gp, reach: reach || gp.passes.length > 1 ? Math.ceil(reach * layout.pxScale + 2 * coarse) : 0 };
 	}
 
 	private maskPass(
@@ -446,11 +505,7 @@ export class EffectChain {
 		const paramsAt = this.paramsAt(f, fx);
 		const masks = this.layerMasks(f.props);
 		const ctx: FxFrameContext = {
-			width: f.props.box.width,
-			height: f.props.box.height,
-			pxScale: layout.pxScale,
-			fps: scene.fps,
-			frame: f.local,
+			...this.context(f, layout),
 			patternFrame: f.local + fxFrameOffset(fx.patternOrigin),
 			duration: clip.duration,
 			seed: this.seed(fx),
@@ -487,6 +542,7 @@ export class EffectChain {
 		st: FxStepTime | undefined,
 		input: Input,
 		region: Rect | undefined,
+		reach: number | undefined,
 		ingest: ((local: number) => ResourceRef) | null,
 	): ResourceRef {
 		const { fx } = s;
@@ -502,6 +558,7 @@ export class EffectChain {
 				owner: `${this.clip.clipId}/${fx.id}`,
 				...(st ? { samples: { layers, offsets: layers.length ? st.offsets : [], valid: st.valid } } : {}),
 				...(region ? { region } : {}),
+				...(region && reach !== undefined ? { within: grown(region, reach, gp.canvas) } : {}),
 			},
 		);
 	}
@@ -710,8 +767,8 @@ export class EffectChain {
 type Ready = {
 	move?: Move;
 	gp?: FxEffectPlan;
-	/** A pixel of its result needs only the same pixel of its input. */
-	local?: boolean;
+	/** How far a pixel of its input reaches, canvas px; absent = anywhere. */
+	reach?: number;
 };
 
 /** What somebody looks at of a canvas; `area` may reach beyond it, null = everything. */
@@ -735,13 +792,16 @@ function neededRegions(
 			region,
 			inside: !!area && area[0] >= 0 && area[1] >= 0 && area[2] <= size.width && area[3] <= size.height,
 		};
-		const { move, local } = steps[i]!;
+		const { move, reach } = steps[i]!;
 		if (move) {
 			region = region && (touched(move.m, region, size, 1) ?? [0, 0, 1, 1]);
 			area = area && mappedBounds(move.m, [area[0], area[1], area[2] - area[0], area[3] - area[1]]);
-		} else if (!local) {
+		} else if (reach === undefined) {
 			region = undefined;
 			area = null;
+		} else if (reach > 0) {
+			region = region && grown(region, reach, size);
+			area = area && [area[0] - reach, area[1] - reach, area[2] + reach, area[3] + reach];
 		}
 	}
 	return { need, input: region };

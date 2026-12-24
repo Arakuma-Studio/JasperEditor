@@ -59,6 +59,10 @@ export function touched(m: Map3, r: Rect, size: Size, grow: number): Rect | null
 	return b ? pixelRect(b, size, grow) : [0, 0, size.width, size.height];
 }
 
+/** `r` and `by` pixels around it, inside a target. */
+export const grown = ([x, y, w, h]: Rect, by: number, size: Size): Rect =>
+	pixelRect([x, y, x + w, y + h], size, by) ?? [0, 0, 0, 0];
+
 export function intersect(a: Rect, b: Rect): Rect | null {
 	const x0 = Math.max(a[0], b[0]);
 	const y0 = Math.max(a[1], b[1]);

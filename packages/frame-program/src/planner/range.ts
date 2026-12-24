@@ -10,9 +10,10 @@ import {
 } from '../contract.ts';
 import { PLACE_FS } from '../shaders/layer.ts';
 import { Emitter } from './emit.ts';
-import { columns, IDENTITY } from './geometry.ts';
+import { IDENTITY } from './geometry.ts';
 import { assumedVideoColor, type VideoFacts } from './media.ts';
 import type { PlanOptions } from './options.ts';
+import { placeUniforms } from './placed.ts';
 import { uniform } from './plan-passes.ts';
 import { SequencePlanner } from './scene.ts';
 
@@ -85,15 +86,7 @@ export function prepareRange(doc: RenderSnapshot, opts: PlanOptions): PreparedRa
 					fragment: PLACE_FS,
 					size: out,
 					inputs: { u_in: { ref, filter: 'nearest' } },
-					uniforms: [
-						[
-							uniform('u_compSize', out.width, out.height),
-							uniform('u_place', ...columns(IDENTITY)),
-							uniform('u_placeSize', out.width, out.height),
-							uniform('u_placeOpacity', 1),
-							uniform('u_under', ...behind),
-						],
-					],
+					uniforms: [[...placeUniforms(out, out, IDENTITY, 1), uniform('u_under', ...behind)]],
 				});
 			return emit.end(ref);
 		},

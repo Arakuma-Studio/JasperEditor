@@ -11,6 +11,17 @@ export type Samples = { layers: readonly ResourceRef[]; offsets: readonly number
 
 export const uniform = (name: string, ...value: number[]): FxUniform => ({ name, type: 'float', value });
 
+/** `r` of a canvas in a pass of another resolution. */
+function shrunk(r: Rect, canvas: Size, size: Size): Rect {
+	const x = size.width / canvas.width;
+	const y = size.height / canvas.height;
+	const x0 = Math.max(0, Math.floor(r[0] * x) - 1);
+	const y0 = Math.max(0, Math.floor(r[1] * y) - 1);
+	const x1 = Math.min(size.width, Math.ceil((r[0] + r[2]) * x) + 1);
+	const y1 = Math.min(size.height, Math.ceil((r[1] + r[3]) * y) + 1);
+	return [x0, y0, x1 - x0, y1 - y0];
+}
+
 export function runPlan(
 	emit: Emitter,
 	label: string,
@@ -26,6 +37,8 @@ export function runPlan(
 		region?: Rect;
 		base?: ResourceRef;
 		size?: Size;
+		/** Pixels of the canvas the intermediate passes must draw. */
+		within?: Rect;
 		/** Regions of passes by the name of their output. */
 		regions?: Readonly<Record<string, Rect | null>>;
 	} = {},
@@ -95,6 +108,7 @@ export function runPlan(
 			...(last && opts.base !== undefined ? { base: opts.base } : {}),
 			...(named ? { region: named } : {}),
 		};
+		if (!last && opts.within && !p.vertex) spec.region = shrunk(opts.within, plan.canvas, size);
 		const ref = named === null && opts.regions && p.output! in opts.regions ? EMPTY : emit.pass(spec);
 		prev = {
 			ref,
