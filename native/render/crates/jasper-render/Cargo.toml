@@ -1,0 +1,20 @@
+[package]
+name = "jasper-render"
+description = "Native GPU video renderer: decode, shader passes and encode without copying frames to main memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "jasper_render"
+
+[[bin]]
+name = "jasper-render"
+path = "src/main.rs"
+
+[dependencies]
+libloading = "0.8"
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

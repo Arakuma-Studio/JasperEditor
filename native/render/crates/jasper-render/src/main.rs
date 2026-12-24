@@ -1,0 +1,98 @@
+use jasper_render::error::{Error, Result};
+use jasper_render::gl::{Context, Device};
+use jasper_render::{bench, cuda, nvdec, nvenc, pipeline};
+use std::path::Path;
+
+const USAGE: &str = "usage:
+  jasper-render probe                                     what this machine can do, as JSON
+  jasper-render render [options] < job.jsonl              renders a job (see src/job.rs)
+      --device auto|nvidia|any|software  --batch N  --window N  --gpu-lanes N  --cpu-lanes N  --cpu-threads N  --stock N
+  jasper-render bench decode <sessions> <frames> <file>...
+  jasper-render bench encode <sessions> <frames> <pool frames> <file> <settings json> [out.mp4]";
+
+fn num(s: Option<&String>) -> Result<u32> {
+    s.and_then(|s| s.parse().ok()).filter(|n| *n > 0).ok_or_else(|| Error::new("E_USAGE", USAGE))
+}
+
+fn run(a: &[String]) -> Result<serde_json::Value> {
+    let usage = || Error::new("E_USAGE", USAGE);
+    match (a.first().map(String::as_str), a.get(1).map(String::as_str)) {
+        (Some("bench"), Some("decode")) => {
+            let files: Vec<&Path> = a.get(4..).unwrap_or_default().iter().map(Path::new).collect();
+            if files.is_empty() {
+                return Err(usage());
+            }
+            let fps = bench::decode(&files, num(a.get(3))?, num(a.get(2))? as usize)?;
+            Ok(serde_json::json!({ "fps": fps }))
+        }
+        (Some("bench"), Some("encode")) => {
+            let set: nvenc::Settings = serde_json::from_str(a.get(6).ok_or_else(usage)?).map_err(|e| Error::new("E_JOB_INVALID", e.to_string()))?;
+            let frames = num(a.get(3))?;
+            let sessions = num(a.get(2))?;
+            let (fps, bytes) = bench::encode(Path::new(a.get(5).ok_or_else(usage)?), num(a.get(4))?, frames, sessions as usize, &set, a.get(7).map(Path::new))?;
+            Ok(serde_json::json!({ "fps": fps, "mbps": bytes as f64 * 8.0 * 60.0 / (frames as f64 * sessions as f64) / 1e6 }))
+        }
+        (Some("render"), _) => {
+            let opt = options(&a[1..])?;
+            let report = pipeline::render(&mut std::io::BufReader::with_capacity(1 << 20, std::io::stdin()), &opt)?;
+            serde_json::to_value(report).map_err(|e| Error::new("E_INTERNAL", e.to_string()))
+        }
+        (Some("probe"), _) => Ok(probe()),
+        _ => Err(usage()),
+    }
+}
+
+fn options(a: &[String]) -> Result<pipeline::Options> {
+    let mut o = pipeline::Options::default();
+    for pair in a.chunks(2) {
+        let n = || num(pair.get(1));
+        match pair[0].as_str() {
+            "--device" => {
+                o.device = match pair.get(1).map(String::as_str) {
+                    Some("auto") => None,
+                    Some("nvidia") => Some(Device::Cuda(0)),
+                    Some("any") => Some(Device::Any),
+                    Some("software") => Some(Device::Software),
+                    _ => return Err(Error::new("E_USAGE", USAGE)),
+                }
+            }
+            "--batch" => o.batch = n()?.min(16) as usize,
+            "--window" => o.window = n()?.min(100_000) as usize,
+            "--gpu-lanes" => o.pool.gpu_lanes = n()?.min(64) as usize,
+            "--cpu-lanes" => o.pool.cpu_lanes = n()?.min(64) as usize,
+            "--cpu-threads" => o.pool.cpu_threads = n()?.min(64),
+            "--stock" => o.pool.stock = n()?.min(1024) as usize,
+            _ => return Err(Error::new("E_USAGE", USAGE)),
+        }
+    }
+    Ok(o)
+}
+
+fn probe() -> serde_json::Value {
+    let text = |r: Result<String>| r.map_or_else(|e| serde_json::json!({ "ok": false, "error": e }), |s| serde_json::json!({ "ok": true, "name": s }));
+    let c = cuda::Cuda::open(0);
+    let with = |f: &dyn Fn(&std::sync::Arc<cuda::Cuda>) -> Result<()>| match &c {
+        Ok(c) => f(c).map(|()| c.name.clone()),
+        Err(e) => Err(e.clone()),
+    };
+    let gl = |d| text(Context::new(d).map(|c| format!("{} | {}", c.renderer, c.version)));
+    serde_json::json!({
+        "cuda": text(with(&|_| Ok(()))),
+        "nvdec": text(with(&|c| nvdec::Nvdec::open(c).map(|_| ()))),
+        "nvenc": text(with(&|c| nvenc::Nvenc::open(c).map(|_| ()))),
+        "glNvidia": gl(Device::Cuda(0)),
+        "glAny": gl(Device::Any),
+        "glSoftware": gl(Device::Software),
+    })
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match run(&args) {
+        Ok(v) => println!("{v}"),
+        Err(e) => {
+            eprintln!("{}", serde_json::to_string(&e).unwrap_or_else(|_| e.to_string()));
+            std::process::exit(1);
+        }
+    }
+}
