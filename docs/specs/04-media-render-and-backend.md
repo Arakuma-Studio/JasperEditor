@@ -476,6 +476,10 @@ proxies during playback switches source within one second without changing the p
 - **TH-002 (P0)** Filmstrip sprite: frames sampled at an adaptive interval (one per keyframe for short-GOP media; one
   every `max(1 s, duration / 200)` otherwise), each 160 px wide at the display aspect ratio, packed into JPEG sprite
   sheets of at most 100 tiles, plus a JSON index `{tileWidth, tileHeight, columns, tiles: [{sheet, index, timeSec}]}`.
+  Only what the tiles show is decoded, from the file's frame index (the `moov` box of an MP4 / MOV, else a packet
+  scan): of intra-only video the shown frames (the same picture as decoding everything); where keyframes are at most 1.1
+  intervals apart, the keyframes (a tile is the last keyframe before its time); of other H.264 / HEVC every frame but
+  the ones nothing refers to (a tile is at most one run of B-frames early).
 - **TH-003 (P0)** Timeline filmstrips and Project-panel hover-scrub use the nearest tile at or before the requested
   time. When the timeline is zoomed in beyond the sprite's density, the client decodes exact frames in a Worker from
   the preview source (mediabunny) for visible slots only, with an LRU cache of decoded bitmaps (default 300 MB).
@@ -1073,7 +1077,8 @@ type EngineJob = {
   with fewer slots than requested (never fewer than half). The number of child threads passed to each tool follows
   the granted slots.
 - **JB-013 (P0)** Background-lane processes run at lower OS priority. While an export runs, background jobs are paused
-  by default (Settings: "Pause background tasks while exporting", on).
+  by default (Settings: "Pause background tasks while exporting", on), except filmstrips (`sprite`): one at a time on
+  the interactive headroom, when no interactive job waits.
 - **JB-014 (P0)** Dedupe: submitting a job whose `dedupeKey` matches a queued or running job returns that job instead
   of creating a new one. Artifact jobs whose artifact already exists complete immediately.
 

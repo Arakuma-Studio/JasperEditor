@@ -9,6 +9,7 @@ import { ENV } from '@jasper/config';
 import { assertLgplFilters } from '../processing/proc/filters.ts';
 import { parseBuildLicense, parseHwaccels } from './encoders.ts';
 import { RESOURCES_LGPL_DIR } from './lgpl.ts';
+import { readMp4VideoIndex } from './mp4-index.ts';
 import { runTool, type SpawnOptions, spawnTool, ToolError, terminateTree } from './process.ts';
 import {
 	blockedReference,
@@ -361,8 +362,10 @@ export class Ffmpeg {
 		return this.probe(args, opts);
 	}
 
-	/** Number of decoded-packet video frames (fast packet count, no decode) of the first video stream. */
+	/** Number of video frames (packets, no decode) of the first video stream: an MP4's index, else a packet count. */
 	async countVideoFrames(file: string, opts: SpawnOptions = {}): Promise<number> {
+		const index = await readMp4VideoIndex(file).catch(() => null);
+		if (index) return index.times.length;
 		const j = await this.probeJson(
 			['-count_packets', '-select_streams', 'v:0', '-show_entries', 'stream=nb_read_packets', file],
 			opts,

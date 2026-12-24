@@ -4,7 +4,7 @@
 import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import type { VerifyRow } from '@jasper/api';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
 	cutPictureFindings,
 	detectCutClick,
@@ -14,6 +14,7 @@ import {
 } from '../src/export/verify.ts';
 import type { ExportVerifyContext } from '../src/export/verify-context.ts';
 import { verifyExportFile } from '../src/export/verify-job.ts';
+import { probeOutput } from '../src/export/verify-measure.ts';
 import { Ffmpeg } from '../src/tools/ffmpeg.ts';
 import { TEST_FFMPEG, TEST_FFPROBE } from './fixtures.ts';
 import { tempAppdir } from './temp.ts';
@@ -130,6 +131,20 @@ describe('verify_export on fixture exports with known defects', () => {
 		const r = await verifyExportFile({ ff, file, context: context(), target: null, checks: 'fast' });
 		expect(r.rows.map((x) => x.id)).toEqual(['streams', 'duration', 'av-skew', 'uncovered-video']);
 		expect(r.verified).toBe(true);
+	});
+
+	it('reads the stream ends from the last packets only', { timeout: 30_000 }, async () => {
+		// garbage in what ffprobe leaves uninitialised, as a long process has
+		vi.stubEnv('MALLOC_PERTURB_', '85');
+		const wholeFile = vi.spyOn(ff, 'probeText');
+		try {
+			const { info } = await probeOutput(ff, join(dir, 'clean.mp4'));
+			expect(info.streams.map((s) => s.endSec !== undefined)).toEqual([true, true]);
+			expect(wholeFile).not.toHaveBeenCalled();
+		} finally {
+			wholeFile.mockRestore();
+			vi.unstubAllEnvs();
+		}
 	});
 
 	it('lists frames with no picture: fail under audio (black under the sound), warn when silent', {
