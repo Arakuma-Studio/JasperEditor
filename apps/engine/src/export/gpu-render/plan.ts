@@ -53,7 +53,9 @@ export type PageBake = {
 
 export type PlanResult = {
 	fonts: FontFiles;
-	/** The messages of the first `pieces` pieces, or of the single frames without a refusal. */
+	/** The first message: what the engine adds (captured pages) goes after it. */
+	head: Uint8Array;
+	/** The other messages: of the first `pieces` pieces, or of the single frames without a refusal. */
 	data: Uint8Array;
 	pieces: number;
 	pages: PageBake[];
@@ -204,7 +206,8 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 		assets,
 	});
 	const writer = new RangeWriter(range.tables);
-	const out: Uint8Array[] = [writer.head(range.header)];
+	const head = writer.head(range.header);
+	const out: Uint8Array[] = [];
 	const refused = new Map<string, Refusal>();
 	const refusedFrames: number[] = [];
 	const pages: PageBake[] = [];
@@ -249,6 +252,7 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 	out.push(writer.end());
 	return {
 		fonts: raster.fonts,
+		head: withJob(req.job, [head]),
 		data: withJob(req.job, out),
 		pieces: planned,
 		pages,

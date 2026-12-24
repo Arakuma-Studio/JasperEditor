@@ -323,7 +323,15 @@ export class GpuRenderService {
 			return spans.length > 1 && typeof frames[0] !== 'number'
 				? this.planEach(planned, frames as readonly Piece[], scale)
 				: {
-						...{ job, data: new Uint8Array(), pieces: 0, fonts: {}, pages: [], copies: {} },
+						...{
+							job,
+							head: new Uint8Array(),
+							data: new Uint8Array(),
+							pieces: 0,
+							fonts: {},
+							pages: [],
+							copies: {},
+						},
 						refused: refusals,
 						refusedFrames: spans.map((s) => s.start),
 					};
@@ -363,7 +371,7 @@ export class GpuRenderService {
 					? { raster: { binary: raster.path, fonts: plan.fonts, cache: this.o.rasterCache } }
 					: {}),
 			},
-			[...stored, plan.data],
+			[plan.head, ...stored, plan.data],
 			events,
 			signal,
 		);

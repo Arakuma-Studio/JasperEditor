@@ -1,6 +1,7 @@
 // Exports and stills through jasper-render (docs/wp-notes/gpu-render.md), on OpenGL in software: the same picture and
 // tags as today's path, a clip it refuses drawn by that path within the same file, a still, and a renderer that dies.
 import { spawnSync } from 'node:child_process';
+import { join } from 'node:path';
 import { ExportResultSchema } from '@jasper/api';
 import { compareVideos } from '@jasper/testkit/oracle';
 import { afterAll, beforeAll, describe, expect, it, onTestFinished } from 'vitest';
@@ -14,6 +15,7 @@ import {
 	fixture,
 	JSON_H,
 	makeApp,
+	ROOT,
 	register,
 	type TestApp,
 } from './helpers.ts';
@@ -202,5 +204,49 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		]);
 		expect(stdout).toHaveLength(400 * 120);
 		expect(stdout.filter((v) => v > 250).length).toBeGreaterThan(1000);
+	});
+
+	// Needs a browser that captures (MG_E2E=1, as the other tests of web pages).
+	it.runIf(process.env.MG_E2E === '1')('draws a captured web page, also at half size', async () => {
+		const page = await app.inject({
+			method: 'POST',
+			url: '/api/mg-bundles/import-html',
+			headers: JSON_H,
+			payload: {
+				path: join(ROOT, 'fixtures/html-composition/page.html'),
+				width: 1920,
+				height: 1080,
+				fps: 30,
+				query: 'color=%2322aa66',
+			},
+		});
+		expect(page.statusCode, page.body).toBe(200);
+		const d = new DocBuilder('hd-1080p-30');
+		const mediaId = d.addMedia(page.json());
+		d.tx([{ type: 'clip.addComposition', composition: { mediaId, id: 'page' }, at: 0, track: 'V1' }]);
+		const { queue, exports } = coreServices(app);
+		for (const width of [1920, 960]) {
+			const r = await app.inject({
+				method: 'POST',
+				url: '/api/stills',
+				headers: JSON_H,
+				payload: { envelope: d.envelope(), sequenceId: d.seqId, frame: 30, width },
+			});
+			const done = await queue.wait(r.json().id as string);
+			expect(done.result, JSON.stringify(done.error)).toMatchObject({ renderPath: 'gpu' });
+			const file = (await exports.outputFile(done.id))!;
+			const { stdout } = spawnSync(
+				'ffmpeg',
+				[...['-v', 'error', '-i', file, '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-']],
+				{ maxBuffer: 16 << 20 },
+			);
+			expect(stdout).toHaveLength((width * width * 9 * 3) / 16);
+			let green = 0;
+			for (let i = 0; i < stdout.length; i += 3)
+				if (stdout[i] === 0x22 && stdout[i + 1] === 0xaa && stdout[i + 2] === 0x66) green++;
+			// a square of 80 pixels of the sequence
+			expect(green).toBeGreaterThan(((78 * width) / 1920) ** 2);
+			expect(green).toBeLessThanOrEqual(((80 * width) / 1920) ** 2);
+		}
 	});
 });
