@@ -97,8 +97,8 @@ const place = (b: Builder, mediaId: string, at: number, frames: number, track: s
 	const id = tracks[Number(track.slice(1)) - 1]!.id;
 	return Object.values(seq.clips).find((c) => c.trackId === id && c.start === at)!.id;
 };
-const adjustment = (b: Builder, at: number, frames: number): string =>
-	b.tx([{ type: 'clip.addAdjustment', at, duration: frames, track: 'V4', ref: '$a' }]).refs.$a!;
+const adjustment = (b: Builder, at: number, frames: number, track = 'V4'): string =>
+	b.tx([{ type: 'clip.addAdjustment', at, duration: frames, track, ref: '$a' }]).refs.$a!;
 
 /** Subtitles as the pixel-pop template makes them: a scale and opacity pop, then a slow shake. */
 function subtitles(b: Builder, at: number, words: string[], each: number) {
@@ -206,7 +206,9 @@ const SECTIONS: Section[] = [
 					[at + 100, 80],
 				],
 			);
-			const shake = adjustment(b, at + 120, 50);
+			// On its own track: with adjustment layers on two tracks the composition draws the stack on canvases of its own. With
+			// one it captures the page, which misplaces a layer that has a padded shader effect and a CSS shadow.
+			const shake = adjustment(b, at + 120, 50, 'V6');
 			b.effect(shake, 'jasper.s.shake', {
 				amplitude: 0.5,
 				frequency: 14,
