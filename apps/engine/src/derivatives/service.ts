@@ -24,7 +24,9 @@ import type { MediaRecord, MediaRegistry } from '../media/registry.ts';
 import { audioEncodeArgs, type EncoderService, videoEncodeArgs } from '../tools/encoders.ts';
 import { type Ffmpeg, sec } from '../tools/ffmpeg.ts';
 import { atomicWriteJson, exists } from '../tools/fs.ts';
+import type { SpawnOptions } from '../tools/process.ts';
 import { PEAKS_PER_SECOND, PEAKS_SAMPLE_RATE, planarBytes, reducePeaksFromChild } from './peaks.ts';
+import { keyframeTimes, videoIndex } from './video-index.ts';
 
 /** Generator versions: bumping one invalidates only that artifact kind (S04:CA-002). */
 const GENERATOR_VERSIONS: Record<DerivativeKind, number> = {
@@ -387,26 +389,21 @@ export class DerivativeService {
 	}
 
 	private async keyframes(ctx: JobContext, src: string, p: ArtifactPaths): Promise<void> {
-		const text = await this.deps.ff.probeText(
-			[
-				'-select_streams',
-				'v:0',
-				'-skip_frame',
-				'nokey',
-				'-show_entries',
-				'frame=pts_time',
-				'-of',
-				'csv=p=0',
-				src,
-			],
-			{ signal: ctx.signal, onSpawn: ctx.trackChild },
-		);
-		const times = text
+		const opts = { signal: ctx.signal, onSpawn: ctx.trackChild };
+		const index = await videoIndex(this.deps.ff, src, opts);
+		const times = index ? keyframeTimes(index) : await this.decodedKeyframes(src, opts);
+		await atomicWriteJson(p.main, { version: 1, times });
+	}
+
+	/** Keyframe times of a file whose packets carry none: from the decoded keyframes. */
+	private async decodedKeyframes(src: string, opts: SpawnOptions): Promise<number[]> {
+		const args = ['-select_streams', 'v:0', '-skip_frame', 'nokey', '-show_entries', 'frame=pts_time'];
+		const text = await this.deps.ff.probeText([...args, '-of', 'csv=p=0', src], opts);
+		return text
 			.split('\n')
 			.map((l) => Number.parseFloat(l.trim().split(',')[0] ?? ''))
 			.filter((t) => Number.isFinite(t))
 			.sort((a, b) => a - b);
-		await atomicWriteJson(p.main, { version: 1, times });
 	}
 
 	private async poster(ctx: JobContext, r: MediaRecord, src: string, p: ArtifactPaths): Promise<void> {
