@@ -332,6 +332,15 @@ compositor for those stacks, golden scenes against computed references. Limits: 
 (≤ 1 code value from Chrome's own compositing); these stacks export through Remotion or the layer bake, as the
 planner already said.
 
+### gpu-render
+- **What the GPU export path leaves to the slower one** ([gpu-render.md](wp-notes/gpu-render.md)): non-square pixels, a
+  file larger than the sequence, another aspect ratio or frame rate, encoders other than NVENC and those whose chunks join
+  by copy, 10-bit H.264, stills that are transparent or not Rec. 709, image sequences, layered pictures, interlaced
+  footage. The plan or the result names the reason.
+- Adjustment-layer blur is weaker than on the FFmpeg path for the same amount, and pictures over a coloured background
+  differ at the frame's edges ([frame-program.md](wp-notes/frame-program.md)).
+- A full disk during a GPU export is only tested in the renderer, not under the whole engine.
+
 ### ui-perf
 **Done when:** the editor stays responsive at scale: a drag on 1 000 clips within a frame budget, 5 000 clips
 scrolling and zooming at ≥ 50 fps, a 2 000-item Project panel, autosave off the critical path.
