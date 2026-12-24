@@ -31,6 +31,20 @@ the chunks it copies. `JASPER_EXPORT_SEGMENT_CACHE=0` turns the cache off; `<min
 applies to exports of any length (default: only those of 10 s or more). A fixed `JASPER_EXPORT_SEGMENTS` turns it off.
 The job result says `reusedFrames`; the job log says how many chunks were copied.
 
+## Measured
+
+User's PC (24 threads, RTX 3080 Ti), 1080p60 project with 1 458 render segments, frames 9000-10800 (30 s) of an `auto`
+hybrid export with sound, layer bakes warm; one run, load average 22-32 from other work:
+
+| Export | Whole job | Frames copied |
+|---|---:|---:|
+| continuing an interrupted one | 16.3 s | 1 556 of 1 800 |
+| unchanged project | 5.4 s and 5.2 s (the sound mix is 4.3-4.5 s of it) | 1 800 |
+| one text clip turned off | 9.9 s | 1 606 |
+
+The interrupted export was stopped after 172 s at 88 % (load 33-49), so there is no complete uncached time to compare
+with. Chunk keys: 0.84 s for a new document, 0.03 s for a known one.
+
 ## Limits
 
 - Not cached (they render as before): GIF, alpha, non-square pixels, another frame rate than the sequence's, several

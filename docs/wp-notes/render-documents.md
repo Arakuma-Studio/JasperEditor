@@ -35,6 +35,11 @@ median 1.6 s still. An export was planned by the dialog, by `start` and by the j
   evaluates them only when there are motion-graphic renders; it lets other work run between projects.
 - An export rendered in chunks builds the FFmpeg graph of a chunk when its turn comes, not all graphs up front.
 
+Measured on the user's PC (load average 33-49 from other work, one run, the 7.9 MB project): the same warm still took
+1.3 s by name and 3.4 s with the whole document; the longest event-loop stall was 130-274 ms by name and 1.07-1.19 s with
+the document. The first still after an engine start still stalled the loop for 9.3 s; the compositions bundle is built
+then in a source checkout, which was not confirmed as the cause.
+
 Still on the event loop: validating a document the engine has not seen (once per edit), hashing a sequence's segments for
 the chunk keys, and the graph of each chunk.
 
