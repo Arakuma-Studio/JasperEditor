@@ -2,7 +2,6 @@
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildRenderSnapshot, interpretMediaHandle, type MediaHandle } from '@jasper/project';
-import { scenesOf } from '@jasper/raster';
 import { afterAll, describe, expect, it } from 'vitest';
 import { resolveRasterBinary } from '../src/raster/binary.ts';
 import type { RasterService } from '../src/raster/service.ts';

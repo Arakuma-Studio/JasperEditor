@@ -44,6 +44,7 @@ describe.skipIf(!built)('jasper-raster', () => {
 			'scramble',
 			'camera-3d',
 			'blended',
+			'moved-axes',
 		]),
 		...media,
 	])('$name looks as it did', async (c) => {

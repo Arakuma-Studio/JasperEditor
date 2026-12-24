@@ -23,6 +23,12 @@ const YELLOW = [1, 0.85, 0, 1] as [number, number, number, number];
 
 const FAMILIES = ['inter', 'lato', 'oswald', 'source-sans-3', 'playfair-display'];
 
+/** Families whose one file has every weight. */
+const VARIABLE: Record<string, string> = {
+	orbitron: 'orbitron/orbitron.ttf',
+	'inter-variable': 'inter-variable/inter-latin-standard-normal.woff2',
+};
+
 /** The faces a document would list for a style: the first alphabet of the exact file. */
 export function face(fontId: string, weight: number, italic: boolean): RenderSnapshot['fonts'][number] {
 	const style = italic ? 'italic' : 'normal';
@@ -31,7 +37,7 @@ export function face(fontId: string, weight: number, italic: boolean): RenderSna
 		family: `t-${fontId}`,
 		weight,
 		style,
-		url: `/fonts/${fontId}/${fontId}-latin-${weight}-${style}.woff2`,
+		url: `/fonts/${VARIABLE[fontId] ?? `${fontId}/${fontId}-latin-${weight}-${style}.woff2`}`,
 	};
 }
 
@@ -218,6 +224,7 @@ function animatorCase(
 	style: Style = {},
 	text = 'Characters fly, one by one',
 	source: Record<string, unknown> = {},
+	axes?: Record<string, unknown>,
 ) {
 	let n = 0;
 	const p = getTextAnimatorPreset(preset)!;
@@ -228,6 +235,7 @@ function animatorCase(
 		snap: Math.round,
 		threeD: !!source.perCharacter3d,
 	} as Parameters<typeof buildPresetAnimators>[1]);
+	if (axes) Object.assign(animators[0]!.properties, { axes });
 	return {
 		...textCase(name, text, { sizePx: 80, ...style }, { width: 700, source: { animators, ...source } }),
 		...at(Math.round(seconds * FPS)),
@@ -252,6 +260,17 @@ export const animators: OracleCase[] = [
 			interCharacterBlending: 'multiply',
 		},
 	}),
+	animatorCase(
+		'moved-axes',
+		'fade-up-characters',
+		0.5,
+		{ fontId: 'inter-variable', weight: 300 },
+		undefined,
+		{},
+		{
+			wght: { value: 500, keyframes: [] },
+		},
+	),
 	animatorCase('fade-inside', 'fade-up-characters', 0.5, {
 		fill: [1, 1, 1, 0.5],
 		strokes: [outline(5, RED)],
@@ -271,6 +290,13 @@ export const typography: OracleCase[] = [
 		},
 	),
 	textCase('faux', 'Faux bold and italic', { weight: 400, fauxBold: true, fauxItalic: true }),
+	textCase('variable-weight', 'Variable 900', { fontId: 'orbitron', weight: 900 }),
+	textCase(
+		'variable-axes',
+		'Axes of a font',
+		{ fontId: 'inter-variable', weight: 300 },
+		{ runs: [{ from: 5, to: 7, style: { fontVariations: { wght: 850, opsz: 14 } } }] },
+	),
 	textCase('small-caps', 'Small Caps über 47 lines', {
 		fontId: 'lato',
 		weight: 700,

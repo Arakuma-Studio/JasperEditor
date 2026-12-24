@@ -91,7 +91,8 @@ pub fn face(path: &str, weight: f32, size: f32, axes: &BTreeMap<String, f32>) ->
     let params = base.variation_design_parameters().unwrap_or_default();
     let mut at: BTreeMap<String, f32> = BTreeMap::new();
     for p in &params {
-        let name: String = p.tag.to_string();
+        // The binding prints a tag as a number.
+        let name: String = p.tag.to_be_bytes().map(char::from).iter().collect();
         let auto = match name.as_str() {
             "wght" => Some(weight),
             "opsz" => Some(size),
