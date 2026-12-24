@@ -33,6 +33,7 @@ import processingRoutes from './processing.ts';
 import projectsRoutes from './projects.ts';
 import proposalRoutes from './proposals.ts';
 import rangeViewRoutes from './range-view.ts';
+import rasterRoutes from './raster.ts';
 import remoteAssetRoutes from './remote-assets.ts';
 import rotoRoutes from './roto.ts';
 import soundDesignRoutes from './sound-design.ts';
@@ -77,6 +78,7 @@ const ROUTE_PLUGINS = [
 	// Retime sources feed layer baking and tracking in extension order.
 	timeRoutes,
 	layerBakeRoutes,
+	rasterRoutes,
 	trackingRoutes,
 	animeRoutes,
 	syncRoutes,
