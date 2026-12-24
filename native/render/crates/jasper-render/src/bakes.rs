@@ -186,10 +186,11 @@ impl Raster {
         Ok(Self { child, input, pending, reader: Some(reader), next: 1, common })
     }
 
-    fn draw(&mut self, b: &Bake, scene: &RawValue, slot: &Promise) -> Result<()> {
+    fn draw(&mut self, b: &Bake, index: u32, scene: &RawValue, slot: &Promise) -> Result<()> {
         let id = self.next;
         self.next += 1;
-        let key = serde_json::to_string(&b.key).unwrap_or_default();
+        let name = if b.many() { format!("{}-{index}", b.key) } else { b.key.clone() };
+        let key = serde_json::to_string(&name).unwrap_or_default();
         let m = format!(
             "{{\"id\":{id},{},\"pictures\":[{{\"key\":{key},\"width\":{},\"height\":{},\"x\":{},\"y\":{},\"scale\":{},\"scene\":{}}}]}}",
             self.common,
@@ -312,6 +313,11 @@ impl Shelf {
                 index = k.first.get(&p.name()).copied().unwrap_or(index);
             }
         }
+        let stored = self.kept.get(&b.key).is_some_and(|k| k.stored.contains_key(&index));
+        let scene = if stored { None } else { b.scene(index) };
+        if let Some((i, _)) = scene {
+            index = i;
+        }
         if let Some(l) = self.live.get(&(bake, index)).and_then(Weak::upgrade) {
             return Ok((index, l));
         }
@@ -323,12 +329,12 @@ impl Shelf {
             }
             let (size, budget, s) = ((b.width, b.height), self.budget.clone(), slot.clone());
             self.task(Box::new(move || s.put(unpack(&file, &p, size, &budget).map(Arc::new))))?;
-        } else if let (Some(scene), Some(setup)) = (b.scene()?, &self.raster) {
+        } else if let (Some((_, scene)), Some(setup)) = (scene, &self.raster) {
             if self.process.is_none() {
                 self.process = Some(Raster::start(setup)?);
             }
             if let Some(r) = &mut self.process {
-                if let Err(e) = r.draw(b, scene, &slot) {
+                if let Err(e) = r.draw(b, index, scene, &slot) {
                     self.process = None;
                     return Err(e);
                 }

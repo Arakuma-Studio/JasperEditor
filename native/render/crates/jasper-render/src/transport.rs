@@ -228,23 +228,46 @@ pub struct Bake {
     /// The part of the layer the picture shows, and its pixels per layer pixel.
     pub rect: [f64; 4],
     pub scale: f64,
+    /// Absent: the picture does not change with time.
+    #[serde(default)]
+    pub frames: Option<Vec<serde::de::IgnoredAny>>,
     #[serde(default)]
     pub payload: Option<Box<RawValue>>,
 }
 
 impl Bake {
-    /// The scene of a still picture for the rasteriser.
-    pub fn scene(&self) -> Result<Option<&RawValue>> {
+    pub fn many(&self) -> bool {
+        self.frames.is_some()
+    }
+
+    /// What the rasteriser draws for picture `index`, and its number among the different ones: `{kind: "still", scene}`
+    /// or `{kind: "frames", scenes, at}`, where picture i is `scenes[at[i]]`.
+    pub fn scene(&self, index: u32) -> Option<(u32, &RawValue)> {
+        #[derive(Deserialize)]
+        #[serde(tag = "kind", rename_all = "lowercase")]
+        enum Kind {
+            Still,
+            Frames,
+        }
         #[derive(Deserialize)]
         struct Payload<'a> {
-            #[serde(default)]
-            kind: Option<serde_json::Value>,
             #[serde(borrow, default)]
             scene: Option<&'a RawValue>,
+            #[serde(borrow, default)]
+            scenes: Vec<&'a RawValue>,
+            #[serde(default)]
+            at: Vec<u32>,
         }
-        let Some(p) = &self.payload else { return Ok(None) };
-        let Ok(p) = serde_json::from_str::<Payload>(p.get()) else { return Ok(None) };
-        Ok(p.scene.filter(|_| p.kind.is_some_and(|k| k == "still")))
+        let raw = self.payload.as_ref()?.get();
+        let kind = serde_json::from_str::<Kind>(raw).ok()?;
+        let p = serde_json::from_str::<Payload>(raw).ok()?;
+        match kind {
+            Kind::Still => p.scene.map(|s| (0, s)),
+            Kind::Frames => {
+                let i = *p.at.get(index as usize)?;
+                p.scenes.get(i as usize).map(|s| (i, *s))
+            }
+        }
     }
 }
 

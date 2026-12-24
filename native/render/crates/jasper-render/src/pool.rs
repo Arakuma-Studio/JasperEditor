@@ -151,6 +151,9 @@ pub enum Media {
     File(Arc<ff::FileSource>),
 }
 
+/// Frames of a file one ffmpeg process decodes before the next one starts beside it.
+const FILE_RUN: u32 = 48;
+
 type Need = (u32, Arc<Slot>);
 #[derive(Default)]
 struct RunState {
@@ -236,6 +239,7 @@ struct Shared {
 struct Active {
     source: usize,
     run: Arc<Run>,
+    first: u32,
     last: u32,
     slot: Arc<Slot>,
     used: u64,
@@ -289,7 +293,8 @@ impl Pool {
             let same = match &media {
                 // A key frame in between: another lane can start there at no extra cost.
                 Media::Video(v) => v.key_before(frame) <= v.order[a.last as usize],
-                Media::File(_) => frame - a.last < 120,
+                // Several ffmpeg processes share a long stretch.
+                Media::File(_) => frame - a.last < 60 && frame - a.first < FILE_RUN,
             };
             let mut s = lock(&a.run.state);
             if same && !s.closed {
@@ -311,7 +316,7 @@ impl Pool {
         let run = Arc::new(Run { media: media.clone(), state: Mutex::new(RunState { needs: VecDeque::from([(frame, slot.clone())]), closed: false, kick: false }), wake: Condvar::new() });
         *lock(&self.shared.open) += 1;
         self.start(run.clone())?;
-        self.active.push(Active { source, run, last: frame, slot: slot.clone(), used: time });
+        self.active.push(Active { source, run, first: frame, last: frame, slot: slot.clone(), used: time });
         self.shared.wanted.fetch_add(1, SeqCst);
         self.shared.runs.fetch_add(1, SeqCst);
         Ok(slot)
