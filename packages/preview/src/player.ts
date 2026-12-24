@@ -556,8 +556,20 @@ export class Player {
 		this.host.post({ type: 'waiting', waiting: on });
 	}
 
+	private render(state: RangeState, rec: FrameRecord, standIn: StandIn, range = this.range!): Tex | null {
+		const pictures = {
+			loose: false,
+			get: (def: SourceDef, use: SourceUse) => {
+				const exact = this.picture(def, use, 'none', range);
+				pictures.loose ||= !exact;
+				return exact ?? this.picture(def, use, standIn, range);
+			},
+		};
+		return this.x.draw(state, rec, pictures);
+	}
+
 	private draw(rec: FrameRecord, standIn: StandIn): void {
-		const tex = this.x.draw(this.state!, rec, { get: (def, use) => this.picture(def, use, standIn) });
+		const tex = this.render(this.state!, rec, standIn);
 		const { width, height } = this.range!.header;
 		this.display.show(this.canvas, tex, { width, height, lut: this.view.display });
 	}
@@ -684,7 +696,7 @@ export class Player {
 		if (what.kind === 'frame') {
 			const rec = this.planned.get(shown);
 			if (!rec || !this.exact) return null;
-			const tex = this.x.draw(this.state!, rec, { get: (def, use) => this.picture(def, use) });
+			const tex = this.render(this.state!, rec, 'none');
 			return tex ? this.display.read(tex, what.max) : null;
 		}
 		const clips = clipsAt(doc, shown);
@@ -729,7 +741,7 @@ export class Player {
 		const { range, state } = this.solo;
 		const rec = this.planAlone(this.solo, frame);
 		if (!rec || rec.unsupported.length || this.pictures(rec, 'near', range) === 'missing') return null;
-		return this.x.draw(state, rec, { get: (def, use) => this.picture(def, use, 'near', range) });
+		return this.render(state, rec, 'near', range);
 	}
 
 	// --- other pictures of the document -----------------------------------------------------------------------------
@@ -787,9 +799,7 @@ export class Player {
 		const there = this.pictures(rec, 'copy', range);
 		if (there === 'missing' || (there === 'close' && v.sent === 'stand-in')) return;
 		const exact = there === 'ready';
-		const tex = this.x.draw(state, rec, {
-			get: (def, use) => this.picture(def, use, exact ? 'none' : 'copy', range),
-		});
+		const tex = this.render(state, rec, 'copy', range);
 		const picture = tex
 			? this.display.read(tex, v.want.max, this.view.display)
 			: { width: 1, height: 1, data: new Uint8ClampedArray([0, 0, 0, 255]) };

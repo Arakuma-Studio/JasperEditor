@@ -47,11 +47,11 @@ function expected(color: VideoColor, alpha: boolean): number[] {
 	return out;
 }
 
-describe.runIf(CHROME)('decoded frames', () => {
+describe.runIf(CHROME)('drawing', () => {
 	let browser: Browser;
 	let page: Page;
 	beforeAll(async () => {
-		const script = await bundleForBrowser(join(here, 'video-gl.entry.ts'));
+		const script = await bundleForBrowser(join(here, 'gl.entry.ts'));
 		browser = await chromium.launch({ executablePath: CHROME!, args: SWIFTSHADER_ARGS });
 		page = await browser.newPage();
 		await page.addScriptTag({ content: script });
@@ -70,5 +70,12 @@ describe.runIf(CHROME)('decoded frames', () => {
 		const off = got.map((v, i) => Math.abs(v - want[i]!));
 		// (half a code of rounding, and the 8 bits a graphics card gives a colour)
 		expect(Math.max(...off)).toBeLessThanOrEqual(0.51);
+	});
+
+	it('a stand-in leaves nothing behind when the right picture comes', async () => {
+		expect(await page.evaluate(() => globalThis.standInThenRight())).toEqual([
+			[255, 0, 0, 255],
+			[0, 255, 0, 255],
+		]);
 	});
 });

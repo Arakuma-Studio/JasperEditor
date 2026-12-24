@@ -19,7 +19,11 @@ import { type Program, Programs } from './programs.ts';
 import { type Tex, Textures } from './textures.ts';
 
 /** Pictures from outside the program. Null = not here yet. */
-export type Pictures = { get(def: SourceDef, use: SourceUse): Tex | null };
+export type Pictures = {
+	get(def: SourceDef, use: SourceUse): Tex | null;
+	/** Set when one of them only stands in for the right one: nothing made of it is kept. */
+	loose?: boolean;
+};
 
 type Shape = {
 	def: PassShape;
@@ -41,6 +45,8 @@ export class RangeState {
 	/** Results by pass key. */
 	kept = new Map<number, Tex>();
 	last = new Set<number>();
+	/** What is kept was drawn from stand-ins: not for the next frame. */
+	loose = false;
 	readonly meshes = new Map<number, Mesh>();
 	constructor(readonly tables: RangeTables) {}
 }
@@ -213,6 +219,7 @@ export class Executor {
 	draw(r: RangeState, rec: FrameRecord, pictures: Pictures): Tex | null {
 		const { passes } = rec;
 		const { sources } = r.tables;
+		if (r.loose) this.renew(r);
 		// From the output back: what is not kept has to be drawn, and what that reads.
 		const made: (Tex | null)[] = passes.map((p) => r.kept.get(p.key) ?? null);
 		const need = new Uint8Array(passes.length);
@@ -283,8 +290,15 @@ export class Executor {
 		for (const t of r.kept.values()) if (!now.has(t)) this.textures.give(t);
 		r.kept = kept;
 		r.last = new Set(passes.map((p) => p.key));
+		r.loose = !!pictures.loose;
 		this.forget(r, rec);
 		return rec.output === EMPTY ? null : get(rec.output);
+	}
+
+	private renew(r: RangeState): void {
+		for (const t of new Set(r.kept.values())) this.textures.give(t);
+		r.kept.clear();
+		r.last.clear();
 	}
 
 	private fits(t: Tex, p: PassRecord, r: RangeState, mips: boolean): boolean {

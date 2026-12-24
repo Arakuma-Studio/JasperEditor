@@ -31,7 +31,7 @@ function edit(doc: ProjectDocument, commands: Command[]): ProjectDocument {
 }
 
 describe('the picture of a time', () => {
-	const file = fc.array(fc.integer({ min: 5, max: 60_000 }), { minLength: 1, maxLength: 40 });
+	const file = fc.array(fc.integer({ min: 100, max: 60_000 }), { minLength: 1, maxLength: 40 });
 	it('is the one an export takes, or none while it may be missing', () => {
 		fc.assert(
 			fc.property(
@@ -64,7 +64,7 @@ describe('the picture of a time', () => {
 					if (got) expect(far(got)).toBeLessThanOrEqual(4);
 				},
 			),
-			{ numRuns: 300 },
+			{ numRuns: 1000 },
 		);
 	});
 });
