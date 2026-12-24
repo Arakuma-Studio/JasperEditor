@@ -663,6 +663,7 @@ impl Programme {
 
     /// The samples of blocks, side by side.
     fn blocks(&self, s: &Stream, list: &[usize]) -> Result<Vec<Block>, String> {
+        crate::proc::go_on()?;
         let mut out: Vec<Option<Block>> = {
             let mut m = lock(&self.memory);
             list.iter().map(|b| m.get(s.keys[*b])).collect()

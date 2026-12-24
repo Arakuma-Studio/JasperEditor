@@ -342,6 +342,7 @@ export async function createCoreServices(
 		...(opts.log ? { log: opts.log } : {}),
 	});
 	idle.register(exportsSvc.ahead.source);
+	idle.register(exportsSvc.soundAhead.source);
 	const offIdle = [
 		leases.onChange((c) => (c.kind === 'acquired' ? idle.opened(c.projectId) : idle.closed(c.projectId))),
 		projects.onChange((c) => {

@@ -3,13 +3,19 @@
 import { spawnSync } from 'node:child_process';
 import { readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { type AudioClip, FLICKS_PER_SECOND } from '@jasper/project';
+import type { ExportResult, ExportSettings } from '@jasper/api';
+import { mgRegistry } from '@jasper/mg-templates';
+import { type AudioClip, defaultRegistries, FLICKS_PER_SECOND } from '@jasper/project';
 import { measureLoudness } from '@jasper/testkit/oracle';
 import type { FastifyInstance } from 'fastify';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type MixdownOptions, renderMixdown } from '../src/audio/mixdown.ts';
 import { resolveAudioBinary } from '../src/audio/native/binary.ts';
+import { nativeJob } from '../src/audio/native/job.ts';
+import { NativeAudioSession } from '../src/audio/native/session.ts';
+import type { IdleSource } from '../src/idle/service.ts';
 import { audioWorld } from '../src/sound-design/bed.ts';
+import { checkSequence } from '../src/sound-design/check.ts';
 import { Ffmpeg } from '../src/tools/ffmpeg.ts';
 import { coreServices } from '../src/tools/services.ts';
 import { TEST_FFMPEG } from './fixtures.ts';
@@ -242,6 +248,89 @@ describe.skipIf(!binary)('native audio engine', () => {
 		expect(mixed.path).toBeNull();
 		const heard = measureLoudness(mixed.encoded!.file).integrated;
 		expect(Math.abs(heard - mixed.encoded!.loudness.integrated)).toBeLessThan(0.11);
+	}, 240_000);
+
+	it('a cancelled session writes what it finished', async () => {
+		const b = new DocBuilder();
+		const mediaId = b.addMedia(await register(app, files['noise.wav']!));
+		b.tx([{ type: 'clip.place', source: { mediaId }, at: 0, tracks: { audio: 'A1' }, ref: '$c' }]);
+		const { ffmpeg: ff, registry } = coreServices(app);
+		const { snapshot, media } = await audioWorld(b.doc, b.seqId, registry);
+		const parts = [{ snapshot, start: 0, length: 480_000 }];
+		const cacheDir = join(dir, 'pcm-4');
+		const { job, pack } = await nativeJob({ ff, cacheDir, parts, media, soxr: true, keep: true });
+		const stop = new AbortController();
+		const session = new NativeAudioSession(binary!, job, { signal: stop.signal, background: 1 });
+		await session.mix();
+		const pass = session.pass({ gainDb: 3, ceilingDb: -1, correction: null });
+		stop.abort();
+		await expect(pass).rejects.toMatchObject({ code: 'JOB_CANCELLED' });
+		await session.ended;
+		expect(statSync(pack!).size).toBeGreaterThan(1000);
+	}, 60_000);
+
+	it('prepares the sound of the next export and the next Sound Check while the editor is idle', async () => {
+		const b = await busyDoc();
+		const core = coreServices(app);
+		const { exports, queue, idle } = core;
+		const sources = [...(idle as unknown as { sources: Set<IdleSource> }).sources];
+		const ask = async () => {
+			const project = { projectId: b.doc.projectId, document: b.doc, revision: b.revision };
+			const plans = sources.map((s) =>
+				s.plan({ ...project, sequenceId: b.seqId }, new AbortController().signal),
+			);
+			return (await Promise.all(plans)).flat();
+		};
+		const kept = () => {
+			const all = readdirSync(core.ffmpeg.bins.audio!.cacheDir, { recursive: true }) as string[];
+			return all.filter((f) => f.endsWith('meters')).sort();
+		};
+		const normalize = { targetLufs: -24, truePeakDb: -1 };
+		const settings: ExportSettings = {
+			...{ sequenceId: b.seqId, range: { type: 'entire' }, container: 'm4a', engine: 'auto' },
+			destination: { type: 'download' },
+			audio: { codec: 'aac', bitrateKbps: 128, sampleRate: 48_000, channels: 2, normalize },
+		};
+		const start = async () => {
+			const request = { envelope: b.envelope(), sequenceId: b.seqId, settings };
+			const { state, error, result } = await queue.wait((await exports.start(request)).id);
+			expect(state, JSON.stringify(error)).toBe('succeeded');
+			return result as ExportResult;
+		};
+		await start();
+		const before = await ask();
+		expect(before.map((t) => t.job.kind)).toEqual(['export-sound', 'sound-check-ahead']);
+		b.tx([{ type: 'clip.addSolid', at: 0, duration: 100, track: 'V3', color: [0, 1, 0, 1] }]);
+		expect((await ask()).map((t) => t.key)).toEqual(before.map((t) => t.key));
+		const clip = Object.values(b.doc.sequences[b.seqId]!.clips).find((c) => c.start === 100)!;
+		b.tx([{ type: 'audio.setGain', clipIds: [clip.id], mode: 'set', db: -7 }]);
+		for (const t of await ask()) {
+			expect(before.map((x) => x.key)).not.toContain(t.key);
+			const { state, error } = await queue.wait(queue.submit({ ...t.job, priority: 'background' }).id);
+			expect(state, JSON.stringify(error)).toBe('succeeded');
+		}
+		expect((await start()).audioLoudness).toMatchObject({
+			deliveryReused: true,
+			loudnessPasses: 1,
+			encodePasses: 1,
+		});
+		const meters = kept();
+		expect(meters.length).toBeGreaterThan(0);
+		await checkSequence(
+			b.doc,
+			b.doc.sequences[b.seqId]!,
+			{
+				projectId: b.doc.projectId,
+				revision: 1,
+				preset: 'web',
+				exportAudio: { codec: 'aac', bitrateKbps: 128 },
+			},
+			{
+				...{ ff: core.ffmpeg, registry: core.registry, mgTemplates: mgRegistry },
+				...{ registries: defaultRegistries(mgRegistry), scratchDir: tempAppdir('jasper-check-') },
+			},
+		);
+		expect(kept()).toEqual(meters);
 	}, 240_000);
 });
 

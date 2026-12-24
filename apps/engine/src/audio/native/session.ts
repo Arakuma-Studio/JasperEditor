@@ -3,7 +3,7 @@
 import type { ChildProcess } from 'node:child_process';
 import type { LoudnessSummary } from '@jasper/audio-dsp';
 import { z } from 'zod';
-import { spawnTool, ToolError } from '../../tools/process.ts';
+import { spawnTool, ToolError, terminateTree } from '../../tools/process.ts';
 import type { DeliveryParams, EncodedMeasure } from '../deliver.ts';
 import { DELIVERY_LIMITS } from '../deliver.ts';
 
@@ -40,6 +40,12 @@ const Answer = z.object({ id: z.number(), result: z.unknown().optional(), error:
 /** Longest answer line (the hops of a day of overshoots stay under it). */
 const MAX_LINE = 256 * 1024 * 1024;
 
+/** A cancelled session has this long to write what it finished. */
+const STOP_GRACE_MS = 5000;
+
+/** The lowest priority: work nobody waits for. */
+const BACKGROUND_NICE = 19;
+
 type Waiting = { resolve(v: unknown): void; reject(e: Error): void };
 
 export class NativeAudioSession {
@@ -51,25 +57,35 @@ export class NativeAudioSession {
 	/** Settles when the process is gone. */
 	readonly ended: Promise<void>;
 
+	/** `background`: at the lowest priority on this many threads. */
 	constructor(
 		binary: string,
 		job: unknown,
-		private readonly o: {
-			signal?: AbortSignal | undefined;
-			onSpawn?: ((child: ChildProcess) => void) | undefined;
-		},
+		private readonly o: { signal?: AbortSignal | undefined; background?: number | undefined },
 	) {
+		// (glibc would keep every freed large block of every thread: they go back to the system at once)
+		const env: NodeJS.ProcessEnv = { ...process.env, MALLOC_MMAP_THRESHOLD_: '1000000' };
+		if (o.background) env.JASPER_AUDIO_THREADS = String(o.background);
 		this.child = spawnTool(binary, ['session'], {
 			stdin: 'pipe',
-			// (glibc would keep every freed large block of every thread: they go back to the system at once)
-			env: { ...process.env, MALLOC_MMAP_THRESHOLD_: '1000000' },
-			...(o.signal ? { signal: o.signal } : {}),
-			...(o.onSpawn ? { onSpawn: o.onSpawn } : {}),
+			env,
+			...(o.background ? { nice: BACKGROUND_NICE } : {}),
 		});
+		// A cancelled session is not killed: it stops by itself when its stdin ends, and keeps what it finished.
+		const cancel = () => {
+			this.close();
+			const kill = setTimeout(() => void terminateTree(this.child), STOP_GRACE_MS);
+			kill.unref();
+			void this.ended.then(() => clearTimeout(kill));
+			this.fail(new ToolError('JOB_CANCELLED', 'Cancelled'));
+		};
+		if (o.signal?.aborted) setImmediate(cancel);
+		else o.signal?.addEventListener('abort', cancel, { once: true });
 		this.ended = new Promise((resolve) => {
 			this.child.once('error', () => resolve());
 			this.child.once('close', () => resolve());
 		});
+		void this.ended.then(() => o.signal?.removeEventListener('abort', cancel));
 		this.child.stderr?.setEncoding('utf8').on('data', (c: string) => {
 			this.stderr = (this.stderr + c).slice(-4000);
 		});

@@ -114,7 +114,18 @@ export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promi
 	}
 	const { pack } = job;
 	if (pack) await saving.get(pack);
-	const session = new NativeAudioSession(audio.binary, job.job, { signal: o.signal, onSpawn: o.onSpawn });
+	const session = new NativeAudioSession(audio.binary, job.job, {
+		signal: o.signal,
+		background: o.background,
+	});
+	const close = () => {
+		session.close();
+		if (!pack) return;
+		const saved = session.ended.then(() => {
+			if (saving.get(pack) === saved) saving.delete(pack);
+		});
+		saving.set(pack, saved);
+	};
 	try {
 		// (the sources decode while the JavaScript mixer is busy)
 		if (job.stems.length > 0) await Promise.all([session.decode(), renderClips(o, job.stems, mixClip)]);
@@ -145,17 +156,10 @@ export async function startNativeMix(o: MixdownOptions, mixClip: MixClip): Promi
 			},
 			reduction: (p) => session.reduction(p, Math.ceil(length / Math.max(1, Math.round(sampleRate / 100)))),
 			use: { native: true, clips: job.stems.map((s) => ({ clipId: s.clip.clipId, reason: s.reason })) },
-			close: () => {
-				session.close();
-				if (!pack) return;
-				const saved = session.ended.then(() => {
-					if (saving.get(pack) === saved) saving.delete(pack);
-				});
-				saving.set(pack, saved);
-			},
+			close,
 		};
 	} catch (e) {
-		session.close();
+		close();
 		throw e;
 	}
 }

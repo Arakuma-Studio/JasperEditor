@@ -206,6 +206,7 @@ import {
 	smartCodecOf,
 	smartPieces,
 } from './smart.ts';
+import { SoundAhead } from './sound-ahead.ts';
 import {
 	CREDITS_DIR,
 	CREDITS_FILE_RE,
@@ -398,6 +399,7 @@ export class ExportService {
 			this.withRequestCleanup(ctx, () => this.runExport(ctx)),
 		);
 		this.deps.queue.registerRunner('export-chunk', this.ahead.run);
+		this.deps.queue.registerRunner('export-sound', this.soundAhead.run);
 		this.deps.queue.registerRunner('still', (ctx) => this.withRequestCleanup(ctx, () => this.runStill(ctx)));
 		this.deps.queue.registerRunner('still-sheet', (ctx) =>
 			this.withRequestCleanup(ctx, () => this.runStillSheet(ctx)),
@@ -1328,6 +1330,7 @@ export class ExportService {
 		const planned = await this.planOnce(req);
 		if (planned.plan.path === 'gpu')
 			await this.ahead.remember(planned.document.projectId, req.sequenceId, req.settings).catch(() => {});
+		await this.soundAhead.remember(req, planned).catch(() => {});
 		const file = await this.storeRequest({ kind: 'export', request: req });
 		const cores = this.deps.queue.totalSlots;
 		const seqName = sequenceName(planned);
@@ -2712,7 +2715,12 @@ export class ExportService {
 	private async renderAudio(
 		planned: PlannedExport,
 		ctx: JobContext,
-		opts: { deliver?: boolean; onProgress?: (fraction: number, stage: string) => void } = { deliver: true },
+		opts: {
+			deliver?: boolean;
+			/** `MixdownOptions.background`. */
+			background?: number;
+			onProgress?: (fraction: number, stage: string) => void;
+		} = { deliver: true },
 	): Promise<MixdownResult> {
 		ctx.progress(0, { stage: 'Mixing audio' });
 		const o = planned.output;
@@ -2783,6 +2791,7 @@ export class ExportService {
 						}
 					: {}),
 				scratchDir,
+				...(opts.background ? { background: opts.background } : {}),
 				signal: ctx.signal,
 				onSpawn: ctx.trackChild,
 				onProgress,
@@ -3829,6 +3838,26 @@ export class ExportService {
 			} finally {
 				await rm(dir, { recursive: true, force: true });
 			}
+		},
+	});
+
+	/** The sound of the next export, rendered while the editor is idle. */
+	readonly soundAhead: SoundAhead = new SoundAhead({
+		dir: () => join(this.deps.rendersDir, '.last'),
+		available: () => !!this.deps.ff.bins.audio?.binary,
+		plan: ({ document, revision, sequenceId, settings }) =>
+			this.planOnce({ envelope: { revision, document: adoptDocument(document) }, sequenceId, settings }),
+		inputs: (p) => {
+			const { audioClips, audioMix } = p.snapshot;
+			const files = audioClips.map((c) => {
+				const r = p.media[c.mediaId]?.record;
+				return r && [r.fingerprint, r.sizeBytes, r.mtimeMs];
+			});
+			const { durationSec, normalize } = p.output;
+			return [audioClips, audioMix, files, p.range, durationSec, normalize, deliveryCodecOf(p)];
+		},
+		render: async (ctx, planned) => {
+			await this.renderAudio(planned, ctx, { deliver: true, background: ctx.slots });
 		},
 	});
 

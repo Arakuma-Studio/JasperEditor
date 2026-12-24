@@ -83,7 +83,14 @@ export type MixdownOptions = {
 	parallel?: number;
 	/** With `deliver`: the caller only needs the encoded audio; when the result has `encoded` it may have no `path`. */
 	encodedOnly?: boolean;
+	/**
+	 * Asked before the native engine writes a normalised mix, with a name of its samples: false = the caller does not
+	 * need the file (the result has no `path`).
+	 */
+	wanted?(content: string): Promise<boolean>;
 	scratchDir: string;
+	/** Work nobody waits for: the native engine renders at the lowest priority on this many threads. */
+	background?: number;
 	signal?: AbortSignal;
 	onSpawn?(child: import('node:child_process').ChildProcess): void;
 	onProgress?(fraction: number, stage: string): void;
@@ -579,7 +586,7 @@ async function deliver(
 			soxr: await hasSoxr(o.ff),
 			scratchDir: o.scratchDir,
 			...(out ? { write, outPath: out } : {}),
-			...(native ? { engine: native.engine, encodedOnly: o.encodedOnly } : {}),
+			...(native ? { engine: native.engine, encodedOnly: o.encodedOnly, wanted: o.wanted } : {}),
 			contentHash: p1.contentHash ?? undefined,
 			...(o.parallel && out ? { parallel: o.parallel } : {}),
 			...(runner ? { runner } : {}),

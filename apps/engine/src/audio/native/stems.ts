@@ -12,7 +12,10 @@ import { NativeAudioSession } from './session.ts';
 /** Seconds per window. */
 const WINDOW = 60;
 
-export type NativeStemsOptions = Pick<MixdownOptions, 'ff' | 'snapshot' | 'media' | 'signal' | 'onSpawn'> & {
+export type NativeStemsOptions = Pick<
+	MixdownOptions,
+	'ff' | 'snapshot' | 'media' | 'signal' | 'background'
+> & {
 	soxr: boolean;
 	startSample: number;
 	samples: number;

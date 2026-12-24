@@ -141,6 +141,7 @@ import {
 	layerFindings,
 } from './check-findings.ts';
 import type { EngineCueSources } from './engine-cues.ts';
+import { readKeptMeters } from './kept-meters.ts';
 import {
 	gainReport,
 	levelOptions,
@@ -230,6 +231,8 @@ export type CheckEnv = {
 	onSpawn?(child: import('node:child_process').ChildProcess): void;
 	onProgress?(fraction: number, stage: string): void;
 	jobId?: string;
+	/** Prepares a check nobody waits for yet: `MixdownOptions.background`, one part after the other. */
+	background?: number;
 	/** P6-E8: the engine's reference profiles (a check compares with the sequence's or the request's). */
 	profiles?: { get(id: string): Promise<ReferenceProfile | null> } | undefined;
 };
@@ -573,6 +576,27 @@ export async function checkSequence(
 	opts: CheckOptions,
 	env: CheckEnv,
 ): Promise<SoundCheckReport> {
+	return (await runCheck(doc, seq, opts, env, false))!;
+}
+
+/** Renders and measures what a check of `seq` with these options reads, and leaves it in the cache. */
+export async function prepareCheck(
+	doc: ProjectDocument,
+	seq: Sequence,
+	opts: CheckOptions,
+	env: CheckEnv,
+): Promise<void> {
+	await runCheck(doc, seq, opts, env, true);
+}
+
+/** `measureOnly`: stops when everything is rendered and measured (null). */
+async function runCheck(
+	doc: ProjectDocument,
+	seq: Sequence,
+	opts: CheckOptions,
+	env: CheckEnv,
+	measureOnly: boolean,
+): Promise<SoundCheckReport | null> {
 	const t0 = Date.now();
 	const timings: Record<string, number> = {};
 	const lap = (k: string, since: number) => {
@@ -943,6 +967,7 @@ export async function checkSequence(
 			outputLayout: layout,
 			scratchDir: env.scratchDir,
 			signal,
+			...(env.background ? { background: env.background } : {}),
 			...(env.onSpawn ? { onSpawn: env.onSpawn } : {}),
 			runner: workers.runner,
 			mixClip: (req) => workers.mixPass1(req),
@@ -958,29 +983,36 @@ export async function checkSequence(
 				}),
 			...o,
 			onProgress: (f) => {
-				if (f >= 0.6) mixing();
+				if (f >= 0.6 && !env.background) mixing();
 			},
 		});
 	const deliver = async () => {
 		const from = Date.now();
 		if (normalize) {
-			const mix = await master({
-				normalize,
-				deliver: opts.exportAudio ? checkDeliveryCodec(opts.exportAudio, sr, channels) : null,
-				reduction: true,
-			});
-			mixing();
-			const encoded = mix.normalized!.delivery.encoded;
-			if (encoded) await rm(encoded, { force: true });
-			const meters = await workers.measureStem({
+			const request = (path: string, content?: string): StemMeterRequest => ({
 				sampleRate: sr,
 				channels,
 				start: rangeStart,
 				samples: rangeSamples,
-				source: { kind: 'file', path: mix.path!, headerBytes: WAV_F32_HEADER_BYTES },
+				source: { kind: 'file', path, headerBytes: WAV_F32_HEADER_BYTES, ...(content ? { content } : {}) },
 				delivered,
 			});
-			await rm(mix.path!, { force: true });
+			const of: { content?: string; meters?: StemMeters | null } = {};
+			const mix = await master({
+				normalize,
+				deliver: opts.exportAudio ? checkDeliveryCodec(opts.exportAudio, sr, channels) : null,
+				reduction: true,
+				wanted: async (name) => {
+					of.content = name;
+					of.meters = await readKeptMeters(env.ff, request('', name));
+					return !of.meters;
+				},
+			});
+			mixing();
+			const encoded = mix.normalized!.delivery.encoded;
+			if (encoded) await rm(encoded, { force: true });
+			const meters = of.meters ?? (await workers.measureStem(request(mix.path!, of.content)));
+			if (mix.path) await rm(mix.path, { force: true });
 			lap('delivery', from);
 			return { mix, meters };
 		}
@@ -1003,44 +1035,45 @@ export async function checkSequence(
 			const key = [...stemIds[s]].sort().join('|');
 			groups.set(key, [...(groups.get(key) ?? []), s]);
 		}
-		await Promise.all(
-			[...groups.values()].map(async (stems) => {
-				const mix = stems.includes('mix');
-				const request: StemMeterRequest = {
-					sampleRate: sr,
-					channels,
-					start: renderStart,
-					samples: renderEnd - renderStart,
-					source: {
-						kind: 'stem',
-						snapshot: mixSnapshot,
-						media: world.mediaFiles,
-						clipIds: mix ? null : [...stemIds[stems[0]!]],
-						layout,
+		await pool([...groups.values()], env.background ? 1 : groups.size, async (stems) => {
+			const mix = stems.includes('mix');
+			const request: StemMeterRequest = {
+				sampleRate: sr,
+				channels,
+				start: renderStart,
+				samples: renderEnd - renderStart,
+				source: {
+					kind: 'stem',
+					snapshot: mixSnapshot,
+					media: world.mediaFiles,
+					clipIds: mix ? null : [...stemIds[stems[0]!]],
+					layout,
+				},
+				background: env.background,
+			};
+			// (finding clicks takes longer than the rest: on a worker of its own when rendering the stem twice costs little)
+			const clicky = CLICK_STEMS.some((s) => stems.includes(s));
+			const apart = clicky && !!env.ff.bins.audio?.binary;
+			const measureLevels = () =>
+				workers.measureStem(
+					{
+						...request,
+						clicks: clicky && !apart,
+						presence: stems.some((s) => s === 'sfx' || s === 'music' || s === 'dialogue'),
+						...(stems.includes('sfx') ? { captures: captures.map((c) => ({ a: c.a, n: c.n })) } : {}),
+						// without normalisation the mix is delivered as it is: its true peak per hop bounds what a gain fix may
+						// add where a sound plays (`planSoundCheckFixes`)
+						...(mix && !normalize ? { truePeakHop: hop, delivered } : {}),
 					},
-				};
-				// (finding clicks takes longer than the rest: on a worker of its own when rendering the stem twice costs little)
-				const clicky = CLICK_STEMS.some((s) => stems.includes(s));
-				const apart = clicky && !!env.ff.bins.audio?.binary;
-				const [levels, clicks] = await Promise.all([
-					workers.measureStem(
-						{
-							...request,
-							clicks: clicky && !apart,
-							presence: stems.some((s) => s === 'sfx' || s === 'music' || s === 'dialogue'),
-							...(stems.includes('sfx') ? { captures: captures.map((c) => ({ a: c.a, n: c.n })) } : {}),
-							// without normalisation the mix is delivered as it is: its true peak per hop bounds what a gain fix may
-							// add where a sound plays (`planSoundCheckFixes`)
-							...(mix && !normalize ? { truePeakHop: hop, delivered } : {}),
-						},
-						mix ? (f) => progress(0.05 + 0.4 * f, 'Rendering the mix and its stems') : undefined,
-					),
-					apart ? workers.measureStem({ ...request, clicks: 'only' }) : null,
-				]);
-				decoders += levels.decoders + (clicks?.decoders ?? 0);
-				for (const s of stems) stemMeters[s] = { ...levels, clicks: (clicks ?? levels).clicks };
-			}),
-		);
+					mix ? (f) => progress(0.05 + 0.4 * f, 'Rendering the mix and its stems') : undefined,
+				);
+			const measureClicks = () => (apart ? workers.measureStem({ ...request, clicks: 'only' }) : null);
+			const [levels, clicks] = env.background
+				? [await measureLevels(), await measureClicks()]
+				: await Promise.all([measureLevels(), measureClicks()]);
+			decoders += levels.decoders + (clicks?.decoders ?? 0);
+			for (const s of stems) stemMeters[s] = { ...levels, clicks: (clicks ?? levels).clicks };
+		});
 		lap('stems', from);
 	};
 	const prepare = async () => {
@@ -1070,8 +1103,8 @@ export async function checkSequence(
 		return { derived, measured };
 	};
 	// (this thread's own work, once the workers have theirs)
-	const prepared = mixed.then(() => new Promise(setImmediate)).then(prepare);
-	prepared.catch(() => undefined); // (reported where it is awaited)
+	const prepared = measureOnly ? null : mixed.then(() => new Promise(setImmediate)).then(prepare);
+	prepared?.catch(() => undefined); // (reported where it is awaited)
 	const [{ mix: master1, meters: normalized }] = await Promise.all([
 		deliver().finally(mixing),
 		measureStems(),
@@ -1124,6 +1157,7 @@ export async function checkSequence(
 			};
 		lap('fix', t);
 	}
+	if (!prepared) return null;
 	// curves over the range: index 0 = rangeStart
 	const crop = (c: Float32Array, off: number) => c.subarray(off, off + rangeHops);
 	const mixMomentary = crop(loudnessCurve(finalCurves, 0.4), finalOffsetHops);
