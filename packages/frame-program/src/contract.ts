@@ -13,7 +13,7 @@
 // 5. Vertex attributes are never used. A pass without `vertex` is one triangle that covers the target:
 //    `p = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); v_uv = p; gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);`
 // 6. GLSL is ES 3.00. Needed extensions: EXT_color_buffer_float, EXT_float_blend. The planner never uses a name a
-//    native driver reserves (the package's own test compiles every program without ANGLE).
+//    native driver reserves (`scripts/catalogue-programs.ts` lists every program for a driver to compile).
 // 7. All sizes, regions and paddings are whole pixels.
 
 export const FRAME_PROGRAM_VERSION = 1;
