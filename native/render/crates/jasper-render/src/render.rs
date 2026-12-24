@@ -124,6 +124,16 @@ struct Solid {
     used: u64,
 }
 
+/// Pixel buffers for reading pictures back: one is filled while the other is read.
+struct Pack {
+    buffers: [u32; 2],
+    /// Layout and type `ReadPixels` is asked for, and its bytes per pixel.
+    read: (u32, u32),
+    bytes: usize,
+    /// These are the stored bytes.
+    direct: bool,
+}
+
 pub struct Renderer {
     /// Free input pictures by size and layout, and the encoder pictures.
     inputs: Vec<Shared>,
@@ -154,7 +164,7 @@ pub struct Renderer {
     /// By wrap, filter and mipmaps.
     samplers: [[[u32; 2]; 2]; 3],
     tables: Grown,
-    pbo: Option<(u32, usize)>,
+    pack: Option<Pack>,
     pub cx: Context,
     size: (u32, u32),
     /// The job of the batch being drawn.
@@ -259,7 +269,7 @@ impl Renderer {
             dummy,
             samplers,
             tables: Grown::default(),
-            pbo: None,
+            pack: None,
             cx,
             size: (0, 0),
             job: 0,
@@ -296,9 +306,9 @@ impl Renderer {
                 o.res = None;
                 o.tex.delete(&self.cx.gl);
             }
-            if let Some((b, _)) = self.pbo.take() {
-                // SAFETY: own buffer, deleted once.
-                unsafe { (self.cx.gl.DeleteBuffers)(1, &b) };
+            if let Some(p) = self.pack.take() {
+                // SAFETY: own buffers, deleted once.
+                unsafe { (self.cx.gl.DeleteBuffers)(2, p.buffers.as_ptr()) };
             }
             (self.size, self.form) = (size, form);
         }
@@ -1162,10 +1172,11 @@ impl Renderer {
         self.bring_in(&list)?;
         let t1 = Instant::now();
         let finish = self.programs.get(&self.cx, &yuv::finish(self.form), None)?;
-        let (rows, store) = match (self.form.rgba, self.form.deep) {
-            (true, deep) => (self.size.1, if deep { Format::Rgba16ui } else { Format::Rgba8 }),
-            (false, deep) => (self.size.1 * 3 / 2, if deep { Format::R16ui } else { Format::R8 }),
+        let store = match (self.form.rgba, self.deep()) {
+            (true, deep) => if deep { Format::Rgba16ui } else { Format::Rgba8 },
+            (false, deep) => if deep { Format::R16ui } else { Format::R8 },
         };
+        let rows = self.rows();
         // The picture before this batch, in case it begins with a repetition.
         if let Some(&last) = self.shown.last() {
             self.outputs.swap(0, last);
@@ -1183,7 +1194,7 @@ impl Renderer {
             at = if i == 0 { 0 } else { at + 1 };
             // Before the drawing: its result is already back in the pool, which making room would empty.
             if self.outputs.len() <= at {
-                let o = self.with_room(|r| Self::shared(&r.cx, r.interop.as_ref().filter(|_| !r.form.rgba), r.size.0, rows, store, true))?;
+                let o = self.with_room(|r| Self::shared(&r.cx, r.interop.as_ref().filter(|_| !r.form.rgba && r.form.planes.is_none()), r.size.0, rows, store, true))?;
                 self.outputs.push(o);
             }
             let (rgb, owned) = self.draw(job).map_err(|mut e| {
@@ -1250,56 +1261,81 @@ impl Renderer {
         unsafe { (self.cx.gl.Finish)() };
     }
 
-    /// Reads picture `i` of the last batch into main memory, as it is stored: 8 or 16 bits, one channel or four.
-    pub fn read_back(&mut self, i: usize, out: &mut Vec<u8>) -> Result<()> {
-        let f = self.form;
-        let (w, h) = (self.size.0 as usize, if f.rgba { self.size.1 as usize } else { self.size.1 as usize * 3 / 2 });
+    /// Starts copying picture `i` of the last batch to main memory. `read_back` takes it; one more may be under way.
+    pub fn start_read(&mut self, i: usize) -> Result<()> {
+        let (rgba, deep) = (self.form.rgba, self.deep());
+        let (w, h) = (self.size.0 as usize, self.rows() as usize);
         let gl = &self.cx.gl;
-        // Bytes of a stored pixel.
-        let own = if f.rgba { 4 } else { 1 } * if f.deep { 2 } else { 1 };
-        // SAFETY: the pixel buffer holds w*h pixels of the layout asked for; the mapping is copied before unmapping.
+        // SAFETY: the pixel buffers hold w*h pixels of the layout asked for.
         unsafe {
             (gl.BindFramebuffer)(FRAMEBUFFER, self.outputs[self.shown[i]].tex.fbo);
-            let (mut layout, mut kind) = (0, 0);
-            (gl.GetIntegerv)(0x8B9B, &mut layout);
-            (gl.GetIntegerv)(0x8B9A, &mut kind);
-            // The stored layout when the driver offers it, else the one that every driver has.
-            let stored = match (f.rgba, f.deep) {
-                (true, false) => (RGBA, UNSIGNED_BYTE),
-                (true, true) => (RGBA_INTEGER, UNSIGNED_SHORT),
-                (false, false) => (RED, UNSIGNED_BYTE),
-                (false, true) => (RED_INTEGER, UNSIGNED_SHORT),
-            };
-            let direct = (layout as u32, kind as u32) == stored;
-            let ((layout, kind), n) = if direct { (stored, own) } else if f.deep { ((RGBA_INTEGER, UNSIGNED_INT), 16) } else { ((RGBA, UNSIGNED_BYTE), 4) };
-            let pbo = match self.pbo {
-                Some(p) if p.1 == n => p.0,
-                last => {
-                    let mut b = last.map_or(0, |l| l.0);
-                    if last.is_none() {
-                        (gl.GenBuffers)(1, &mut b);
+            let p = match &self.pack {
+                Some(p) => p,
+                None => {
+                    let (mut layout, mut kind) = (0, 0);
+                    (gl.GetIntegerv)(0x8B9B, &mut layout);
+                    (gl.GetIntegerv)(0x8B9A, &mut kind);
+                    // The stored layout when the driver offers it, else the one that every driver has.
+                    let stored = match (rgba, deep) {
+                        (true, false) => (RGBA, UNSIGNED_BYTE),
+                        (true, true) => (RGBA_INTEGER, UNSIGNED_SHORT),
+                        (false, false) => (RED, UNSIGNED_BYTE),
+                        (false, true) => (RED_INTEGER, UNSIGNED_SHORT),
+                    };
+                    let direct = (layout as u32, kind as u32) == stored;
+                    let (read, bytes) = if direct { (stored, self.stored_bytes()) } else if deep { ((RGBA_INTEGER, UNSIGNED_INT), 16) } else { ((RGBA, UNSIGNED_BYTE), 4) };
+                    let mut buffers = [0; 2];
+                    (gl.GenBuffers)(2, buffers.as_mut_ptr());
+                    for b in buffers {
+                        (gl.BindBuffer)(PIXEL_PACK_BUFFER, b);
+                        (gl.BufferData)(PIXEL_PACK_BUFFER, (w * h * bytes) as isize, std::ptr::null(), 0x88E9);
                     }
-                    (gl.BindBuffer)(PIXEL_PACK_BUFFER, b);
-                    (gl.BufferData)(PIXEL_PACK_BUFFER, (w * h * n) as isize, std::ptr::null(), 0x88E9);
-                    self.pbo = Some((b, n));
-                    b
+                    self.pack.insert(Pack { buffers, read, bytes, direct })
                 }
             };
-            (gl.BindBuffer)(PIXEL_PACK_BUFFER, pbo);
-            (gl.ReadPixels)(0, 0, w as i32, h as i32, layout, kind, std::ptr::null_mut());
-            let p = (gl.MapBufferRange)(PIXEL_PACK_BUFFER, 0, (w * h * n) as isize, 1).cast::<u8>();
-            if p.is_null() {
+            (gl.BindBuffer)(PIXEL_PACK_BUFFER, p.buffers[i % 2]);
+            (gl.ReadPixels)(0, 0, w as i32, h as i32, p.read.0, p.read.1, std::ptr::null_mut());
+            (gl.BindBuffer)(PIXEL_PACK_BUFFER, 0);
+        }
+        self.cx.check("read back")
+    }
+
+    /// Rows of an output texture.
+    fn rows(&self) -> u32 {
+        self.form.planes.map_or(self.size.1 * if self.form.rgba { 2 } else { 3 } / 2, |p| p.rows(self.size.1))
+    }
+
+    /// Outputs are 16-bit integers.
+    fn deep(&self) -> bool {
+        self.form.planes.map_or(self.form.deep, |p| p.bits > 8)
+    }
+
+    /// Bytes of a stored pixel: 8 or 16 bits, one channel or four.
+    fn stored_bytes(&self) -> usize {
+        (if self.form.rgba { 4 } else { 1 }) * if self.deep() { 2 } else { 1 }
+    }
+
+    /// Gives the picture `start_read` was called for, as it is stored.
+    pub fn read_back(&mut self, i: usize, out: &mut Vec<u8>) -> Result<()> {
+        let Some(p) = &self.pack else { return Err(Error::new("E_INTERNAL", "a picture nobody asked for")) };
+        let len = self.size.0 as usize * self.rows() as usize * p.bytes;
+        let gl = &self.cx.gl;
+        // SAFETY: the buffer has this length; the mapping is copied before unmapping.
+        unsafe {
+            (gl.BindBuffer)(PIXEL_PACK_BUFFER, p.buffers[i % 2]);
+            let from = (gl.MapBufferRange)(PIXEL_PACK_BUFFER, 0, len as isize, 1).cast::<u8>();
+            if from.is_null() {
                 (gl.BindBuffer)(PIXEL_PACK_BUFFER, 0);
                 return Err(Error::new("E_GL", "cannot read a frame back"));
             }
-            let src = std::slice::from_raw_parts(p, w * h * n);
+            let src = std::slice::from_raw_parts(from, len);
             out.clear();
-            if direct {
+            if p.direct {
                 out.extend_from_slice(src);
             } else {
                 // The low bytes of the channels that are stored.
-                let (step, size) = if f.deep { (4, 2) } else { (1, 1) };
-                src.chunks_exact(n).for_each(|p| p.chunks_exact(step).take(own / size).for_each(|c| out.extend_from_slice(&c[..size])));
+                let (step, size) = if self.deep() { (4, 2) } else { (1, 1) };
+                src.chunks_exact(p.bytes).for_each(|c| c.chunks_exact(step).take(self.stored_bytes() / size).for_each(|c| out.extend_from_slice(&c[..size])));
             }
             (gl.UnmapBuffer)(PIXEL_PACK_BUFFER);
             (gl.BindBuffer)(PIXEL_PACK_BUFFER, 0);

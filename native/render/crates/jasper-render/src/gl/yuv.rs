@@ -101,10 +101,54 @@ pub struct Form {
     pub bt2020: bool,
     /// The colours go through the table `u_lut`.
     pub table: bool,
+    /// Instead of all that, separate planes for main memory.
+    pub planes: Option<Planes>,
+}
+
+/// Planes of Y, Cb, Cr and alpha, one directly after the other, little endian: what ffmpeg calls `yuv422p10le`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Planes {
+    /// Pixels that share a chroma sample, across and down.
+    pub shared: (u32, u32),
+    pub bits: u32,
+    pub alpha: bool,
+}
+
+impl Planes {
+    /// Those the encoder of these ffmpeg arguments takes, if a picture of this size can be stored so. A video filter of the
+    /// caller expects RGBA.
+    pub fn of(encoder: &[String], size: (u32, u32)) -> Option<(Self, &str)> {
+        if encoder.iter().any(|a| a.starts_with("-vf") || a.starts_with("-filter")) {
+            return None;
+        }
+        let name = encoder.iter().rposition(|a| a == "-pix_fmt").and_then(|i| encoder.get(i + 1))?;
+        let (alpha, rest) = name.strip_prefix("yuva").map_or_else(|| (false, name.strip_prefix("yuv")), |r| (true, Some(r)));
+        let (layout, bits) = rest?.split_once('p')?;
+        let shared = match layout {
+            "420" => (2, 2),
+            "422" => (2, 1),
+            "444" => (1, 1),
+            _ => return None,
+        };
+        let bits = match bits {
+            "" => 8,
+            "10le" => 10,
+            "12le" => 12,
+            "16le" => 16,
+            _ => return None,
+        };
+        (size.0 % shared.0 == 0 && size.1 % shared.1 == 0).then_some((Self { shared, bits, alpha }, name))
+    }
+
+    /// Rows of the texture that holds them, which is as wide as the picture.
+    pub fn rows(self, height: u32) -> u32 {
+        height * (1 + u32::from(self.alpha)) + height * 2 / (self.shared.0 * self.shared.1)
+    }
 }
 
 /// Fragment shader: the finished picture (premultiplied RGB) in its output form. A 4:2:0 picture is limited range, in a
-/// texture of `height * 3 / 2` rows; its chroma is the mean of 2x2 pixels (centre siting, like the way in).
+/// texture of `height * 3 / 2` rows; its chroma is the mean of 2x2 pixels (centre siting, like the way in). So are planes,
+/// whose alpha is full range.
 pub fn finish(f: Form) -> String {
     let table = if f.table {
         "uniform highp sampler3D u_lut;
@@ -143,6 +187,44 @@ uniform ivec2 u_size;
 out {out} o;
 {table}"
     );
+    if let Some(p) = f.planes {
+        let straight = if f.alpha { "c.a > 0.0 ? c.rgb / c.a : vec3(0.0)" } else { "c.rgb" };
+        let alpha = if f.alpha { "clamp(texelFetch(u_rgb, ivec2(i % u_size.x, i / u_size.x), 0).a, 0.0, 1.0)" } else { "1.0" };
+        let store = if p.bits > 8 { "uvec4(uint(v * TOP + 0.5), 0u, 0u, 1u)" } else { "vec4(floor(v * 255.0 + 0.5) / 255.0, 0.0, 0.0, 1.0)" };
+        let ((x, y), top, unit) = (p.shared, (1u32 << p.bits) - 1, 1u32 << (p.bits - 8));
+        return format!(
+            "{head}const vec3 K = vec3({k});
+const ivec2 S = ivec2({x}, {y});
+const float TOP = {top}.0, UNIT = {unit}.0 / TOP;
+vec3 src(ivec2 p) {{
+  vec4 c = texelFetch(u_rgb, p, 0);
+  return look(clamp({straight}, 0.0, 1.0));
+}}
+void main() {{
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  float v;
+  // The number of the sample behind the luma, and the samples of a chroma plane.
+  int i = (p.y - u_size.y) * u_size.x + p.x, w = u_size.x / S.x, n = w * (u_size.y / S.y);
+  if (p.y < u_size.y) {{
+    v = (16.0 + 219.0 * dot(src(p), K)) * UNIT;
+  }} else if (i < 2 * n) {{
+    bool red = i >= n;
+    if (red) i -= n;
+    ivec2 q = ivec2(i % w, i / w) * S;
+    vec3 c = vec3(0.0);
+    for (int a = 0; a < S.x * S.y; a++) c += src(q + ivec2(a % S.x, a / S.x));
+    c /= float(S.x * S.y);
+    float y = dot(c, K);
+    v = (128.0 + 112.0 * (red ? (c.r - y) / (1.0 - K.r) : (c.b - y) / (1.0 - K.b))) * UNIT;
+  }} else {{
+    i -= 2 * n;
+    v = {alpha};
+  }}
+  o = {store};
+}}
+"
+        );
+    }
     if f.rgba {
         let straight = if f.alpha { "c.a = clamp(c.a, 0.0, 1.0); c.rgb = c.a > 0.0 ? c.rgb / c.a : vec3(0.0);" } else { "c.a = 1.0;" };
         let store = if f.deep { "uvec4(clamp(c, 0.0, 1.0) * 65535.0 + 0.5)" } else { "c" };

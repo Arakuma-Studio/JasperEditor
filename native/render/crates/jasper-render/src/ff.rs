@@ -8,6 +8,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
 
 fn tool(var: &str, name: &str) -> String {
@@ -194,7 +195,10 @@ impl UnitDecoder {
 
 /// Encodes NV12 frames with one of ffmpeg's own encoders into a file.
 pub struct FileWriter {
-    input: Option<ChildStdin>,
+    /// Pictures on their way to the encoder, whose pipe a thread feeds, and their buffers on the way back.
+    input: Option<SyncSender<Vec<u8>>>,
+    used: Receiver<Vec<u8>>,
+    feeder: Option<JoinHandle<std::io::Result<()>>>,
     process: Option<Process>,
     /// Removed unless the file was finished.
     path: Option<PathBuf>,
@@ -211,8 +215,8 @@ impl Drop for FileWriter {
 }
 
 impl FileWriter {
-    /// Writes to `path`, which gets the container `name` stands for. `pixels`: "nv12" or "p010le" (limited range), "rgba" or
-    /// "rgba64le", in the colours `color` names.
+    /// Writes to `path`, which gets the container `name` stands for. `pixels`: "rgba", "rgba64le", or one of ffmpeg's
+    /// YUV formats in limited range, in the colours `color` names.
     pub fn create(path: &Path, name: &Path, size: (u32, u32), fps: (u32, u32), pixels: &str, color: &OutputColor, encoder: &[String]) -> Result<Self> {
         let mut c = command();
         c.args(["-f", "rawvideo", "-pix_fmt", pixels, "-s", &format!("{}x{}", size.0, size.1), "-r", &format!("{}/{}", fps.0, fps.1)]);
@@ -239,15 +243,36 @@ impl FileWriter {
             c.args(["-f", format]);
         }
         c.arg("-y").arg(path);
-        let (process, input, _) = Process::start(c, true, false)?;
-        Ok(Self { input, process: Some(process), path: Some(path.into()) })
+        let (process, pipe, _) = Process::start(c, true, false)?;
+        let Some(mut pipe) = pipe else { return Err(Error::new("E_INTERNAL", "ffmpeg has no input")) };
+        let (input, pictures) = sync_channel::<Vec<u8>>(2);
+        let (back, used) = channel();
+        let feeder = std::thread::Builder::new().name("encoder".into()).spawn(move || {
+            for p in pictures {
+                pipe.write_all(&p)?;
+                let _ = back.send(p);
+            }
+            Ok(())
+        })?;
+        Ok(Self { input: Some(input), used, feeder: Some(feeder), process: Some(process), path: Some(path.into()) })
     }
-    pub fn frame(&mut self, data: &[u8]) -> Result<()> {
-        let Some(i) = &mut self.input else { return Err(Error::new("E_INTERNAL", "encoder already closed")) };
-        i.write_all(data).map_err(|e| self.process.take().map_or_else(|| e.into(), |p| p.failure("the encoder stopped")))
+
+    /// Takes a picture and leaves an old buffer in its place.
+    pub fn frame(&mut self, data: &mut Vec<u8>) -> Result<()> {
+        let Some(i) = &self.input else { return Err(Error::new("E_INTERNAL", "encoder already closed")) };
+        let next = self.used.try_recv().unwrap_or_default();
+        if i.send(std::mem::replace(data, next)).is_ok() { Ok(()) } else { self.fed() }
     }
-    pub fn finish(mut self) -> Result<()> {
+
+    /// Waits until the encoder has every picture, or says why it stopped taking them.
+    fn fed(&mut self) -> Result<()> {
         self.input.take();
+        let r = self.feeder.take().map_or(Ok(Ok(())), JoinHandle::join).map_err(|_| Error::new("E_INTERNAL", "the encoder's feeder panicked"))?;
+        r.map_err(|e| self.process.take().map_or_else(|| e.into(), |p| p.failure("the encoder stopped")))
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.fed()?;
         self.process.take().map_or(Ok(()), Process::finish)?;
         self.path = None;
         Ok(())
