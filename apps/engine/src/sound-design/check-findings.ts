@@ -184,8 +184,8 @@ function transitionAt(seq: Sequence, clipId: string, edge: 'start' | 'end'): Tra
 }
 
 /** The clip on the same track touching an edge (the other side of a cut), if any. */
-function neighbourAt(seq: Sequence, clip: AudioClip, edge: 'start' | 'end'): AudioClip | null {
-	for (const c of audioClipsOf(seq)) {
+function neighbourAt(clips: readonly AudioClip[], clip: AudioClip, edge: 'start' | 'end'): AudioClip | null {
+	for (const c of clips) {
 		if (c.id === clip.id || c.trackId !== clip.trackId || c.enabled === false) continue;
 		if (edge === 'start' ? clipEnd(c) === clip.start : c.start === clipEnd(clip)) return c;
 	}
@@ -308,7 +308,7 @@ function clickFix(
 			return { label: soundCheckMessage('fixLengthenTransition', d), commands };
 		return null;
 	}
-	const other = neighbourAt(ctx.seq, clip, edge);
+	const other = neighbourAt(audioClipsOf(ctx.seq), clip, edge);
 	if (other) {
 		const at = edge === 'start' ? clip.start : clipEnd(clip);
 		const xf = [
@@ -360,12 +360,13 @@ type EdgeRef = {
 /** The audio clip edges of the range the checks judge: not at the sequence's own start or end (those are HEAD / ENDING). */
 function edgesOf(ctx: FindCtx): EdgeRef[] {
 	const out: EdgeRef[] = [];
-	for (const c of audioClipsOf(ctx.seq)) {
+	const clips = audioClipsOf(ctx.seq);
+	for (const c of clips) {
 		if (!ctx.playing.has(c.id)) continue;
 		for (const edge of ['start', 'end'] as const) {
 			const frame = edge === 'start' ? c.start : clipEnd(c);
 			if (frame <= 0 || frame >= ctx.duration || frame < ctx.range.start || frame >= ctx.range.end) continue;
-			const neighbour = neighbourAt(ctx.seq, c, edge);
+			const neighbour = neighbourAt(clips, c, edge);
 			const joint =
 				!!c.remix &&
 				!!neighbour?.remix &&

@@ -87,3 +87,19 @@ JavaScript mixer. The report is the same either way. Stems of the same clips are
 their own, and the cues are derived on the main thread while the workers measure. Trial fixes are checked against a
 document verified once at the start (`verifyDocument`), not in full each time, and the samples around an edit are read
 from the decoded files.
+
+## Measured
+
+A real 12-minute project (43 338 frames, stereo, 48 kHz) on a 24-thread PC with other work on it (load 25–33), sound
+only, through `renderMixdown`. The JavaScript engine took about 81 s, and 137 s for the Sound Check.
+
+| | −14 LUFS, AAC 256 kb/s | no loudness target, AAC |
+|---|---|---|
+| nothing decoded | 8.2 s (7.4 s at load 14–24, pieces of 8 s) | — |
+| sources decoded, nothing kept | 7.0 s (5.3 s at load 14–24, pieces of 8 s) | 5.3 s |
+| the same sound again | 0.28 s | 0.26 s |
+| after the gain of one clip changed | 0.47–0.57 s | 0.39 s |
+
+Encoding AAC is most of a first export (3.3 s at load 14–24, 4.9 s here, on every thread): the floor of any first export
+with this encoder. `jasper-audio` held 813 MB at most. Sound Check: 4.9 s with the results of an export or an earlier
+check, 7.2 s for the first in a process, 10–14 s with nothing kept.
