@@ -177,6 +177,27 @@ describe('Program monitor', () => {
 		expect(session.getState().toggles.activeTool).toBe('selection');
 		textEntryStore.setState({ current: null });
 	});
+
+	it('a press right after a seek is for the layers of the new frame', () => {
+		const { session, seqId, textId } = makeSession();
+		session.transport.seek(100);
+		const { getByTestId } = render(
+			<TransformOverlay
+				session={session}
+				doc={snapshot(session, seqId)}
+				view={{ scale: 0.5, x: 0, y: 0 }}
+				viewport={{ width: 960, height: 540 }}
+				transport={session.transport}
+				monitor={monitorStores.program.getState()}
+				onPan={() => {}}
+			/>,
+		);
+		session.transport.seek(0);
+		const at = { clientX: 480, clientY: 270, button: 0, pointerId: 1 };
+		fireEvent.pointerDown(getByTestId('program-overlay'), at);
+		fireEvent.pointerUp(getByTestId('program-overlay'), at);
+		expect(session.getState().selection.timeline.clips).toEqual([textId]);
+	});
 });
 
 describe('overlay boundaries (AGENTS §0)', () => {
