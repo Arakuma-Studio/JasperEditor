@@ -10,7 +10,9 @@
 // Changes. `beginFrame` answers `hasDamage`: whether Chrome's compositor had anything to redraw. It is the signal Chrome
 // itself uses to decide if the screen is presented again, below every way a page can change (DOM, CSSOM, canvas, WebGL,
 // video, animations, scrolling). The answer belongs to ONE frame: the damage of every frame drawn since the last
-// picture counts, including the ones drawn while the page was still seeking.
+// picture counts, including the ones drawn while the page was still seeking. The frame after a picture always has damage
+// (Chrome's own, from the copy it made), so one more is drawn a microsecond later and its answer ignored, unless the page
+// has anything that lives on frames (`BUSY`) and could have changed in that very one: then the next frame is captured.
 //
 // Order. A picture never depends on the frames drawn before it: `--disable-partial-raster` redraws changed tiles whole,
 // and before a picture the page's layers are thrown away (`resetLayers`), since an animated layer otherwise keeps the
@@ -62,17 +64,35 @@ const SHOT = 2;
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
-/** `IntersectionObserver`s see the layer reset as the page going away: a page that uses them is captured without it. */
-const WATCH_OBSERVERS = `(() => {
+/**
+ * Before the page's scripts. `IntersectionObserver`s see the layer reset as the page going away: a page that uses them is
+ * captured without it. `__jasperBusy`: whether drawing one more frame may change the page by itself.
+ */
+const WATCH = `(() => {
 	const Native = window.IntersectionObserver;
-	if (!Native) return;
-	window.IntersectionObserver = class IntersectionObserver extends Native {
+	if (Native) window.IntersectionObserver = class IntersectionObserver extends Native {
 		constructor(...args) {
 			super(...args);
 			Object.defineProperty(window, '__jasperObserved', { value: true, configurable: true });
 		}
 	};
+	const request = window.requestAnimationFrame.bind(window), cancel = window.cancelAnimationFrame.bind(window);
+	const pending = new Set();
+	window.requestAnimationFrame = (callback) => {
+		const id = request((t) => { pending.delete(id); callback(t); });
+		pending.add(id);
+		return id;
+	};
+	window.cancelAnimationFrame = (id) => { pending.delete(id); cancel(id); };
+	let offscreen = false;
+	const transfer = HTMLCanvasElement.prototype.transferControlToOffscreen;
+	if (transfer) HTMLCanvasElement.prototype.transferControlToOffscreen = function () { offscreen = true; return transfer.call(this); };
+	Object.defineProperty(window, '__jasperBusy', { value: () => offscreen || pending.size > 0 || window.length > 0
+		|| document.getAnimations().some((a) => a.playState === 'running')
+		|| [...document.querySelectorAll('video')].some((v) => !v.paused && !v.ended)
+		|| document.querySelector('animate, animateTransform, animateMotion, set') !== null });
 })();`;
+const BUSY = 'window.__jasperBusy()';
 
 const HIDE = `(() => {
 	const b = document.body;
@@ -226,7 +246,9 @@ export class PageDriver {
 		for (let i = 0; ; i++) {
 			const r = await this.drawFrame({ format: 'png', optimizeForSpeed: true });
 			if (r.screenshotData) {
-				this.damaged = false;
+				const busy = (await this.run(BUSY)) !== false;
+				await this.drawFrame(undefined, 0.001);
+				this.damaged = busy;
 				return pictureOf(r.screenshotData);
 			}
 			if (i === SETTLE_FRAMES) throw new PageError('MG_RENDER_FAILED', 'Chrome returned no picture');
@@ -321,7 +343,7 @@ export class PageDriver {
 			this.send('Runtime.enable'),
 			this.send('Inspector.enable'),
 			this.send('Emulation.setDefaultBackgroundColorOverride', { color: { r: 0, g: 0, b: 0, a: 0 } }),
-			this.send('Page.addScriptToEvaluateOnNewDocument', { source: WATCH_OBSERVERS + (program.init ?? '') }),
+			this.send('Page.addScriptToEvaluateOnNewDocument', { source: WATCH + (program.init ?? '') }),
 		]);
 		if (this.controlled) {
 			const r = await this.send('Emulation.setVirtualTimePolicy', { policy: 'pause' });
@@ -353,11 +375,15 @@ export class PageDriver {
 		this.damaged = true;
 	}
 
-	private async drawFrame(screenshot?: { format: string; optimizeForSpeed: boolean }): Promise<CdpObject> {
-		this.drawn = Math.max(this.drawn + 1, this.clock);
+	/** Draws a frame a step after the last one, or at the clock; with `after`, that many ms after the last one. */
+	private async drawFrame(
+		screenshot?: { format: string; optimizeForSpeed: boolean },
+		after = 0,
+	): Promise<CdpObject> {
+		if (!after) this.drawn = Math.max(this.drawn + 1, this.clock);
 		this.stats.frames++;
 		const r = await this.send('HeadlessExperimental.beginFrame', {
-			frameTimeTicks: this.base + this.drawn / STEPS_PER_MS + NUDGE_MS,
+			frameTimeTicks: this.base + this.drawn / STEPS_PER_MS + NUDGE_MS + after,
 			interval: 1000 / this.program.fps,
 			...(screenshot ? { screenshot } : {}),
 		});
