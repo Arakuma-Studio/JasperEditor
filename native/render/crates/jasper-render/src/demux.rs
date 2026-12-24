@@ -399,6 +399,12 @@ impl Video {
         (0..=s).rev().find(|&k| self.samples[k as usize].key && self.samples[k as usize].pts <= pts).unwrap_or(0)
     }
 
+    /// Frames that depend on the key frame `frame` is decoded from (at most 600 are counted).
+    pub fn group(&self, frame: u32) -> u32 {
+        let k = self.key_before(frame) as usize;
+        self.samples[k + 1..].iter().take(599).position(|s| s.key).map_or_else(|| (self.samples.len() - k).min(600), |n| n + 1) as u32
+    }
+
     /// Reads a sample into `out` as an Annex B access unit (H.264, HEVC) or as stored. Returns whether other frames
     /// may refer to it (false only for H.264 pictures with nal_ref_idc 0).
     pub fn read(&self, sample: u32, out: &mut Vec<u8>) -> Result<bool> {

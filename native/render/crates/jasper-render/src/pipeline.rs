@@ -42,7 +42,7 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
-        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_rgba: 24, stock_least: 18, memory: 0 }, batch: 8, window: 384, device: None, lenient: false, discard: false, memory: 4 << 30 }
+        Self { pool: Config { gpu_lanes: 12, cpu_lanes: 0, cpu_threads: 4, stock: 64, stock_host: 256, stock_rgba: 24, stock_least: 18, memory: 0, host_memory: 4 << 30 }, batch: 8, window: 768, device: None, lenient: false, discard: false, memory: 4 << 30 }
     }
 }
 

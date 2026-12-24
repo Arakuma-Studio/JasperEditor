@@ -166,7 +166,7 @@ pub fn serve(input: &mut dyn Read, output: Box<dyn Write + Send>, opt: &Options,
     let ((ranges, ranges_in), (stills, stills_in)) = (queue(), queue());
     let (ranges_in, stills_in) = (Mutex::new(ranges_in), Mutex::new(stills_in));
     // Stills: a few decoders, one frame at a time.
-    let few = Options { batch: 1, pool: crate::pool::Config { gpu_lanes: 4, cpu_lanes: 0, stock: 8, stock_rgba: 8, ..opt.pool }, memory: opt.memory / 4, ..*opt };
+    let few = Options { batch: 1, pool: crate::pool::Config { gpu_lanes: 4, cpu_lanes: 0, stock: 8, stock_host: 8, stock_rgba: 8, ..opt.pool }, memory: opt.memory / 4, ..*opt };
     std::thread::scope(|sc| -> Result<()> {
         for _ in 0..workers.max(1) {
             sc.spawn(|| worker(&ranges_in, opt, idle, &out, &open));

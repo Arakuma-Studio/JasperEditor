@@ -36,10 +36,12 @@ enum Data {
 }
 
 impl Data {
-    fn device_bytes(&self) -> u64 {
+    /// And whether they are in main memory.
+    fn bytes(&self) -> (u64, bool) {
         match self {
-            Data::Device(b) => b.bytes,
-            _ => 0,
+            Data::Device(b) => (b.bytes, false),
+            Data::Host(v) => (v.len() as u64, true),
+            Data::Pinned(v) => (v.len() as u64, true),
         }
     }
 }
@@ -88,18 +90,17 @@ struct StockState {
 struct Stock {
     state: Mutex<StockState>,
     wake: Condvar,
-    limit: usize,
-    limit_rgba: usize,
-    /// Every lane may hold this many, whatever the others hold.
-    least: usize,
-    /// GPU memory of all lanes together, and its limit.
-    held: Arc<AtomicU64>,
-    quota: u64,
+    cfg: Config,
+    /// Bytes all lanes hold together: on the GPU, in main memory.
+    held: Arc<[AtomicU64; 2]>,
 }
 
 impl Stock {
-    /// `bytes`: GPU memory of one frame (0 = it lies in main memory).
-    fn take(&self, shape: Shape, bytes: u64, cancel: &AtomicBool, make: impl FnOnce() -> Result<Data>) -> Result<Data> {
+    /// `bytes` of one frame, which lies in main memory if `host`.
+    fn take(&self, shape: Shape, bytes: u64, host: bool, cancel: &AtomicBool, make: impl FnOnce() -> Result<Data>) -> Result<Data> {
+        let c = &self.cfg;
+        let (held, quota) = (&self.held[usize::from(host)], if host { c.host_memory } else { c.memory });
+        let limit = if matches!(shape.2, Layout::Rgba | Layout::Rgba16) { c.stock_rgba } else if host { c.stock_host } else { c.stock };
         let mut s = lock(&self.state);
         loop {
             if cancel.load(SeqCst) {
@@ -108,16 +109,16 @@ impl Stock {
             if let Some(i) = s.free.iter().rposition(|f| f.0 == shape) {
                 return Ok(s.free.swap_remove(i).1);
             }
-            let limit = if matches!(shape.2, Layout::Rgba | Layout::Rgba16) { self.limit_rgba } else { self.limit };
-            if s.made < self.least.min(limit) || s.made < limit && self.held.load(SeqCst) + bytes <= self.quota {
+            if s.made < c.stock_least.min(limit) || s.made < limit && held.load(SeqCst) + bytes <= quota {
                 s.made += 1;
-                self.held.fetch_add(bytes, SeqCst);
+                held.fetch_add(bytes, SeqCst);
                 break;
             }
             if let Some(old) = s.free.pop() {
                 // Another size: replaced.
-                self.held.fetch_sub(old.1.device_bytes(), SeqCst);
-                self.held.fetch_add(bytes, SeqCst);
+                let (n, host) = old.1.bytes();
+                self.held[usize::from(host)].fetch_sub(n, SeqCst);
+                held.fetch_add(bytes, SeqCst);
                 drop(old);
                 break;
             }
@@ -173,6 +174,10 @@ pub enum Media {
     File(Arc<ff::FileSource>),
 }
 
+/// Frames per second of the GPU's one decoder, and of a software decoder per thread (1080p H.264, measured).
+const GPU_SPEED: u64 = 700;
+const CPU_SPEED: u64 = 80;
+
 /// Frames of a file one ffmpeg process decodes before the next one starts beside it.
 const FILE_RUN: u32 = 48;
 
@@ -187,6 +192,8 @@ struct Run {
     media: Media,
     /// The job it belongs to was stopped.
     cancel: Arc<AtomicBool>,
+    /// Frames it will probably still decode: the rest of its group of pictures.
+    left: AtomicU64,
     state: Mutex<RunState>,
     wake: Condvar,
 }
@@ -241,12 +248,16 @@ pub struct Config {
     /// Software decoder lanes working next to the GPU (0 = only what the GPU cannot decode).
     pub cpu_lanes: usize,
     pub cpu_threads: u32,
-    /// Decoded frames each lane may hold: 4:2:0 pictures, and RGBA ones from ffmpeg.
+    /// Decoded frames each lane may hold: 4:2:0 pictures on the GPU, in main memory, and RGBA ones from ffmpeg. A software
+    /// lane is slower than the renderer, so it has to be well ahead: a whole group of pictures.
     pub stock: usize,
+    pub stock_host: usize,
     pub stock_rgba: usize,
     pub stock_least: usize,
     /// GPU memory for the decoded frames of all lanes; beyond it a lane gets `stock_least` frames.
     pub memory: u64,
+    /// The same in main memory.
+    pub host_memory: u64,
 }
 
 struct Shared {
@@ -255,7 +266,7 @@ struct Shared {
     cpu: Queue,
     /// The pool ends.
     over: Arc<AtomicBool>,
-    held: Arc<AtomicU64>,
+    held: Arc<[AtomicU64; 2]>,
     open: Mutex<usize>,
     closed: Condvar,
     cfg: Config,
@@ -263,6 +274,16 @@ struct Shared {
     decoded: AtomicU64,
     wanted: AtomicU64,
     runs: AtomicU64,
+}
+
+impl Shared {
+    /// One more frame of `run` was decoded.
+    fn count(&self, run: &Run, gpu: bool) {
+        self.decoded.fetch_add(1, SeqCst);
+        if run.left.fetch_update(SeqCst, SeqCst, |l| l.checked_sub(1)).is_ok() {
+            (if gpu { &self.gpu } else { &self.cpu }).backlog.fetch_sub(1, SeqCst);
+        }
+    }
 }
 
 struct Active {
@@ -352,8 +373,12 @@ impl Pool {
             close(&a.run);
         }
         self.make_room(time, inputs)?;
+        let cost = match &media {
+            Media::Video(v) => v.group(frame).into(),
+            Media::File(_) => FILE_RUN.into(),
+        };
         let slot = Arc::new(Slot::default());
-        let run = Arc::new(Run { media: media.clone(), cancel: self.cancel.clone(), state: Mutex::new(RunState { needs: VecDeque::from([(frame, slot.clone())]), closed: false, kick: false }), wake: Condvar::new() });
+        let run = Arc::new(Run { media: media.clone(), cancel: self.cancel.clone(), left: AtomicU64::new(cost), state: Mutex::new(RunState { needs: VecDeque::from([(frame, slot.clone())]), closed: false, kick: false }), wake: Condvar::new() });
         *lock(&self.shared.open) += 1;
         self.start(run.clone())?;
         self.active.push(Active { source, run, first: frame, last: frame, slot: slot.clone(), used: time });
@@ -405,13 +430,14 @@ impl Pool {
         let s = &self.shared;
         let gpu_ok = s.cuda.is_some() && matches!(run.media, Media::Video(_));
         let to_gpu = gpu_ok && {
-            // The engine with less waiting per unit of speed; software lanes only join in hybrid mode.
+            // The engine that would be done first; software lanes only join in hybrid mode.
+            let cost = run.left.load(SeqCst);
+            let time = |waiting: u64, lanes: u64, speed: u64| (waiting + cost).max(cost * lanes) * 1_000_000 / (lanes * speed);
             let (g, c) = (s.gpu.backlog.load(SeqCst), s.cpu.backlog.load(SeqCst));
-            s.cfg.cpu_lanes == 0 || g * s.cfg.cpu_lanes as u64 * 280 <= c * 800
+            s.cfg.cpu_lanes == 0 || time(g, 1, GPU_SPEED) <= time(c, s.cfg.cpu_lanes as u64, CPU_SPEED * u64::from(s.cfg.cpu_threads))
         };
         let q = if to_gpu { &s.gpu } else { &s.cpu };
-        // One group of pictures per run, about half of it pre-roll and the rest shown.
-        q.backlog.fetch_add(1, SeqCst);
+        q.backlog.fetch_add(run.left.load(SeqCst), SeqCst);
         lock(&q.runs).push_back((run, vec![]));
         q.wake.notify_one();
         self.lane(to_gpu)
@@ -425,7 +451,7 @@ impl Pool {
             return Ok(());
         }
         let sh = s.clone();
-        let stock = Arc::new(Stock { state: Mutex::default(), wake: Condvar::new(), limit: s.cfg.stock, limit_rgba: s.cfg.stock_rgba, least: s.cfg.stock_least, held: s.held.clone(), quota: s.cfg.memory });
+        let stock = Arc::new(Stock { state: Mutex::default(), wake: Condvar::new(), cfg: s.cfg, held: s.held.clone() });
         self.lanes.push(std::thread::Builder::new().name(if gpu { "decode-gpu" } else { "decode-cpu" }.into()).spawn(move || lane(&sh, gpu, &stock))?);
         if gpu { self.made.0 += 1 } else { self.made.1 += 1 }
         Ok(())
@@ -485,7 +511,7 @@ impl Sink for LaneSink {
     fn picture(&mut self, p: &Picture, stream: &Stream) -> Result<()> {
         let layout = if p.deep { Layout::P016 } else { Layout::Nv12 };
         let (width, rows) = (p.width as usize * if p.deep { 2 } else { 1 }, p.height as usize * 3 / 2);
-        let data = self.stock.take((p.width, p.height, layout), (width * rows) as u64, &self.cancel, || self.cuda.alloc_pitch(width, rows).map(Data::Device))?;
+        let data = self.stock.take((p.width, p.height, layout), (width * rows) as u64, false, &self.cancel, || self.cuda.alloc_pitch(width, rows).map(Data::Device))?;
         if let Data::Device(b) = &data {
             self.cuda.copy(&dev_to_dev(p.ptr, p.pitch, b.ptr, b.pitch, width, rows), Some(stream))?;
             // The renderer reads the buffer from another stream.
@@ -530,12 +556,11 @@ fn lane(s: &Arc<Shared>, gpu: bool, stock: &Arc<Stock>) {
             Media::Video(v) => cpu_run(s, v, &run, carried, stock),
             Media::File(f) => file_run(s, f, &run, stock),
         };
-        q.backlog.fetch_sub(1, SeqCst);
+        q.backlog.fetch_sub(run.left.swap(0, SeqCst), SeqCst);
         if let Err(e) = r {
             let held: Vec<Need> = decoder.take().map(|mut d| d.1.sink().expected.drain(..).collect()).unwrap_or_default();
             if gpu && e.code == "E_MEDIA_UNSUPPORTED" {
                 // The software decoder takes over; the frames promised so far come from it.
-                s.cpu.backlog.fetch_add(1, SeqCst);
                 lock(&s.cpu.runs).push_back((run, held));
                 s.cpu.wake.notify_one();
                 if s.cpu.idle.load(SeqCst) == 0 {
@@ -608,7 +633,7 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
             // Pictures nothing refers to and nobody shows are not decoded at all.
             if shown >= from && (reference || shown > frame || d.sink().expected.iter().any(|n| n.0 == shown)) {
                 d.feed(&buf, shown as i64)?;
-                s.decoded.fetch_add(1, SeqCst);
+                s.count(run, true);
             }
             buf.clear();
             p += 1;
@@ -618,7 +643,7 @@ fn gpu_run(s: &Shared, v: &Arc<Video>, run: &Run, stock: &Arc<Stock>, dec: &mut 
 }
 
 fn host_frame(s: &Shared, cancel: &AtomicBool, stock: &Arc<Stock>, size: (u32, u32), layout: Layout, bytes: usize, fill: impl FnOnce(&mut [u8]) -> Result<bool>) -> Result<Option<Arc<Frame>>> {
-    let data = stock.take((size.0, size.1, layout), 0, cancel, || match &s.cuda {
+    let data = stock.take((size.0, size.1, layout), bytes as u64, true, cancel, || match &s.cuda {
         Some((c, _)) => c.alloc_host(bytes).map(Data::Pinned),
         None => Ok(Data::Host(vec![0; bytes])),
     })?;
@@ -669,7 +694,7 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
                 data.truncate(start);
                 continue;
             }
-            s.decoded.fetch_add(1, SeqCst);
+            s.count(run, false);
             if f < frame {
                 skip += 1;
             } else {
@@ -728,7 +753,7 @@ fn cpu_run(s: &Shared, v: &Arc<Video>, run: &Run, carried: Vec<Need>, stock: &Ar
                         if f >= from && (reference || f >= frame || st.expected.iter().any(|n| n.0 == f)) {
                             st.inside.insert(f);
                             drop(st);
-                            s.decoded.fetch_add(1, SeqCst);
+                            s.count(run, false);
                             input.write_all(&data)?;
                         }
                         p += 1;
@@ -771,7 +796,7 @@ fn file_run(s: &Shared, src: &ff::FileSource, run: &Run, stock: &Arc<Stock>) -> 
         let Some((reader, at)) = &mut open else { continue };
         loop {
             let f = host_frame(s, &run.cancel, stock, src.size, layout, src.frame_bytes(), |b| reader.read(b));
-            s.decoded.fetch_add(1, SeqCst);
+            s.count(run, false);
             match f {
                 Ok(Some(f)) => {
                     *at += 1;
