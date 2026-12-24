@@ -49,15 +49,15 @@ export class BakePlans {
 		this.known = new WeakMap();
 	}
 
-	/** Measures what a new snapshot added, the clips around `frame` first. */
-	async prepare(doc: RenderSnapshot, frame: number): Promise<void> {
-		const round = ++this.round;
+	/** Measures what a new snapshot added, the clips around `frame` first. `aside`: of another document than the last. */
+	async prepare(doc: RenderSnapshot, frame: number, aside = false): Promise<void> {
+		const round = aside ? 0 : ++this.round;
 		const { known } = this;
 		const away = ([a, b]: [number, number]) => (frame < a ? a - frame : frame >= b ? frame - b + 1 : 0);
 		const list = [...clipsOf(doc)].filter((c) => !known.has(c.clip));
 		list.sort((a, b) => away(a.span) - away(b.span));
 		// A few at first so that the frame on screen waits for little.
-		for (let i = 0, n = 32; i < list.length && round === this.round; i += n, n = 512) {
+		for (let i = 0, n = 32; i < list.length && (aside || round === this.round); i += n, n = 512) {
 			const part = list.slice(i, i + n);
 			try {
 				await Promise.all(

@@ -52,6 +52,9 @@ function handle(m: ToWorker): void {
 		case 'doc':
 			player.setDoc(m).catch(problem);
 			break;
+		case 'gesture':
+			player.setGesture(m).catch(problem);
+			break;
 		case 'seek':
 			player.seek(m.frame, m.moving);
 			break;

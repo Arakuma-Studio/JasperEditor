@@ -53,6 +53,11 @@ export type ToWorker =
 			left: Refused[];
 			view: ViewOptions;
 	  }
+	/**
+	 * The document as a gesture has it now, this one frame of it: drawn instead of the last `doc` while the playhead
+	 * stands there. `first`: the delta builds on nothing. Null = the gesture is over.
+	 */
+	| { type: 'gesture'; frame: number; doc: { delta: SnapshotDelta; first: boolean } | null }
 	/** Show this frame. `moving`: more follow at once (a scrub), a near picture will do meanwhile. */
 	| { type: 'seek'; frame: number; moving: boolean }
 	/** The transport is at `frame` and plays; `at` = milliseconds of the shared clock (time origin + now). */

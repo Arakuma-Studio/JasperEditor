@@ -56,6 +56,7 @@ import {
 	scrubCopiesSetting,
 } from '../../preview-engine/settings.ts';
 import { EngineCanvas, usePreviewEngine } from '../../preview-engine/use-engine.tsx';
+import { useGesturePictures } from '../../preview-engine/use-gesture-pictures.ts';
 import { useScrubCopies } from '../../preview-engine/use-scrub-copies.ts';
 import { usePlaybackPreviews } from '../../previews/hooks.ts';
 import { registerProgramPerf } from '../../previews/perf.ts';
@@ -301,6 +302,26 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 		fonts: fontCatalog,
 		follower,
 	});
+	useGesturePictures(
+		session,
+		picture.engine,
+		seqId && !mcView && !heard && !derived
+			? (d, frame) =>
+					buildProgramDoc(
+						{
+							doc: d,
+							sequenceId: seqId,
+							range: { start: frame, end: frame + 1 },
+							media,
+							proxyTier: tier,
+							fontCatalog,
+							attachedProxies,
+							autoProxies,
+						},
+						null,
+					)
+			: null,
+	);
 	const options = useMemo<RenderOptions>(
 		() => ({
 			...DEFAULT_RENDER_OPTIONS,

@@ -59,6 +59,7 @@ export class PreviewEngine {
 	private state: PreviewState;
 	private worker: Worker | null = null;
 	private sender = new SnapshotSender();
+	private gesture: SnapshotSender | null = null;
 	private facts: Record<string, VideoFacts> | null = null;
 	private copies: Record<string, string> | null = null;
 	private pages = 0;
@@ -212,6 +213,7 @@ export class PreviewEngine {
 		this.restarts++;
 		// The new worker knows nothing.
 		this.sender = new SnapshotSender();
+		this.gesture = null;
 		this.facts = null;
 		this.copies = null;
 		this.set({ status: 'starting', waiting: false, canvas: document.createElement('canvas') });
@@ -247,6 +249,18 @@ export class PreviewEngine {
 			view: d.view,
 		});
 		this.pages = d.pages ?? 0;
+	}
+
+	/**
+	 * What a gesture makes of one frame, ahead of the document it will end in: `doc` holds nothing but that frame. Null
+	 * when the gesture is over and `setDoc` was given its result.
+	 */
+	setGesture(frame: number, doc: RenderSnapshot | null): void {
+		if (!doc && !this.gesture) return;
+		const first = !this.gesture;
+		this.gesture = doc ? (this.gesture ?? new SnapshotSender()) : null;
+		const delta = doc && this.gesture!.delta(doc);
+		this.send({ type: 'gesture', frame, doc: delta && { delta, first } });
 	}
 
 	seek(frame: number, moving = false): void {

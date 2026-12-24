@@ -57,6 +57,9 @@ const PAGE_BYTES = 512 * 1024 * 1024;
 /** Whole pages kept ready ahead: they are large, and the engine sends them faster than they are shown. */
 const AHEAD_PAGES = 24;
 
+/** The frame a gesture is changing. */
+type Gesture = { frame: number; alone: Alone };
+
 type VideoUse = { file: string; copy: string | null; time: number; pick: Choice };
 
 /** What may stand in for a picture that is not decoded: the same one of a small copy, or one close to it. */
@@ -97,6 +100,8 @@ export class Player {
 	/** The clip read last, planned alone. */
 	private solo: Alone | null = null;
 	private readonly views = new Map<number, View>();
+	private gesture: Gesture | null = null;
+	private gestures = new SnapshotReceiver();
 	private media = new Map<string, MediaHandle>();
 	private refusals: Refusals | null = null;
 	private verdicts: Verdicts = new WeakMap();
@@ -205,6 +210,56 @@ export class Player {
 		void this.plans.prepare(doc, this.target);
 		this.shown = null;
 		this.wake();
+	}
+
+	async setGesture({ frame, doc }: Extract<ToWorker, { type: 'gesture' }>): Promise<void> {
+		if (doc?.first) this.gestures = new SnapshotReceiver();
+		const raw = doc && this.gestures.apply(doc.delta);
+		const round = ++this.gestureRound;
+		const bound = raw && this.host.bind(raw);
+		const now = bound instanceof Promise ? await bound : bound;
+		if (round !== this.gestureRound || !this.doc) return;
+		if (this.gesture) this.x.close(this.gesture.alone.state);
+		this.gesture = null;
+		if (now) {
+			for (const [id, m] of Object.entries(now.media)) if (m && !this.media.has(id)) this.media.set(id, m);
+			void this.plans.prepare(now, frame, true);
+			const range = this.rangeOf(now);
+			const alone = { key: '', range, state: new RangeState(range.tables), record: null };
+			this.gesture = { frame, alone };
+		}
+		this.shown = null;
+		this.wantKey = '';
+		this.wake();
+	}
+	private gestureRound = 0;
+
+	/** The gesture's frame, when it is the one to show. */
+	private changing(): Gesture | null {
+		return this.gesture?.frame === this.target && !this.clock?.running ? this.gesture : null;
+	}
+
+	/** A frame in the middle of a gesture, with what is decoded near it until the right pictures are. */
+	private showGesture(g: Gesture): void {
+		const { range, state } = g.alone;
+		const rec = this.planAlone(g.alone, g.frame);
+		if (!rec) return;
+		// Not drawn here: the last document stays until the one with the change is refused as a whole.
+		if (
+			rec.unsupported.length ||
+			rec.sources.some((use) => this.failure(range.tables.sources[use.source]!, use, range))
+		) {
+			this.x.close(state);
+			this.gesture = null;
+			this.wake();
+			return;
+		}
+		const there = this.pictures(rec, 'near', range);
+		if (there === 'missing' || (there === 'close' && this.shown === g.frame)) return;
+		const { width, height } = range.header;
+		const tex = this.render(state, rec, 'near', range);
+		this.display.show(this.canvas, tex, { width, height, lut: this.view.display });
+		this.showing(g.frame, there === 'ready' ? 'none' : 'near');
 	}
 
 	private prepare(): void {
@@ -463,6 +518,11 @@ export class Player {
 
 	private show(playing: boolean): void {
 		const frame = this.target;
+		const changing = this.changing();
+		if (changing) {
+			this.showGesture(changing);
+			return;
+		}
 		if (frame >= this.doc!.durationFrames) {
 			this.blank(frame);
 			return;
@@ -523,6 +583,10 @@ export class Player {
 			this.strain = Math.max(0, this.strain + (standIn === 'none' ? -1 : 1));
 			if (this.strain > STRAINED) this.copyOnly = true;
 		}
+		this.showing(frame, standIn);
+	}
+
+	private showing(frame: number, standIn: StandIn): void {
 		this.shown = frame;
 		this.exact = standIn === 'none';
 		this.stood = standIn;
@@ -582,8 +646,9 @@ export class Player {
 		const end = doc.durationFrames;
 		const there = this.exact && this.shown === this.target;
 		const still = !playing && !there;
+		const changing = this.changing();
 		// The picture on screen first: look ahead only when it is there.
-		const count = this.moving ? 8 : still ? 0 : AHEAD;
+		const count = changing ? -1 : this.moving ? 8 : still ? 0 : AHEAD;
 		const open = new Map<string, Want>();
 		const wants: Want[] = [];
 		const want = (file: string, { time, pick }: VideoUse, due: number, single: boolean) => {
@@ -635,20 +700,24 @@ export class Player {
 				if (!alone) want(v.file, v, i, still && !this.moving);
 			}
 		}
+		const once = (rec: FrameRecord, range: PreparedRange) => {
+			for (const use of rec.sources) {
+				const def = range.tables.sources[use.source]!;
+				const video = this.videoUse(def, use);
+				if (!video) {
+					if (def.kind === 'baked' || def.kind === 'image') this.picture(def, use, 'none', range);
+					continue;
+				}
+				if (video.copy) wants.push({ ...soon(video), file: video.copy });
+				wants.push(soon(video));
+			}
+		};
+		const changed = changing && this.planAlone(changing.alone, changing.frame);
+		if (changed) once(changed, changing.alone.range);
 		if (there && !playing)
 			for (const v of this.views.values()) {
 				const p = v.sent === 'done' ? null : this.planView(v);
-				if (!p || typeof p === 'string') continue;
-				for (const use of p.rec.sources) {
-					const def = p.range.tables.sources[use.source]!;
-					const video = this.videoUse(def, use);
-					if (!video) {
-						if (def.kind === 'baked' || def.kind === 'image') this.picture(def, use, 'none', p.range);
-						continue;
-					}
-					if (video.copy) wants.push({ ...soon(video), file: video.copy });
-					wants.push(soon(video));
-				}
+				if (p && typeof p !== 'string') once(p.rec, p.range);
 			}
 		wants.push(...open.values());
 		const key = JSON.stringify(wants.map((w) => [w.file, w.times[0], w.times.at(-1), w.single]));
@@ -664,7 +733,7 @@ export class Player {
 			this.pool.want(wants);
 		}
 		if (this.range!.tables.data.reduce((n, d) => n + d.bytes.length, 0) > TABLES) this.prepare();
-		if (more || playing || still) return more;
+		if (more || playing || still || changing) return more;
 		if (this.probe(t0)) return true;
 		this.pool.warm(this.unopened);
 		return false;
