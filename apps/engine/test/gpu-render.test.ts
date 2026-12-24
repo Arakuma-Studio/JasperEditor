@@ -60,7 +60,12 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 		return d;
 	}
 
-	async function run(d: DocBuilder, engine: 'auto' | 'native', codec: 'prores' | 'h264' = 'prores') {
+	async function run(
+		d: DocBuilder,
+		engine: 'auto' | 'native',
+		codec: 'prores' | 'h264' = 'prores',
+		colorSpace = 'working',
+	) {
 		const core = coreServices(app);
 		const settings = {
 			sequenceId: d.seqId,
@@ -69,6 +74,7 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 			engine,
 			video: {
 				codec,
+				colorSpace,
 				width: 960,
 				height: 540,
 				frameRate: { num: 30000, den: 1001 },
@@ -122,6 +128,15 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 			expect((await run(d, 'auto', codec)).result.reusedFrames).toBe(old.result.frames);
 		},
 	);
+
+	it('an HDR file in the colours and with the tags of today’s path', async () => {
+		const d = await doc();
+		const old = await run(d, 'native', 'prores', 'rec2100-pq');
+		const gpu = await run(d, 'auto', 'prores', 'rec2100-pq');
+		expect(gpu.result.renderPath).toBe('gpu');
+		same(old.file, gpu.file, old.result.frames!, 0.99);
+		expect(streams(gpu.file)).toEqual(streams(old.file));
+	});
 
 	it('a clip it cannot draw takes today’s path within the same file, and is named', async () => {
 		const d = await doc('imports-interlaced.mkv');

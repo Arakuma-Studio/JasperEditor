@@ -33,6 +33,8 @@ export type PlanRequest = {
 	snapshot: RenderSnapshot;
 	/** Output pixels per sequence pixel. */
 	scale: number;
+	/** Bits per channel between passes. */
+	depth: 8 | 16;
 	/** Pieces that follow each other, every frame of them; or single frames. */
 	frames: readonly { start: number; end: number }[] | readonly number[];
 	/** By media id. */
@@ -211,6 +213,7 @@ export async function planPiece(req: PlanRequest, host: PlanHost): Promise<PlanR
 			start: pieces[0]!.start,
 			end: pieces.at(-1)!.end,
 			scale: req.scale,
+			depth: req.depth,
 			facts: (id) => req.facts[id] ?? null,
 			bakes,
 			assets: assets.forPlanner,

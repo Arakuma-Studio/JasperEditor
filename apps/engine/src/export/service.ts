@@ -2948,6 +2948,8 @@ export class ExportService {
 		const c = planned.output.color;
 		const container = planned.output.encoder?.container;
 		if (!c?.hdr || (container !== 'mp4' && container !== 'mov')) return;
+		// (jasper-render writes them with its own encoder)
+		if (planned.plan.path === 'gpu' && !('ffmpeg' in gpuEncoder(planned.output))) return;
 		const md = c.hdr.masteringDisplay;
 		const p = MASTERING_PRIMARIES[md.primaries];
 		await writeHdrBoxes(
@@ -4047,7 +4049,9 @@ export class ExportService {
 						const why = [...new Set(refused.flatMap((r) => r.reasons))];
 						const text = `${why.slice(0, 10).join('; ')}${why.length > 10 ? `; and ${why.length - 10} more` : ''}`;
 						// (nothing for it to join: the other path makes the file at once)
-						if (refused.length === native.length && !reused) {
+						// (nor can another path's pieces of a wide or HDR file be encoded here: they come as Rec. 709)
+						const alone = !('ffmpeg' in gpuEncoder(o)) && !isPlainRec709Output(o.color);
+						if (alone || (refused.length === native.length && !reused)) {
 							const r = await whole(`the GPU renderer cannot draw them (${text})`);
 							return { ...r, warnings: [gpuRefusedWarning(refused, text), ...r.warnings] };
 						}

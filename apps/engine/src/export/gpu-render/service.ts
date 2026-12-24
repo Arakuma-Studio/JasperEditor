@@ -19,7 +19,7 @@ import { type BakedMessage, bakeFrames } from '../../web-capture/baked.ts';
 import { WEB_CAPTURE_VERSION, type WebCaptureService } from '../../web-capture/service.ts';
 import type { PlannedExport } from '../planner.ts';
 import { snapshotOfRanges } from '../range-renderer.ts';
-import { type GpuEncoder, type GpuState, gpuEncoder } from './eligible.ts';
+import { type GpuEncoder, type GpuState, gpuColor, gpuDepth, gpuEncoder } from './eligible.ts';
 import { FILE_MEDIA, fileSnapshot } from './file-snapshot.ts';
 import { PlanPictures } from './pictures.ts';
 import type { PlanRequest, PlanResult } from './plan.ts';
@@ -216,7 +216,8 @@ export class GpuRenderService {
 		on: { file(p: Piece, file: string): Promise<void>; progress?(frames: number): void },
 	): Promise<RefusedPiece[]> {
 		const { output, snapshot } = planned;
-		const encoder = gpuEncoder(output);
+		const encoder = { ...encoderSetup(gpuEncoder(output)), ...(await gpuColor(output, dir)) };
+		const depth = gpuDepth(output);
 		const { fps } = snapshot.settings;
 		const longest = (RUN_SEC * fps.num) / fps.den;
 		const queue: Piece[][] = [];
@@ -249,7 +250,7 @@ export class GpuRenderService {
 				const files: Promise<void>[] = [];
 				const since = Date.now();
 				try {
-					const plan = await this.plan(planned, run, scale);
+					const plan = await this.plan(planned, run, scale, depth);
 					const planMs = Date.now() - since;
 					const next = run[plan.pieces];
 					if (next) {
@@ -268,7 +269,7 @@ export class GpuRenderService {
 						{
 							output: folder,
 							cuts: mine.slice(1).map((p) => p.start),
-							...encoderSetup(encoder),
+							...encoder,
 						},
 						{
 							onFile: (f: FileEvent) => {
@@ -406,6 +407,7 @@ export class GpuRenderService {
 		planned: Drawing,
 		frames: PlanRequest['frames'],
 		scale: number,
+		depth: 8 | 16 = 8,
 	): Promise<PlanResult & { job: number }> {
 		const spans = frames.map((f) => (typeof f === 'number' ? { start: f, end: f + 1 } : f));
 		const snapshot = snapshotOfRanges(planned.snapshot, spans);
@@ -414,7 +416,7 @@ export class GpuRenderService {
 		if (refusals.length)
 			// (which piece shows it is not worth finding out: a later run is planned without it)
 			return spans.length > 1 && typeof frames[0] !== 'number'
-				? this.planEach(planned, frames as readonly Piece[], scale)
+				? this.planEach(planned, frames as readonly Piece[], scale, depth)
 				: {
 						...{
 							job,
@@ -429,7 +431,15 @@ export class GpuRenderService {
 						refusedFrames: spans.map((s) => s.start),
 					};
 		const { facts, assets } = factsOf(planned);
-		const result = await this.plans.plan({ job, snapshot: portable(snapshot), scale, frames, facts, assets });
+		const result = await this.plans.plan({
+			job,
+			snapshot: portable(snapshot),
+			scale,
+			depth,
+			frames,
+			facts,
+			assets,
+		});
 		return { ...result, job };
 	}
 
@@ -438,11 +448,12 @@ export class GpuRenderService {
 		planned: Drawing,
 		run: readonly Piece[],
 		scale: number,
+		depth: 8 | 16,
 	): Promise<PlanResult & { job: number }> {
 		const bad = run.map((p) => unreadable(snapshotOfRanges(planned.snapshot, [p]), planned.media));
 		const n = bad.findIndex((r) => r.length > 0);
-		if (n <= 0) return this.plan(planned, [run[0]!], scale);
-		const plan = await this.plan(planned, run.slice(0, n), scale);
+		if (n <= 0) return this.plan(planned, [run[0]!], scale, depth);
+		const plan = await this.plan(planned, run.slice(0, n), scale, depth);
 		return plan.pieces === n ? { ...plan, refused: bad[n]! } : plan;
 	}
 
