@@ -137,5 +137,30 @@ only, through `renderMixdown`. The JavaScript engine took about 81 s, and 137 s 
 | after the gain of one clip changed | 0.47–0.57 s | 0.39 s |
 
 Encoding AAC is most of a first export (3.3 s at load 14–24, 4.9 s here, on every thread): the floor of any first export
-with this encoder. `jasper-audio` held 813 MB at most. Sound Check: 4.9 s with the results of an export or an earlier
-check, 7.2 s for the first in a process, 10–14 s with nothing kept.
+with this encoder. `jasper-audio` held 813 MB at most.
+
+The same project and PC with the measurement lock held (load 26–38 from other work), −14 LUFS, AAC 256 kb/s, one run each:
+
+| Sound of an export | |
+|---|---|
+| nothing kept | 8.9 s |
+| the same sound again, or prepared while idle | 0.29 s |
+| the gain of one clip changed | 0.54 s |
+| 17 frames cut out at 5 % | 0.70 s |
+| 33 frames cut out at 50 % | 3.3 s |
+| four ranges joined (48 % of the programme) after an export of it all | 4.3 s |
+
+| Sound Check | |
+|---|---|
+| nothing kept | 15.8 s |
+| after a gain edit, not prepared, new process | 5.8 s |
+| after a gain edit, prepared (6.3 s on two threads) | 2.4 s |
+| again, new process / same process | 3.0 s / 2.4 s |
+
+With the engine running and the project opened (`JASPER_IDLE_RENDER=1`, nothing kept, load 12–42), the idle jobs took 55 s
+and 66 s, and the first export's sound then 0.18 s and 0.17–0.23 s. The longest the engine took to answer meanwhile was
+0.64 s: the export is planned on its main thread.
+
+The mix differs from the reference render of the JavaScript engine in 17 of 69 340 800 samples, by −186 dBFS at most,
+apart from the heads of four clips the old decoder got wrong. Those four against their files decoded from the start
+(first 81 ms, before any fade): now −157 dBFS or less, before −16.5, −49, −139 and −141 dBFS.
