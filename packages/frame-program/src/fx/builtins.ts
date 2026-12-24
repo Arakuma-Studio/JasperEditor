@@ -27,6 +27,10 @@ const GAUSSIAN_BLUR_GPU: GpuEffect = {
 		const s = gaussianBlurSigmas(p);
 		return s.repeatEdge ? 0 : Math.ceil(3 * Math.max(s.x, s.y));
 	},
+	reach: (p) => {
+		const s = gaussianBlurSigmas(p);
+		return 3 * Math.max(s.x, s.y) + 1;
+	},
 	uniforms: (p, ctx) => {
 		const s = gaussianBlurSigmas(p);
 		return { u_gbSigma: [s.x * ctx.pxScale, s.y * ctx.pxScale], u_gbRepeat: s.repeatEdge };

@@ -128,7 +128,8 @@ More examples in `fx-examples.ts`: a generator (`TEST_GRADIENT`), a padded drop 
 |---|---|
 | `passes` | `ShaderPass[]`, or `(params, ctx: FxPlanContext) => ShaderPass[]` when the number/settings of passes depend on params (pyramids, iterations). `ctx = {width, height (layer box px), pxScale, fps}` + optional `frame`, `paramsAt`, `clip` (§17.1, §17.2). |
 | `kind` | `'filter'` (default) or `'generator'` (draws its own picture; `u_source` is still the input to composite over). Metadata. |
-| `padding(params, ctx)` | Extra layer pixels the effect may draw outside its input's bounds: a number (all sides) or `{left, top, right, bottom}`. Clamped to 0…2048. |
+| `padding(params, ctx)` | Extra layer pixels the effect may draw outside its input's bounds: a number (all sides) or `{left, top, right, bottom}`. Rounded up to whole pixels (a fractional offset resampled the layer), clamped to 0…2048. |
+| `reach(params, ctx)` | How far, in layer pixels, one input pixel can change the output, for an effect that also leaves transparent areas transparent. The frame program then draws only the part of the layer that shows. Absent = the whole canvas; a value that is too small cuts the picture. |
 | `uniforms(params, ctx: FxFrameContext)` | Derived uniforms for every pass, e.g. `{u_offsetPx: [dx, dy]}` (types from values, §5). `ctx` adds `frame`, `duration`, `seed`, `progress`, and (when the host has them) `paramsAt`, `clip`. |
 | `sourceMipmaps` | `true`: `u_source` has a mip chain in every pass of the effect (`textureLod`/`textureGrad` for strongly shrinking warps, §17.4). |
 | `paramUniforms` | `false` (or a function of the params): no `u_<param>` uniforms; the hooks turn params into pass uniforms that may reuse their names. Spec 19's look effects (`title-look/look-effect.ts`). |

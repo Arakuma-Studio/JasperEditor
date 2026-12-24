@@ -92,6 +92,7 @@ export const ALPHA_GLOW = defineShaderEffect({
 		paramUniforms: alphaGlowClassic,
 		padding: (p, ctx) =>
 			alphaGlowClassic(p) ? Math.max(0, num(p.glow, 10)) * 1.2 + 2 : (alphaGlowLook.padding?.(p, ctx) ?? 0),
+		reach: (p) => (alphaGlowClassic(p) ? Math.max(0, num(p.glow, 10)) * 1.2 + 2 : Number.POSITIVE_INFINITY),
 		uniforms: (p, ctx) => (alphaGlowClassic(p) ? {} : (alphaGlowLook.uniforms?.(p, ctx) ?? {})),
 		passes: (p, ctx) => {
 			if (!alphaGlowClassic(p)) return gpuPasses(alphaGlowLook, p, ctx);

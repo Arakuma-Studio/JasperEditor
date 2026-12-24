@@ -221,6 +221,7 @@ export const DIRECTIONAL_BLUR = defineShaderEffect({
 	],
 	gpu: {
 		timeInvariant: true,
+		reach: (p) => 1.05 * Math.max(0, num(p.blurLength)),
 		uniforms: (p, ctx) => {
 			const [x, y] = premiereDirection(num(p.direction));
 			const len = Math.max(0, num(p.blurLength)) * ctx.pxScale;
