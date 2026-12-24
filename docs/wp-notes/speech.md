@@ -776,7 +776,7 @@ process (start, model load, voice detection, words). "Before" is `f0c426ebf`.
 | | Before | Now | Words that differ |
 |---|---|---|---|
 | Parakeet, 722 s of a sequence mix | 56.0 s (int8, CPU, 8 threads) | **6.6 s** cold, 2.5–2.7 s warm (CUDA) | 1.50 %, starts 3 ms apart on average, 380 ms at most |
-| Whisper turbo, a 2 454 s recording, the same options, whole job in the engine | 822 s (logged) | **94 s** (fp16) | 0.67 % (25 of 3 711), starts 2 ms apart on average, 11 words over 80 ms |
+| Whisper turbo, a 2 454 s recording, the same options, whole job in the engine | 822 s (logged) | **94 s** (fp16) | 0.86 % (32 of 3 711), starts 3 ms apart on average, 20 words over 80 ms, 1.6 s at most |
 | Parakeet, 300 s, WebGPU encoder | 15.1 s | 7.4 s | not compared |
 | Whisper turbo, 300 s, glossary and safety passes, WebGPU only | 106.1 s | 48.3 s (fp32) | none, 20 ms at most |
 | The same, CUDA encoder and WebGPU decoder, fp16 | 106.1 s | **24.7–27.0 s** | 0.63 % (4 of 632), starts 4 ms apart on average, 6 words over 80 ms |
@@ -800,5 +800,8 @@ process (start, model load, voice detection, words). "Before" is `f0c426ebf`.
   With 1.5 s cut out, recognition alone: Parakeet, 722 s: 4.3 → 1.2 s (16 of 82 pieces decoded); Whisper turbo, 300 s,
   cut in a pause: 20.9 → 0.3 s (none decoded). Same words as decoding everything, one start of 2 534 off by 100 ms.
   The model is loaded even when no chunk needs it (4–6 s without a warm worker).
+- **Not solved:** exports and other renders can fill the card for minutes; a transcription then ends on the CPU after
+  its retries, several times slower, instead of waiting for them. The mix of a sequence (50–230 s for 815 s of sound on
+  the busy computer) now takes most of such a job.
 - **Tried, no gain:** the encoder of turbo in batches (97 ms a window either way), the Parakeet front end with more
   threads, in batches or on CUDA; WebGPU's `simple` buffer mode runs out of memory.
