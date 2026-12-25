@@ -27,10 +27,10 @@ describe.skipIf(process.platform === 'win32')('tool launcher', () => {
 		const own = await runTool(
 			process.execPath,
 			node('setTimeout(() => console.log(process.env.A, process.ppid, os.getPriority()), 100)'),
-			{ env: { A: 'b' }, nice: 7 },
+			{ env: { A: 'b' }, nice: 19 },
 		);
 		const [a, parent, nice] = own.stdout.trim().split(' ');
-		expect([a, nice]).toEqual(['b', '7']);
+		expect([a, nice]).toEqual(['b', '19']);
 		expect(Number(parent)).not.toBe(process.pid);
 		await expect(
 			runTool(process.execPath, node("console.error('why'); process.exit(3)")),

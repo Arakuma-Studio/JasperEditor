@@ -28,7 +28,7 @@ describe.skipIf(!built)('the GPU renderer', { timeout: 600_000 }, () => {
 	beforeAll(async () => {
 		ensureFixtures();
 		process.env.JASPER_EXPORT_SEGMENT_CACHE = '0.5-1';
-		app = await makeApp({ totalSlots: 8, env: { JASPER_GPU_RENDER: 'software' } });
+		app = await makeApp({ totalSlots: 8, env: { JASPER_GPU_RENDER: 'software', JASPER_HW_ENCODERS: '0' } });
 	}, 180_000);
 	afterAll(async () => {
 		delete process.env.JASPER_EXPORT_SEGMENT_CACHE;
