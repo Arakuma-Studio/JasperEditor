@@ -653,7 +653,7 @@ describe('effect registry (S03 §15.4, FX-040)', () => {
 		expect(native('jasper.crop', { left: 10, top: 5, right: 0, bottom: 12.5 })).toBe(
 			'crop=1728:891:192:54,pad=1920:1080:192:54:color=black@0',
 		);
-		expect(native('jasper.gaussian-blur', { radius: 7.5 })).toBe('gblur=sigma=10.6066:sigmaV=10.6066');
+		expect(native('jasper.gaussian-blur', { radius: 7.5 })).toBe('gblur=sigma=7.5:sigmaV=7.5');
 		expect(native('jasper.gaussian-blur', { radius: 4, dimensions: 'vertical' })).toBe(
 			'gblur=sigma=0:sigmaV=4',
 		);

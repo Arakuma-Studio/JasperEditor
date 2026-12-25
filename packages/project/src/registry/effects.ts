@@ -375,16 +375,15 @@ export function fmtNum(x: number): string {
 	return Object.is(r, -0) || r === 0 ? '0' : String(r);
 }
 
-/**
- * Gaussian blur: standard deviations (px) per axis. In both directions without Repeat Edge Pixels it is √2 × the radius:
- * projects are graded with a preview and exports that ran that blur twice (its CSS and its SVG filter), and keep their look.
- */
+/** Gaussian blur: standard deviations (px) per axis. CSS `blur(r)` and ffmpeg `gblur sigma` agree. */
 export function gaussianBlurSigmas(p: EffectParams): { x: number; y: number; repeatEdge: boolean } {
 	const r = Math.max(0, num(p, 'radius'));
 	const dims = str(p, 'dimensions', 'both');
-	const repeatEdge = bool(p, 'repeatEdge', false);
-	const s = dims === 'both' && !repeatEdge ? r * Math.SQRT2 : r;
-	return { x: dims === 'vertical' ? 0 : s, y: dims === 'horizontal' ? 0 : s, repeatEdge };
+	return {
+		x: dims === 'vertical' ? 0 : r,
+		y: dims === 'horizontal' ? 0 : r,
+		repeatEdge: bool(p, 'repeatEdge', false),
+	};
 }
 
 /**
@@ -467,7 +466,7 @@ export const GAUSSIAN_BLUR_EFFECT: EffectSpec = {
 	label: 'Gaussian Blur',
 	category: 'Blur & Sharpen',
 	appliesTo: 'video',
-	description: 'Softens the layer with a Gaussian kernel.',
+	description: 'Softens the layer with a Gaussian kernel (radius = standard deviation in pixels).',
 	keywords: ['soften', 'defocus'],
 	expensive: true,
 	params: [

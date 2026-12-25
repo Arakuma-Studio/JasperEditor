@@ -60,8 +60,8 @@ the export.
 
 ## Differences from the other paths
 
-- Gaussian Blur in both directions has σ = √2 × Blurriness on every path. The compositions used to draw it twice, as CSS
-  and as an SVG filter; projects were made with that look, so it is one blur of the same size now. Checked by
+- Gaussian Blur has σ = Blurriness on every path. The compositions drew it twice on a clip, as CSS and as an SVG filter
+  (σ × √2), unless it repeated the edge pixels, blurred one direction or came before a colour effect. Checked by
   `crop-order-parity.e2e.test.ts`, on the FFmpeg and GPU paths.
 - ProRes 4444 clips with an effect keep their source colour. The FFmpeg path draws them darker as soon as any effect is
   on the clip: source `1a1a1e` became `131318` (measured on one project clip).
