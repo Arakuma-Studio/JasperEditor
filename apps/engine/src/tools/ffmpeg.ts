@@ -10,7 +10,7 @@ import { assertLgplFilters } from '../processing/proc/filters.ts';
 import { parseBuildLicense, parseHwaccels } from './encoders.ts';
 import { RESOURCES_LGPL_DIR } from './lgpl.ts';
 import { readMp4VideoIndex } from './mp4-index.ts';
-import { runTool, type SpawnOptions, spawnTool, ToolError, terminateTree } from './process.ts';
+import { launchTool, runTool, type SpawnOptions, spawnTool, ToolError, terminateTree } from './process.ts';
 import {
 	blockedReference,
 	blockedReferenceMessage,
@@ -246,7 +246,7 @@ export class Ffmpeg {
 			}
 			let child: ChildProcess;
 			try {
-				child = spawnTool(
+				child = launchTool(
 					bin,
 					[
 						'-hide_banner',

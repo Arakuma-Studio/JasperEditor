@@ -478,7 +478,7 @@ export class DerivativeService {
 				'image2',
 				tmp,
 			],
-			{ signal: ctx.signal, onSpawn: ctx.trackChild },
+			{ signal: ctx.signal, onSpawn: ctx.trackChild, nice: 10 },
 		);
 		await rename(tmp, p.main);
 	}

@@ -268,6 +268,7 @@ const ENGINE_SRC = join(ROOT, 'apps', 'engine', 'src');
 /** Files that start processes but never FFmpeg / ffprobe, with what they start. */
 const NOT_FFMPEG: Record<string, string> = {
 	'tools/process.ts': 'the generic spawner (FFmpeg goes through tools/ffmpeg.ts or a guarded caller)',
+	'tools/launcher.ts': 'the process that starts what tools/process.ts asks for',
 	'speech/cuda.ts': 'ldconfig / nvidia-smi',
 	'speech/service.ts': 'the jasper-speech worker and sysctl / nvidia-smi (the worker guards its own ffmpeg)',
 	'roto/service.ts': 'the jasper-roto worker (roto/worker/frames.ts guards its ffmpeg)',
@@ -317,7 +318,7 @@ function sources(dir: string): string[] {
 	return out;
 }
 
-const SPAWNS = /\b(spawn|spawnSync|execFile|execFileSync|runTool|spawnTool)\(/;
+const SPAWNS = /\b(spawn|spawnSync|execFile|execFileSync|runTool|spawnTool|launchTool)\(/;
 
 describe('every FFmpeg spawn site restricts its inputs (source scan)', () => {
 	const files = sources(ENGINE_SRC).map((p) => ({
@@ -331,7 +332,7 @@ describe('every FFmpeg spawn site restricts its inputs (source scan)', () => {
 				(f) =>
 					/^import\s+(?!type\b)[^;]*from 'node:child_process'/m.test(f.text) ||
 					/import\('node:child_process'\)(?!\.)/.test(f.text) ||
-					/\b(runTool|spawnTool)\(/.test(f.text),
+					/\b(runTool|spawnTool|launchTool)\(/.test(f.text),
 			)
 			.map((f) => f.rel);
 		const unclassified = spawning.filter((f) => !GUARDED.includes(f) && !(f in NOT_FFMPEG));

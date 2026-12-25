@@ -5,6 +5,7 @@ import { ENV } from '@jasper/config';
 import { startEngine } from './index.ts';
 import type { RuntimeFile } from './runtime-file.ts';
 import { insideElectron } from './tools/node-runtime.ts';
+import { startToolLauncher } from './tools/process.ts';
 import { coreServices } from './tools/services.ts';
 
 type ParentPort = { postMessage(msg: { type: 'ready'; port: number }): void };
@@ -26,6 +27,8 @@ export async function serve(opts: {
 			`[engine] binding ${host}: remote mode is M2; the Host check still only accepts loopback names`,
 		);
 	}
+	const { [ENV.EDITOR_KEY]: _key, [ENV.LOCAL_TOKEN]: _token, ...toolEnv } = process.env;
+	startToolLauncher(toolEnv);
 	const engine = await startEngine({ appdir, port, host, logger: false, runtime: opts.runtime });
 	// The secrets are in the engine's memory now. Child processes (FFmpeg, Remotion and the bundle code it runs,
 	// workers) inherit the environment: they get neither (security review AGT-2).

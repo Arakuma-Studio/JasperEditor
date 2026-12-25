@@ -2331,6 +2331,9 @@ export class ExportService {
 					onSpawn: (child) => {
 						ctx.trackChild(child);
 						slot.pid = child.pid ?? null;
+						child.once('spawn', () => {
+							slot.pid = child.pid ?? null;
+						});
 						sinks = child.stdio.slice(3) as Writable[];
 						if (graph.streams.length > 0) runStreams(child, graph.streams, workers, helper, feed);
 						runBlend(child, graph.blend, workers, helper, feed);
