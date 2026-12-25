@@ -748,7 +748,7 @@ export class ProcessingService {
 		return this.core.queue.submit({
 			kind: 'model-download',
 			title: `Install model – ${e.name}`,
-			priority: 'user',
+			priority: origin.type === 'system' ? 'background' : 'user',
 			cpuSlots: 0,
 			origin,
 			dedupeKey: `model:${modelId}`,

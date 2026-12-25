@@ -289,14 +289,13 @@ function ProgramMonitorBody({ session, instanceId }: { session: EditorSession; i
 	const view3dOn = !!view3d && !mcView;
 	const left = useMemo(() => {
 		const all = (reason: string) => [{ start: 0, end: Number.MAX_SAFE_INTEGER, reason }];
-		if (transparent) return all('Transparent background');
 		if (view3dOn) return all('3D view');
 		return (playPreviews?.video ?? []).map((p) => ({
 			start: p.start,
 			end: p.start + p.frames,
 			reason: 'Rendered preview',
 		}));
-	}, [transparent, view3dOn, playPreviews]);
+	}, [view3dOn, playPreviews]);
 	const picture = usePreviewEngine({
 		doc,
 		media: drawn.media,

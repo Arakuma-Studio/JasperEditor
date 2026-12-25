@@ -7,7 +7,7 @@
 // Spec 16: a cached execution-provider probe (run in the worker, SG-001) decides where each model part runs
 // (providers.ts, SG-002); a GPU failure mid-job runs the job again on the CPU (SG-003); the device, fallbacks,
 // calibration and measured speed are kept (state.ts) and reported in results, capabilities and the model list;
-// the NVIDIA CUDA provider downloads on request on Linux x64 (cuda.ts, SG-006).
+// the NVIDIA CUDA provider and what else a GPU needs download by themselves on Linux x64 (gpu-setup.ts, cuda.ts, SG-006).
 import { type ChildProcess, type ChildProcessByStdio, execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
@@ -63,6 +63,7 @@ import type { VoiceAnalysisService } from '../voice/service.ts';
 import { normalizeGlossary } from './core/glossary.ts';
 import { CudaError, CudaProvider } from './cuda.ts';
 import { speechCommand } from './entry.ts';
+import { GpuSetup } from './gpu-setup.ts';
 import type { SpanTranscriptionRequest, SpanTranscriptionResult } from './kept-spans.ts';
 import { modelRefusal, type SpeechCatalogEntry, SpeechModelError, type SpeechModelStore } from './models.ts';
 import {
@@ -170,6 +171,9 @@ export class SpeechService {
 	private probing: Promise<StoredProbe> | null = null;
 	private machineInfo: Machine | null = null;
 	private settingsCache: SpeechSettings | null = null;
+	private readonly gpuSetup: GpuSetup;
+	/** The engine serves an editor: what the GPU needs may be downloaded. */
+	private downloadsForGpu = false;
 	private idle: { child: SpeechWorker; env: string; timer: NodeJS.Timeout; needMb: number } | null = null;
 
 	constructor(
@@ -190,6 +194,15 @@ export class SpeechService {
 		this.state = new SpeechStateStore(join(paths.engineDir, 'speech.json'));
 		this.cuda = new CudaProvider(paths.root, env, platform as NodeJS.Platform, arch as NodeJS.Architecture);
 		this.models.setRecommendation(() => this.recommendation());
+		this.gpuSetup = new GpuSetup({
+			queue: core.queue,
+			settings: () => this.settings(),
+			cuda: this.cuda,
+			installCuda: (origin) => this.submitCudaInstall(origin),
+			provider: async () => (await this.probe()).gpu?.provider ?? null,
+			missingWeights: () => this.models.missingHalves(),
+			installModel: (id, origin) => this.processing.submitInstall(id, origin),
+		});
 	}
 
 	get models(): SpeechModelStore {
@@ -263,6 +276,11 @@ export class SpeechService {
 		this.settingsCache = next;
 		// the NVIDIA setting changes which providers the probe may use
 		if (patch.nvidiaGpu !== undefined) this.memProbe = null;
+		if (patch.nvidiaGpu === false) this.gpuSetup.stop();
+		if (patch.nvidiaGpu) {
+			this.gpuSetup.forget();
+			this.setUpGpu();
+		}
 		this.core.capabilities.changed();
 		return next;
 	}
@@ -289,18 +307,29 @@ export class SpeechService {
 				env: null,
 				blocked: 'NVIDIA GPU support is off (Preferences ▸ Transcription ▸ Enable NVIDIA GPU)',
 			};
+		// (first: without it nothing is downloaded either)
+		const rt = this.cuda.runtime();
+		if (!rt.ok) return { env: null, blocked: `the NVIDIA runtime is missing: ${rt.missing.join(', ')}` };
 		const st = await this.cuda.state();
 		if (st !== 'installed')
 			return {
 				env: null,
-				blocked:
-					st === 'damaged'
-						? 'the downloaded CUDA provider is damaged (download it again)'
-						: 'the CUDA provider is not downloaded (Preferences ▸ Transcription ▸ Enable NVIDIA GPU)',
+				blocked: `the CUDA provider is ${st === 'damaged' ? 'damaged' : 'not downloaded yet'} (Preferences ▸ Transcription ▸ Enable NVIDIA GPU)`,
 			};
-		const rt = this.cuda.runtime();
-		if (!rt.ok) return { env: null, blocked: `the NVIDIA runtime is missing: ${rt.missing.join(', ')}` };
 		return { env: this.cuda.workerEnv(rt), blocked: null };
+	}
+
+	/** From now on, what an NVIDIA GPU needs is downloaded by itself while Enable NVIDIA GPU is on. */
+	keepGpuReady(): void {
+		this.downloadsForGpu = true;
+		this.setUpGpu();
+	}
+
+	private setUpGpu(): void {
+		if (!this.downloadsForGpu) return;
+		void this.gpuSetup
+			.check()
+			.catch((e: Error) => console.warn(`[engine] the NVIDIA GPU was not set up: ${e.message}`));
 	}
 
 	/** GPU name for labels: NVIDIA via nvidia-smi, Apple silicon via the chip name. */
@@ -644,7 +673,7 @@ export class SpeechService {
 		return this.core.queue.submit({
 			kind: 'runtime-download',
 			title: 'Install the NVIDIA GPU (CUDA) provider',
-			priority: 'user',
+			priority: origin.type === 'system' ? 'background' : 'user',
 			cpuSlots: 0,
 			origin,
 			dedupeKey: 'runtime:onnxruntime-cuda',
@@ -670,8 +699,8 @@ export class SpeechService {
 			if (e instanceof CudaError) throw new JobError(e.code, e.message, false);
 			throw e;
 		}
-		// enabling implies using it
-		await this.updateSettings({ nvidiaGpu: true });
+		// asking for it implies using it
+		if (ctx.job.origin.type !== 'system') await this.updateSettings({ nvidiaGpu: true });
 		await this.probe(true).catch(() => undefined);
 		return { state: await this.cuda.state() };
 	}
@@ -974,6 +1003,7 @@ export class SpeechService {
 		ctx: JobContext,
 		swap?: { id: string; fallback: SpeechModelFallback },
 	): Promise<TranscriptionResult> {
+		this.setUpGpu();
 		const input = ctx.input as MediaInput | SequenceInput;
 		const options = input.target === 'media' ? input.options : pickOptions(input.request);
 		const modelId = swap?.id ?? options.model ?? this.models.defaultId();

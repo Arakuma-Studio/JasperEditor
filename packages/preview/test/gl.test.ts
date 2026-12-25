@@ -78,4 +78,15 @@ describe.runIf(CHROME)('drawing', () => {
 			[0, 255, 0, 255],
 		]);
 	});
+
+	it('a sequence without a background keeps what its frames leave open; any other one is opaque', async () => {
+		expect(await page.evaluate(() => globalThis.shown(true))).toEqual([
+			[100, 0, 0, 128],
+			[0, 0, 0, 0],
+		]);
+		expect(await page.evaluate(() => globalThis.shown(false))).toEqual([
+			[100, 0, 0, 255],
+			[0, 0, 0, 255],
+		]);
+	});
 });

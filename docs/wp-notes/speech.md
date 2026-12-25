@@ -313,7 +313,12 @@ whisper evaluation (53 configurations; the numbers of spec 16 §0). This section
 
 ### 11.2 Packaging and licences (SG-006, SG-007)
 
-- **CUDA on Linux x64**: *Enable NVIDIA GPU* downloads `Microsoft.ML.OnnxRuntime.Gpu.Linux` 1.30.0 from NuGet (MIT;
+- **CUDA on Linux x64**: *Enable NVIDIA GPU* is on by default. While it is, `speech/gpu-setup.ts` downloads in the
+  background, once the NVIDIA runtime below is complete, first the CUDA provider and then the half-precision weights of
+  the installed models (Parakeet 1.5 GB, Whisper turbo 1.6 GB). It looks 20 s after the engine starts, when a
+  transcription starts and when the setting is turned on; a failed download is tried again after 30 minutes, a cancelled
+  one at the next start. Turning the setting off or removing the provider stops it. The provider is
+  `Microsoft.ML.OnnxRuntime.Gpu.Linux` 1.30.0 from NuGet (MIT;
   236,037,232 bytes, sha256 `77ca2368…a3d6`, the version onnxruntime-node's own install script pins) with the
   resumable downloader, extracts `libonnxruntime_providers_cuda.so` and `libonnxruntime_providers_shared.so` (and the
   package's LICENSE / ThirdPartyNotices) next to a copy of the installed onnxruntime-node package in
@@ -781,9 +786,9 @@ process (start, model load, voice detection, words). "Before" is `f0c426ebf`.
 | Whisper turbo, 300 s, glossary and safety passes, WebGPU only | 106.1 s | 48.3 s (fp32) | none, 20 ms at most |
 | The same, CUDA encoder and WebGPU decoder, fp16 | 106.1 s | **24.7–27.0 s** | 0.63 % (4 of 632), starts 4 ms apart on average, 6 words over 80 ms |
 
-- **CUDA and its visibility.** A new app directory starts without the CUDA provider (236 MB) and with *Enable NVIDIA GPU*
-  off, so jobs ran on WebGPU or the CPU and said so nowhere. The result's `device.hint` now names the missing step
-  (turn it on, download the half-precision weights, close programs), in the job log, the Jobs panel and Preferences.
+- **CUDA and its visibility.** A new app directory starts without the CUDA provider (236 MB), which is downloaded by itself
+  (§11.2); until it is there jobs run on WebGPU or the CPU. The result's `device.hint` names the missing step (install
+  the NVIDIA runtime, download the half-precision weights, close programs), in the job log, the Jobs panel and Preferences.
 - **Half precision** (`halfOf` in the catalogue): the GPU weights are a download of their own. A job uses
   them when they are installed and the GPU runs the decoder too (Parakeet: whenever a GPU runs the encoder).
 - **Together** (`worker/together.ts`): up to 8 Whisper chunks share the decoder passes; Parakeet joins pieces of similar

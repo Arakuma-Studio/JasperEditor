@@ -1,5 +1,6 @@
 import { type FrameRecord, type RangeTables, sourceRef, type VideoColor } from '@jasper/frame-program';
 import { Uploader } from '../src/decode/upload.ts';
+import { Display } from '../src/gl/display.ts';
 import { Executor, RangeState } from '../src/gl/executor.ts';
 import { toRgb } from '../src/gl/yuv.ts';
 
@@ -9,6 +10,8 @@ declare global {
 	var toPixels: (o: Input) => Promise<number[]>;
 	/** The first pixel of one frame drawn from a stand-in, and again when its picture is there. */
 	var standInThenRight: () => number[][];
+	/** The canvas after a half-transparent frame and after an empty one. */
+	var shown: (open: boolean) => number[][];
 }
 globalThis.toPixels = async ({ planes, w, h, alpha, color }) => {
 	const x = new Executor(document.createElement('canvas').getContext('webgl2')!);
@@ -81,4 +84,21 @@ void main() { o_color = texelFetch(u_in, ivec2(0), 0); }
 		[...x.read(x.draw(state, rec, { get: () => small, loose: true })!)],
 		[...x.read(x.draw(state, rec, { get: () => right })!)],
 	];
+};
+
+globalThis.shown = (open) => {
+	const canvas = new OffscreenCanvas(1, 1);
+	const gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true })!;
+	const x = new Executor(gl);
+	const t = x.textures.take(1, 1, gl.RGBA8);
+	gl.bindTexture(gl.TEXTURE_2D, t.t);
+	gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, Uint8Array.of(100, 0, 0, 128));
+	const display = new Display(x);
+	return [t, null].map((tex) => {
+		display.show(canvas, tex, { width: 1, height: 1, lut: null, open });
+		const px = new Uint8Array(4);
+		gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+		gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+		return [...px];
+	});
 };

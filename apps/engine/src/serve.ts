@@ -4,6 +4,7 @@
 import { ENV } from '@jasper/config';
 import { startEngine } from './index.ts';
 import type { RuntimeFile } from './runtime-file.ts';
+import type { SpeechService } from './speech/service.ts';
 import { insideElectron } from './tools/node-runtime.ts';
 import { startToolLauncher } from './tools/process.ts';
 import { coreServices } from './tools/services.ts';
@@ -62,6 +63,9 @@ export async function serve(opts: {
 					);
 			})
 			.catch(() => undefined);
+	// (once the editor had time to open its project)
+	const speech = engine.app.jasper.services.speech as SpeechService | undefined;
+	setTimeout(() => speech?.keepGpuReady(), 20_000).unref();
 	const ready = { type: 'ready', port: engine.port } as const;
 	(process as NodeJS.Process & { parentPort?: ParentPort }).parentPort?.postMessage(ready);
 	process.send?.(ready);

@@ -261,6 +261,16 @@ export class SpeechModelStore {
 		);
 	}
 
+	/** The half-precision weights that models on this computer have and that are not here. */
+	async missingHalves(): Promise<string[]> {
+		const missing: string[] = [];
+		for (const e of this.entries) {
+			const half = this.halfOf(e);
+			if (half && (await this.installed(e)) && !(await this.installed(half))) missing.push(half.id);
+		}
+		return missing;
+	}
+
 	dirOf(e: Pick<SpeechCatalogEntry, 'id'>): string {
 		return join(this.modelsDir, e.id);
 	}

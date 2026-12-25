@@ -444,8 +444,8 @@ export const SpeechSettingsSchema = z.object({
 	processor: z.enum(['auto', 'cpu', 'gpu']).default('auto'),
 	/** Standard = greedy with temperature fallback; Best = beam search 5 (slower). */
 	accuracy: z.enum(['standard', 'best']).default('standard'),
-	/** Linux: use the downloaded ONNX Runtime CUDA provider (Enable NVIDIA GPU). */
-	nvidiaGpu: z.boolean().default(false),
+	/** Linux: use an NVIDIA GPU through CUDA, and download what that needs (Enable NVIDIA GPU). */
+	nvidiaGpu: z.boolean().default(true),
 });
 export type SpeechSettings = z.infer<typeof SpeechSettingsSchema>;
 export const SpeechSettingsPatchSchema = z.strictObject({

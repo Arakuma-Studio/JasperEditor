@@ -70,6 +70,9 @@ type Alone = { key: string; range: PreparedRange; state: RangeState; record: Fra
 /** Another picture somebody looks at. `sent`: what they have of it. */
 type View = { want: ViewRequest; alone: Alone | null; sent: 'nothing' | 'stand-in' | 'done' };
 
+/** The sequence is set to a transparent background: the page shows its grid through the picture. */
+const hasNoBackground = (doc: RenderSnapshot) => doc.settings.backgroundColor[3] === 0;
+
 export type PlayerHost = {
 	fetch: Fetch;
 	post(m: FromWorker, transfer?: Transferable[]): void;
@@ -259,7 +262,12 @@ export class Player {
 		if (there === 'missing' || (there === 'close' && this.shown === g.frame)) return;
 		const { width, height } = range.header;
 		const tex = this.render(state, rec, 'near', range);
-		this.display.show(this.canvas, tex, { width, height, lut: this.view.display });
+		this.display.show(this.canvas, tex, {
+			width,
+			height,
+			lut: this.view.display,
+			open: hasNoBackground(this.doc!),
+		});
 		this.showing(g.frame, there === 'ready' ? 'none' : 'near');
 	}
 
@@ -275,7 +283,7 @@ export class Player {
 		this.wantKey = '';
 	}
 
-	private rangeOf(doc: RenderSnapshot, transparent = false): PreparedRange {
+	private rangeOf(doc: RenderSnapshot, transparent = hasNoBackground(doc)): PreparedRange {
 		return prepareRange(doc, {
 			scale: this.view.scale,
 			facts: (id) => this.facts[id] ?? null,
@@ -636,7 +644,12 @@ export class Player {
 	private draw(rec: FrameRecord, standIn: StandIn): void {
 		const tex = this.render(this.state!, rec, standIn);
 		const { width, height } = this.range!.header;
-		this.display.show(this.canvas, tex, { width, height, lut: this.view.display });
+		this.display.show(this.canvas, tex, {
+			width,
+			height,
+			lut: this.view.display,
+			open: hasNoBackground(this.doc!),
+		});
 	}
 
 	/** Prepares what comes next. True when there is more to do soon. */
@@ -769,7 +782,7 @@ export class Player {
 			const rec = this.planned.get(shown);
 			if (!rec || !this.exact) return null;
 			const tex = this.render(this.state!, rec, 'none');
-			return tex ? this.display.read(tex, what.max) : null;
+			return tex ? this.display.read(tex, what.max, null, hasNoBackground(doc)) : null;
 		}
 		const clips = clipsAt(doc, shown);
 		const asked = clips.find((c) => c.clipId === what.clipId);
@@ -787,7 +800,8 @@ export class Player {
 
 	private prepareAlone(clip: RenderVisualClip, how: Solo): Alone {
 		// What only a look at pixels asks for keeps its own opacity; a view stands on the background like the frame.
-		const range = this.rangeOf(soloDoc(this.doc!, clip, how), how !== 'as-is');
+		const alone = soloDoc(this.doc!, clip, how);
+		const range = this.rangeOf(alone, how !== 'as-is' || hasNoBackground(alone));
 		return { key: `${clip.clipId} ${how}`, range, state: new RangeState(range.tables), record: null };
 	}
 
@@ -873,8 +887,8 @@ export class Player {
 		const exact = there === 'ready';
 		const tex = this.render(state, rec, 'copy', range);
 		const picture = tex
-			? this.display.read(tex, v.want.max, this.view.display)
-			: { width: 1, height: 1, data: new Uint8ClampedArray([0, 0, 0, 255]) };
+			? this.display.read(tex, v.want.max, this.view.display, hasNoBackground(this.doc!))
+			: { width: 1, height: 1, data: new Uint8ClampedArray([0, 0, 0, hasNoBackground(this.doc!) ? 0 : 255]) };
 		v.sent = exact ? 'done' : 'stand-in';
 		this.host.post({ type: 'view', id, reply: { picture, exact } }, [picture.data.buffer]);
 	}

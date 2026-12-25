@@ -5,11 +5,11 @@
 // computer", licence and source; Download (after the licence is shown, with progress) and Delete.
 import type { EngineJob, SpeechModel, SpeechProbe } from '@jasper/api';
 import { Button, Checkbox, confirmDialog, Select, toast } from '@jasper/ui';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { t } from '../i18n/runtime.ts';
 import { errorText, followJob, formatBytes } from '../processing/engine-jobs.ts';
 import { PrefGroup } from '../shell/preferences/GeneralPage.tsx';
-import { useEngine } from '../state/engine.tsx';
+import { useEngine, useJobs } from '../state/engine.tsx';
 import { type AutoTranscribe, loadAuto, saveAuto } from './auto.tsx';
 import {
 	downloadModel,
@@ -31,6 +31,7 @@ const PROVIDER_NAMES: Record<string, string> = {
 function useSpeechProbe(): {
 	probe: SpeechProbe | null;
 	error: string | null;
+	refresh(): void;
 	reprobe(): Promise<void>;
 	busy: boolean;
 } {
@@ -38,16 +39,13 @@ function useSpeechProbe(): {
 	const [probe, setProbe] = useState<SpeechProbe | null>(null);
 	const [error, setError] = useState<string | null>(null);
 	const [busy, setBusy] = useState(false);
-	useEffect(() => {
-		let live = true;
+	const refresh = useCallback(() => {
 		client
 			.call('speechProbe')
-			.then((p) => live && setProbe(p as SpeechProbe))
-			.catch((e) => live && setError(errorText(e)));
-		return () => {
-			live = false;
-		};
+			.then((p) => setProbe(p as SpeechProbe))
+			.catch((e) => setError(errorText(e)));
 	}, [client]);
+	useEffect(refresh, [refresh]);
 	const reprobe = useCallback(async () => {
 		setBusy(true);
 		try {
@@ -59,16 +57,33 @@ function useSpeechProbe(): {
 			setBusy(false);
 		}
 	}, [client]);
-	return { probe, error, reprobe, busy };
+	return { probe, error, refresh, reprobe, busy };
 }
 
 export function SpeechPreferencesPage() {
 	const { client, capabilities } = useEngine();
 	const { models, error, reload } = useSpeechModels();
 	const { settings, save } = useSpeechSettings();
-	const { probe, error: probeError, reprobe, busy: probing } = useSpeechProbe();
+	const { probe, error: probeError, refresh, reprobe, busy: probing } = useSpeechProbe();
 	const [busy, setBusy] = useState<Record<string, string>>({});
-	const [cudaBusy, setCudaBusy] = useState<string | null>(null);
+	// (the engine also downloads these by itself while the NVIDIA GPU is on)
+	const { jobs } = useJobs({ activeOnly: true });
+	const downloading = (key: string) => {
+		const j = jobs.find((x) => x.dedupeKey === key);
+		return j ? (j.progress !== null ? `${Math.round(j.progress * 100)} %` : (j.stage ?? j.state)) : null;
+	};
+	const cudaBusy = downloading('runtime:onnxruntime-cuda');
+	const active = jobs
+		.filter((j) => j.kind === 'runtime-download' || j.kind === 'model-download')
+		.map((j) => j.id)
+		.join();
+	const before = useRef(active);
+	useEffect(() => {
+		if (before.current === active) return;
+		before.current = active;
+		reload();
+		refresh();
+	}, [active, reload, refresh]);
 	const [auto, setAutoState] = useState<AutoTranscribe>(loadAuto);
 	const setAuto = (patch: Partial<AutoTranscribe>) =>
 		setAutoState((a) => {
@@ -122,42 +137,31 @@ export function SpeechPreferencesPage() {
 	};
 
 	const cuda = probe?.cuda;
-	const enableNvidia = async (on: boolean) => {
-		if (!on) {
-			await save({ nvidiaGpu: false });
-			await reprobe();
-			reload();
-			return;
-		}
-		if (cuda && cuda.state !== 'installed') {
-			const ok = await confirmDialog({
-				title: 'Download the NVIDIA GPU provider?',
-				body: `${formatBytes(cuda.downloadBytes)} from NuGet (ONNX Runtime ${cuda.ortVersion} CUDA provider, pinned and checked against its SHA-256). Licence: ${cuda.license}. The NVIDIA driver, CUDA 13 and cuDNN 9 are not included: install them from NVIDIA.`,
-				confirmLabel: 'Accept Licence and Download',
-			});
-			if (!ok) return;
-			setCudaBusy('Queued');
-			try {
-				const job = (await client.call('speechCudaInstall')) as EngineJob;
-				const end = await followJob(client, job.id, {
-					onUpdate: (j) =>
-						setCudaBusy(j.progress !== null ? `${Math.round(j.progress * 100)} %` : (j.stage ?? j.state)),
+	const downloadCuda = async () => {
+		if (!cuda) return;
+		const ok = await confirmDialog({
+			title: 'Download the NVIDIA GPU provider?',
+			body: `${formatBytes(cuda.downloadBytes)} from NuGet (ONNX Runtime ${cuda.ortVersion} CUDA provider, pinned and checked against its SHA-256). Licence: ${cuda.license}. The NVIDIA driver, CUDA 13 and cuDNN 9 are not included: install them from NVIDIA.`,
+			confirmLabel: 'Accept Licence and Download',
+		});
+		if (!ok) return;
+		try {
+			const job = (await client.call('speechCudaInstall')) as EngineJob;
+			const end = await followJob(client, job.id);
+			if (end.state !== 'succeeded')
+				toast({
+					kind: 'error',
+					title: 'The NVIDIA GPU provider was not installed',
+					detail: end.error?.message ?? end.state,
 				});
-				if (end.state !== 'succeeded')
-					toast({
-						kind: 'error',
-						title: 'The NVIDIA GPU provider was not installed',
-						detail: end.error?.message ?? end.state,
-					});
-			} catch (e) {
-				toast({ kind: 'error', title: 'The NVIDIA GPU provider was not installed', detail: errorText(e) });
-			} finally {
-				setCudaBusy(null);
-			}
-		} else await save({ nvidiaGpu: true });
+		} catch (e) {
+			toast({ kind: 'error', title: 'The NVIDIA GPU provider was not installed', detail: errorText(e) });
+		}
+	};
+	const enableNvidia = async (nvidiaGpu: boolean) => {
+		await save({ nvidiaGpu });
 		await reprobe();
 		reload();
-		for (const { half } of halves(models)) await download(half);
 	};
 
 	const removeCuda = async () => {
@@ -284,7 +288,7 @@ export function SpeechPreferencesPage() {
 				<PrefGroup title="NVIDIA GPU (CUDA)" testId="prefs-speech-cuda">
 					<Checkbox
 						checked={!!settings?.nvidiaGpu}
-						disabled={!settings || !!cudaBusy}
+						disabled={!settings}
 						onCheckedChange={(v) => void enableNvidia(v)}
 						label="Enable NVIDIA GPU"
 					/>
@@ -306,6 +310,15 @@ export function SpeechPreferencesPage() {
 									Remove
 								</Button>
 							) : null}
+							{cuda.state !== 'installed' && !cudaBusy && settings?.nvidiaGpu ? (
+								<Button
+									variant="quiet"
+									onClick={() => void downloadCuda()}
+									data-testid="speech-cuda-download"
+								>
+									Download
+								</Button>
+							) : null}
 						</p>
 						<p>
 							NVIDIA runtime:{' '}
@@ -313,6 +326,12 @@ export function SpeechPreferencesPage() {
 								? `${cuda.runtime.gpu ?? 'GPU'}${cuda.runtime.vramMb ? ` · ${Math.round(cuda.runtime.vramMb / 1024)} GB` : ''} · driver ${cuda.runtime.driverVersion}`
 								: `missing ${cuda.runtime.missing.join(', ')}`}
 						</p>
+						{settings?.nvidiaGpu ? (
+							<p>
+								What is missing here is downloaded in the background once the NVIDIA runtime is complete: the
+								CUDA provider and the half-precision weights of your models.
+							</p>
+						) : null}
 						{cuda.guidance ? <p className="text-pr-warning">{cuda.guidance}</p> : null}
 						{settings?.nvidiaGpu
 							? halves(models).map(({ of, half }) => (
@@ -321,7 +340,7 @@ export function SpeechPreferencesPage() {
 											? `${of.name} runs on the CPU until its half-precision weights are downloaded`
 											: `${of.name} is faster with its half-precision weights`}{' '}
 										({formatBytes(half.missingBytes)}){' '}
-										{busy[half.id] ?? (
+										{busy[half.id] ?? downloading(`model:${half.id}`) ?? (
 											<Button variant="quiet" onClick={() => void download(half)}>
 												Download
 											</Button>

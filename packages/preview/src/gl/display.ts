@@ -21,6 +21,8 @@ in vec2 v_uv;
 out vec4 o_color;
 void main() { o_color = vec4(texture(u_src, v_uv).rgb, 1.0); }
 `;
+/** The same for a sequence without a background: what it leaves open stays open. */
+const COPY_OPEN_FS = COPY_FS.replace('vec4(texture(u_src, v_uv).rgb, 1.0)', 'texture(u_src, v_uv)');
 
 export class Display {
 	constructor(private readonly x: Executor) {}
@@ -41,25 +43,25 @@ export class Display {
 		void canvas;
 	}
 
-	/** `tex` null = black. */
+	/** `tex` null = nothing drawn: black, or empty where the sequence is `open`. */
 	show(
 		canvas: OffscreenCanvas,
 		tex: Tex | null,
-		o: { width: number; height: number; lut: ViewOptions['display'] },
+		o: { width: number; height: number; lut: ViewOptions['display']; open: boolean },
 	): void {
 		const { gl } = this.x;
 		this.target(canvas, o.width, o.height);
 		if (!tex) {
-			gl.clearColor(0, 0, 0, 1);
+			gl.clearColor(0, 0, 0, o.open ? 0 : 1);
 			gl.clear(gl.COLOR_BUFFER_BIT);
 			return;
 		}
-		this.pass(tex, o.lut, FLIPPED_VS);
+		this.pass(tex, o.lut, o.open, FLIPPED_VS);
 	}
 
-	private pass(tex: Tex, lut: ViewOptions['display'], vertex?: string): void {
+	private pass(tex: Tex, lut: ViewOptions['display'], open: boolean, vertex?: string): void {
 		const { gl, programs } = this.x;
-		const p = programs.get(lut ? PREMULTIPLIED_LUT_FS : COPY_FS, vertex);
+		const p = programs.get(lut ? PREMULTIPLIED_LUT_FS : open ? COPY_OPEN_FS : COPY_FS, vertex);
 		p.use('display');
 		gl.activeTexture(gl.TEXTURE0);
 		gl.bindTexture(gl.TEXTURE_2D, tex.t);
@@ -81,7 +83,7 @@ export class Display {
 	}
 
 	/** A picture's pixels, reduced to at most `max` wide. */
-	read(tex: Tex, max: number, lut: ViewOptions['display'] = null): NonNullable<ReadReply> {
+	read(tex: Tex, max: number, lut: ViewOptions['display'] = null, open = false): NonNullable<ReadReply> {
 		const { gl, textures } = this.x;
 		const k = Math.min(1, max / tex.w);
 		const width = Math.max(1, Math.round(tex.w * k));
@@ -91,7 +93,7 @@ export class Display {
 			from = textures.take(width, height, gl.RGBA8, { target: true });
 			gl.bindFramebuffer(gl.FRAMEBUFFER, from.fbo);
 			gl.viewport(0, 0, width, height);
-			this.pass(tex, lut);
+			this.pass(tex, lut, open);
 		}
 		const px = this.x.read(from);
 		if (from !== tex) textures.give(from);
