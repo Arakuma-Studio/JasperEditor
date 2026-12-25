@@ -477,6 +477,8 @@ export function TypesetText({
 				width: '100%',
 				height: '100%',
 				...(blend !== 'normal' ? { isolation: 'isolate' } : {}),
+				// (a layer of its own: over an opaque picture Chrome smooths letters for LCD screens, with coloured edges)
+				willChange: 'opacity',
 				...(hidden ? { visibility: 'hidden' } : {}),
 			}}
 		>

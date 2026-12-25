@@ -631,7 +631,7 @@ export function contentBleed(
 			let r = 0;
 			for (const a of [fx.params.radius?.value, ...(fx.params.radius?.keyframes ?? []).map((k) => k.value)])
 				if (typeof a === 'number') r = Math.max(r, a);
-			px += 3 * r;
+			px += 3 * Math.SQRT2 * r;
 			continue;
 		}
 		// spec 19 TL-033: a look's reach is known from its layers across the clip.

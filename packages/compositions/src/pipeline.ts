@@ -60,7 +60,7 @@ export function effectStages(
 		const css = spec.preview.css?.(fx.params);
 		if (css) Object.assign(style, css);
 		let svg: EffectStage['svg'];
-		if (spec.preview.svgFilter) {
+		if (spec.preview.svgFilter && !css) {
 			const id = `${uidPrefix}-${fx.id}`.replace(/[^\w-]/g, '_');
 			const markup = spec.preview.svgFilter(fx.params, id);
 			if (markup) {
