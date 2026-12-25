@@ -62,7 +62,7 @@ describe.skipIf(process.platform === 'win32')('tool launcher', () => {
 
 	it('a process that only waits for a tool goes on until it ends', () => {
 		const url = new URL('../src/tools/process.ts', import.meta.url).href;
-		const code = `const { runTool, startToolLauncher } = await import(${JSON.stringify(url)}); startToolLauncher(process.env); console.log((await runTool('echo', ['done'])).stdout.trim());`;
+		const code = `const { runTool, startToolLauncher } = await import(${JSON.stringify(url)}); startToolLauncher(process.env); console.log((await runTool(process.execPath, ['-e', 'setTimeout(() => console.log("done"), 300)'])).stdout.trim());`;
 		const r = spawnSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', code]);
 		expect(r.stdout.toString().trim(), r.stderr.toString()).toBe('done');
 	});

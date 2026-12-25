@@ -863,7 +863,7 @@ silences, scene cuts) using engine analyses. All of them are MCP tools; none nee
 | Playhead | `TransportStore` + direct DOM writes (transform/text) from rAF; no React state per frame (S02:TL-155, S05:PERF-004). |
 | Timeline drawing | Viewport model with virtualization (clips in visible frame window ± 50 %, visible tracks ± 1), DOM clip bodies with `translateX`, canvas tiles ≤ 512 px for ruler/thumbnails/waveforms (S02:TL-150…160). Peaks level reduction in a Web Worker. |
 | Preview | `inputProps` memoized; static clips resolve to identical objects so memoized layers skip re-render (S03:ARC-011, NFR-003); premount media 2 s; proxies at reduced playback resolution. |
-| Engine | All ffmpeg/ffprobe/jasper-mg/Chrome work in child processes; peak reduction in `worker_threads`; CPU-slot scheduler; background lane paused during exports (S04:JB-012/013). |
+| Engine | All ffmpeg/ffprobe/jasper-mg/Chrome work in child processes; tools that write little are started by a small helper process (`tools/launcher.ts`), because `fork()` from the engine stops its event loop (1 ms small, 80 ms at 1.2 GB resident); peak reduction in `worker_threads`; CPU-slot scheduler; background lane paused during exports (S04:JB-012/013). |
 | Startup | Code-split panels (dynamic import per panel component), fonts `swap`, shell renders skeleton panels within 300 ms (S05:PERF-001). |
 
 Budgets to verify in M2 CI (S01:SES-011, S02:TL-160, S03:NFR-002): single command + reindex on 1 000 clips < 4 ms; 50-clip gesture update < 8 ms; `resolveSceneAt` 50 layers < 1 ms.
