@@ -87,6 +87,7 @@ function halfwayMixer() {
 		o.onProgress?.(1, 'Mixing audio');
 		return {
 			path: null,
+			engine: { native: false, reason: 'a test' },
 			sampleRate: sr,
 			channels: 2,
 			samples: total,

@@ -2,7 +2,7 @@
 // path, to frame-exact ProRes intermediates), then encodes the concatenation once with the export's encoder and the
 // export mix. Like Premiere, the preview frames go through one more encode (generation loss of the preview codec:
 // I-frame-only H.264 at ≈ 0.6 bit/pixel is visually transparent; say "Use Previews" only when that is acceptable).
-import { BT709_FRAME_TAGS, SWS_FLAGS } from './native.ts';
+import { BT709_FRAME_TAGS, SWS_FLAGS } from './frame-filters.ts';
 
 /** A preview file covering sequence frames [start, start + frames). */
 export type PreviewPiece = { start: number; frames: number; file: string };

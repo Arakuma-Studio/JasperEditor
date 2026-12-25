@@ -4,7 +4,7 @@
 // (assumed frame rate, loop) and the clip's own loop. The same component draws the Program monitor, the Remotion
 // renders and the layer bakes of the native export, so every path shows the same pixels. Renders hold a delayRender
 // until the document and its images are loaded and the frame is drawn.
-import { FLICKS_PER_SECOND, fileTimeOf, lottieFrameAt, lottieImageAssets } from '@jasper/project';
+import { lottieFrameOfClip, lottieImageAssets } from '@jasper/project';
 import type { AnimationItem } from 'lottie-web';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { cancelRender, continueRender, delayRender, getRemotionEnvironment } from 'remotion';
@@ -12,22 +12,12 @@ import type { LayerProps } from '../types.ts';
 import { LayerBox } from './LayerBox.tsx';
 import { lottieDocument, lottiePlayer } from './lottie.ts';
 
-/**
- * The Lottie frame shown at a layer's picture time: media time → file time (Interpret Footage), wrapped by the clip's
- * loop, then Frame Sampling on the Lottie's own frame grid.
- */
+/** The Lottie frame shown at a layer's picture time. */
 export function lottieFrameForLayer(
 	layer: Pick<LayerProps, 'clip' | 'contentTime' | 'pictureTime' | 'media'>,
 ): number | null {
 	const info = layer.media?.lottie;
-	if (!info) return null;
-	let t = fileTimeOf(layer.clip.mediaTime, layer.pictureTime ?? layer.contentTime) / FLICKS_PER_SECOND;
-	const pass = (info.outFrame - info.inFrame) / info.fps;
-	if (layer.clip.loop && pass > 0) {
-		t %= pass;
-		if (t < 0) t += pass;
-	}
-	return lottieFrameAt(info, t);
+	return info ? lottieFrameOfClip(layer.clip, info, layer.pictureTime ?? layer.contentTime) : null;
 }
 
 export function LottieLayer(layer: LayerProps) {

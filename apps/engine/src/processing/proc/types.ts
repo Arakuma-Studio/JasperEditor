@@ -5,6 +5,10 @@ import type { ProcessStep, Rational } from '@jasper/project';
 
 export type { Rational } from '@jasper/project';
 
+/** What runs a model: the CPU, or a GPU through ONNX Runtime. */
+export const PROC_DEVICES = ['cpu', 'cuda', 'webgpu'] as const;
+export type ProcDevice = (typeof PROC_DEVICES)[number];
+
 /**
  * One frame between steps (S07:PRC-012): interleaved R'G'B' 16 bit per channel (`rgb48le`), full range,
  * BT.709-encoded (display-referred, as decoded with an explicit BT.709 matrix). `data.length = w·h·3`.
@@ -44,7 +48,7 @@ export type StepContext = {
 	ffprobe: string;
 	/** Worker threads / filter threads the step may use. */
 	threads: number;
-	device: 'cpu' | 'cuda';
+	device: ProcDevice;
 	/** Private scratch directory of this job (deleted afterwards). */
 	scratch: string;
 	/** Geometry of the step's INPUT. */
@@ -105,7 +109,7 @@ export type ProcSpec = {
 	/** Model id → file (+ sha256) for upscale steps. */
 	models: Record<string, { path: string; sha256: string; scale?: number }>;
 	threads: number;
-	device: 'cpu' | 'cuda';
+	device: ProcDevice;
 	scratch: string;
 	/** Optional vid.stab engine preference (`auto` tries WASM; native FFmpeg requires explicit selection). */
 	vidstabEngine?: 'auto' | 'wasm' | 'ffmpeg';

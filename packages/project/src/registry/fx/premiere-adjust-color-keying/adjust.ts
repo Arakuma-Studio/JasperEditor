@@ -149,6 +149,7 @@ export const LEVELS = defineShaderEffect({
 	params: levelsParams(),
 	gpu: {
 		timeInvariant: true,
+		reach: () => 0,
 		uniforms: (p) => levelsUniforms(p),
 		passes: [
 			{
@@ -315,6 +316,7 @@ export const PROC_AMP = defineShaderEffect({
 	],
 	gpu: {
 		timeInvariant: true,
+		reach: () => 0,
 		passes: [
 			{
 				include: [GLSL_PACG],

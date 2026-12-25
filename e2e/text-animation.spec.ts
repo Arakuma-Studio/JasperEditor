@@ -1,6 +1,15 @@
 import { join } from 'node:path';
 import { expect, type Page, test } from '@playwright/test';
-import { clips, createProject, enableAgentBridge, exportViaUi, query, ROOT, transact } from './support.ts';
+import {
+	clips,
+	createProject,
+	drawInBrowser,
+	enableAgentBridge,
+	exportViaUi,
+	query,
+	ROOT,
+	transact,
+} from './support.ts';
 
 const OUT_DIR = join(ROOT, 'test-results', 'e2e-text-animation');
 
@@ -54,6 +63,7 @@ const mean = (xs: number[]) => xs.reduce((s, x) => s + x, 0) / Math.max(1, xs.le
 
 test('TXA-013: character glyphs stay within 1 px of plain text at the animation boundary', async () => {
 	const testInfo = test.info();
+	await drawInBrowser(page);
 	const changed = await transact(page, [
 		{
 			type: 'clip.update',
@@ -121,8 +131,8 @@ test('returning from Export preserves the paused animated title without another 
 }, testInfo) => {
 	test.setTimeout(600_000);
 	await seek(8);
+	await expect.poll(async () => mean(await programLuma())).toBeGreaterThan(0.5);
 	const before = await programLuma();
-	expect(mean(before)).toBeGreaterThan(0.5);
 	await testInfo.attach('before-export', {
 		body: await page.getByTestId('program-player-wrapper').screenshot(),
 		contentType: 'image/png',
@@ -133,17 +143,17 @@ test('returning from Export preserves the paused animated title without another 
 		expectPath: /native|hybrid|remotion/i,
 		outDir: OUT_DIR,
 	});
-	const after = await programLuma();
+	await expect.poll(programLuma).toEqual(before);
 	await testInfo.attach('after-export', {
 		body: await page.getByTestId('program-player-wrapper').screenshot(),
 		contentType: 'image/png',
 	});
 	await testInfo.attach('exported-title', { path: out.file, contentType: 'video/mp4' });
-	expect(after).toEqual(before);
 });
 
 test('RTL typewriter keeps the caret and neutral punctuation on the visual left', async () => {
 	const testInfo = test.info();
+	await drawInBrowser(page);
 	const left = (await clips(page)).filter((c) => c.kind === 'text').sort((a, b) => a.start - b.start)[0]!;
 	const changed = await transact(page, [
 		{

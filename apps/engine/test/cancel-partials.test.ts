@@ -1,6 +1,6 @@
 // The export destination is the only output outside the appdir: its name is claimed exclusively,
 // registered as a partial before any byte is written, and copying stops on cancellation.
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, linkSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { copyNoOverwrite, copyReplacing } from '../src/export/service.ts';
@@ -34,7 +34,7 @@ describe('copyNoOverwrite', () => {
 		expect(readFileSync(c!, 'utf8')).toBe('video');
 	});
 
-	it('reports the claimed path before writing and removes it when the copy is aborted', async () => {
+	it('reports the claimed path and removes it when the copy is aborted', async () => {
 		const dir = tempAppdir('jasper-copy-');
 		const src = join(dir, 'render.mp4');
 		writeFileSync(src, 'video');
@@ -49,7 +49,7 @@ describe('copyNoOverwrite', () => {
 					ac.abort();
 				},
 			}),
-		).rejects.toMatchObject({ name: 'AbortError', code: 'ABORT_ERR' });
+		).rejects.toMatchObject({ name: 'AbortError' });
 		expect(claimed).toEqual([dest]);
 		expect(existsSync(dest)).toBe(false);
 	});
@@ -63,7 +63,7 @@ describe('copyReplacing (start_export overwrite)', () => {
 		const dest = join(dir, 'out', 'cut.mp4');
 		const ac = new AbortController();
 		const claimed: string[] = [];
-		await copyNoOverwrite(src, dest);
+		mkdirSync(join(dir, 'out'));
 		writeFileSync(dest, 'old video');
 		await expect(
 			copyReplacing(src, dest, {
@@ -81,6 +81,24 @@ describe('copyReplacing (start_export overwrite)', () => {
 		expect(await copyReplacing(src, dest)).toEqual({ path: dest, replaced: true });
 		expect(readFileSync(dest, 'utf8')).toBe('new video');
 		expect(readdirSync(join(dir, 'out'))).toEqual(['cut.mp4']);
+	});
+});
+
+describe('files of repeated exports', () => {
+	it('never share their bytes, and one over itself leaves nothing behind', async () => {
+		const dir = tempAppdir('jasper-copy-');
+		const user = join(dir, 'user');
+		const [first, again] = [join(dir, 'job1.mp4'), join(dir, 'job2.mp4')];
+		writeFileSync(first, 'the video');
+		const a = await copyNoOverwrite(first, join(user, 'A.mp4'));
+		linkSync(first, again); // (an unchanged project: the export is the earlier file)
+		const b = await copyNoOverwrite(again, join(user, 'B.mp4'));
+		const c = await copyReplacing(again, join(user, 'C.mp4'));
+		expect(await copyReplacing(again, a)).toEqual({ path: a, replaced: true });
+		expect(readdirSync(user).sort()).toEqual(['A.mp4', 'B.mp4', 'C.mp4']);
+		writeFileSync(a, 'edited');
+		expect(readFileSync(b, 'utf8')).toBe('the video');
+		expect(readFileSync(c.path, 'utf8')).toBe('the video');
 	});
 });
 

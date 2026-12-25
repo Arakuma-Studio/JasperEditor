@@ -47,7 +47,8 @@ const settings = (seqId: string, container = 'mov', engine = 'native') => ({
 		quality: { mode: 'crf', value: 30 },
 		encoderSpeed: 'fast',
 	},
-	audio: { codec: 'aac', sampleRate: 48000, channels: 2 },
+	// (AAC keeps the level of a tone within 0.01 dB from this rate on)
+	audio: { codec: 'aac', bitrateKbps: 256, sampleRate: 48000, channels: 2 },
 	engine,
 });
 

@@ -29,7 +29,7 @@ import type { CoreServices } from '../tools/services.ts';
 import { createEventParser, ProgressTracker } from './events.ts';
 import { loadCatalog, ModelError, ModelStore } from './models.ts';
 import { RECIPE_VERSION, recipeHash, recipeLabel } from './proc/recipe.ts';
-import type { ProcEvent, ProcSpec } from './proc/types.ts';
+import { PROC_DEVICES, type ProcEvent, type ProcSpec } from './proc/types.ts';
 import { procBundle, procCommand } from './proc-entry.ts';
 import { checkIdentity, RemoteError, SshRemote, shq } from './remote.ts';
 import { ProcessingSettingsStore, type StoredProbe } from './settings.ts';
@@ -379,7 +379,7 @@ export class ProcessingService {
 			ffprobe: this.ffprobePath,
 			models: await this.modelSpecs(input.steps),
 			threads: Math.max(1, ctx.slots),
-			device: ortUse.providers.includes('cuda') ? 'cuda' : 'cpu',
+			device: PROC_DEVICES.find((d) => d !== 'cpu' && ortUse.providers.includes(d)) ?? 'cpu',
 			scratch: join(scratch, 'proc'),
 			vidstabEngine: input.steps.some((s) => s.op === 'stabilize') ? await this.vidstabEngine() : 'auto',
 		};
@@ -748,7 +748,7 @@ export class ProcessingService {
 		return this.core.queue.submit({
 			kind: 'model-download',
 			title: `Install model – ${e.name}`,
-			priority: 'user',
+			priority: origin.type === 'system' ? 'background' : 'user',
 			cpuSlots: 0,
 			origin,
 			dedupeKey: `model:${modelId}`,

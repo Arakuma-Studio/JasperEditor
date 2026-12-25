@@ -196,4 +196,30 @@ describe('Parakeet in the speech worker', () => {
 			input.dispose();
 		}
 	});
+
+	it('decodes only what an edit changed of a recording it has heard', async () => {
+		const cache = join(dir, 'chunks.tsv');
+		const heard = async (audio: Float32Array, said: readonly Said[], extra: Partial<SpeechJobSpec> = {}) => {
+			const fake = fakeParakeet(audio, said);
+			const { words } = await job(audio, fake, 'en', extra);
+			return { pieces: fake.pieces.length, words };
+		};
+		const said = speech('one two three four five six seven '.repeat(8).trim());
+		const audio = voicedSpeech(32);
+		const first = await heard(audio, said, { cache });
+		expect(first.words).toHaveLength(56);
+		expect(await heard(audio, said, { cache })).toEqual({ pieces: 0, words: first.words });
+		// a second is cut out of the sixth sentence
+		const cut = new Float32Array(audio.length - SR);
+		cut.set(audio.subarray(0, 21.5 * SR));
+		cut.set(audio.subarray(22.5 * SR), 21.5 * SR);
+		const left = said
+			.filter((w) => w.at < 21.5 || w.at >= 22.5)
+			.map((w) => (w.at < 21.5 ? w : { ...w, at: w.at - 1 }));
+		const edited = await heard(cut, left, { cache });
+		const alone = await heard(cut, left);
+		expect(edited.words).toEqual(alone.words);
+		expect(edited.pieces).toBeGreaterThan(0);
+		expect(edited.pieces).toBeLessThan(alone.pieces);
+	});
 });

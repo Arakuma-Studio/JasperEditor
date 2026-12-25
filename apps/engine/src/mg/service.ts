@@ -17,7 +17,8 @@ import {
 	specFromClip,
 } from '@jasper/mg-templates';
 import type { RenderVisualClip } from '@jasper/project';
-import { type MgProbe, probeMgBinary, type ResolveMgOptions, resolveMgBinary } from './binary.ts';
+import { type ResolveNativeOptions, resolveNativeBinary } from '../tools/native-binary.ts';
+import { type MgProbe, probeMgBinary } from './binary.ts';
 import { type MgQuality, MgRenderError, renderPoster, runMgPipe } from './render.ts';
 import { isAnimeTemplateClip } from './templates.ts';
 
@@ -49,7 +50,7 @@ export type MgServiceOptions = {
 	 * `JASPER_FFMPEG`/`JASPER_FFPROBE` or the names on PATH.
 	 */
 	tools?: { ffmpeg: string | null; ffprobe: string | null };
-	resolve?: ResolveMgOptions;
+	resolve?: ResolveNativeOptions;
 	registry?: MgRegistry;
 	/** Job event sink (`job.created|updated|finished`); wired to the engine broadcaster when present. */
 	emit?: (type: 'job.created' | 'job.updated' | 'job.finished', job: EngineJob) => void;
@@ -84,7 +85,7 @@ export function createMgService(opts: MgServiceOptions) {
 
 	/** Resolves and probes the binary (startup; call again after `pnpm mg:build`). */
 	async function refresh(): Promise<MgProbe> {
-		probe = await probeMgBinary(resolveMgBinary({ env, ...opts.resolve }));
+		probe = await probeMgBinary(resolveNativeBinary('mg', { env, ...opts.resolve }));
 		return probe;
 	}
 

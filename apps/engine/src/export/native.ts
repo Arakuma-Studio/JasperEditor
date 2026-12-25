@@ -49,6 +49,7 @@ import {
 } from './blend/adjust.ts';
 import type { ChainFrame } from './blend/passes.ts';
 import { adjustmentCropFilters, cropFeatherFilter, hardCropFilter, isFeatheredCrop } from './crop.ts';
+import { BT709_FRAME_TAGS, SWS_FLAGS } from './frame-filters.ts';
 import { NVDEC_INPUT_ARGS } from './gpu.ts';
 import { CROP_EDGES, type MotionStage, mergeResize, motionFilters, motionStage } from './keyframed.ts';
 import { capDecoderThreads, decoderThreadsFor, isFileInput } from './memory.ts';
@@ -81,17 +82,6 @@ function tapStreamInput(pl: TapStreamPlan, fd: number, fps: Rational): { input: 
 	};
 }
 
-/**
- * swscale flags for every YUV ↔ RGB conversion of the composite. Without `accurate_rnd` the default
- * converters round down (a full-frame clip came out about one code value darker per generation), and
- * without the full-chroma flags 4:2:0 chroma is up/down-sampled with the cheap horizontal path.
- */
-export const SWS_FLAGS = 'flags=bicubic+accurate_rnd+full_chroma_int+full_chroma_inp';
-/**
- * BT.709 tags on the frames themselves. FFmpeg 7.1 takes an encoder's colour description from its input
- * frames, so `-color_primaries` / `-color_trc` alone left ProRes masters untagged (and H.264 half tagged).
- */
-export const BT709_FRAME_TAGS = 'setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv';
 const OFFLINE_RGBA: [number, number, number, number] = [0.55, 0.05, 0.08, 1];
 
 type NativeSourceResolver = {

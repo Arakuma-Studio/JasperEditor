@@ -42,41 +42,72 @@ function dt1(f: Float64Array, d: Float64Array, v: Int32Array, z: Float64Array, n
 export function distance(seed: Uint8Array, w: number, h: number): Float32Array {
 	const out = new Float32Array(w * h);
 	if (w === 0 || h === 0) return out;
+	// Columns: to the nearest seed above or below, one pass each way (row after row, as the memory lies).
 	const g = new Float64Array(w * h);
-	for (let i = 0; i < w * h; i++) g[i] = seed[i] ? 0 : BIG;
-	const m = Math.max(w, h);
-	const f = new Float64Array(m);
-	const d = new Float64Array(m);
-	const v = new Int32Array(m);
-	const z = new Float64Array(m + 1);
-	// Columns.
-	for (let x = 0; x < w; x++) {
-		for (let y = 0; y < h; y++) f[y] = g[y * w + x]!;
-		dt1(f, d, v, z, h);
-		for (let y = 0; y < h; y++) g[y * w + x] = d[y]!;
-	}
-	// Rows.
+	const steps = new Int32Array(w).fill(-1);
+	for (let y = 0, i = 0; y < h; y++)
+		for (let x = 0; x < w; x++, i++) {
+			if (seed[i]) steps[x] = 0;
+			else if (steps[x]! >= 0) steps[x]!++;
+			g[i] = steps[x]! < 0 ? BIG : steps[x]! * steps[x]!;
+		}
+	steps.fill(-1);
+	for (let y = h - 1, i = w * h - 1; y >= 0; y--)
+		for (let x = w - 1; x >= 0; x--, i--) {
+			if (seed[i]) steps[x] = 0;
+			else if (steps[x]! >= 0) steps[x]!++;
+			if (steps[x]! >= 0) g[i] = Math.min(g[i]!, steps[x]! * steps[x]!);
+		}
+	const d = new Float64Array(w);
+	const v = new Int32Array(w);
+	const z = new Float64Array(w + 1);
 	for (let y = 0; y < h; y++) {
-		for (let x = 0; x < w; x++) f[x] = g[y * w + x]!;
-		dt1(f, d, v, z, w);
+		dt1(g.subarray(y * w, (y + 1) * w), d, v, z, w);
 		for (let x = 0; x < w; x++) out[y * w + x] = Math.sqrt(d[x]!);
 	}
 	return out;
 }
 
-/** Signed distance to a binary matte's edge: positive inside (distance to the nearest background pixel − ½). */
-export function signedDistance(m: Uint8Array, w: number, h: number): Float32Array {
-	const n = w * h;
-	const fg = new Uint8Array(n);
-	const bg = new Uint8Array(n);
-	for (let i = 0; i < n; i++) {
-		if (m[i]) fg[i] = 1;
-		else bg[i] = 1;
+/**
+ * Signed distance to a binary matte's edge: positive inside (distance to the nearest background pixel − ½). Exact
+ * inside the matte and up to `reach` pixels around it; pixels further outside may read −1e6.
+ */
+export function signedDistance(m: Uint8Array, w: number, h: number, reach: number): Float32Array {
+	const out = new Float32Array(w * h).fill(-1e6);
+	let x0 = w;
+	let x1 = -1;
+	let y0 = h;
+	let y1 = -1;
+	for (let y = 0; y < h; y++) {
+		const row = m.subarray(y * w, (y + 1) * w);
+		const first = row.findIndex((v) => v !== 0);
+		if (first < 0) continue;
+		if (y1 < 0) y0 = y;
+		y1 = y;
+		x0 = Math.min(x0, first);
+		let last = w - 1;
+		while (!row[last]) last--;
+		x1 = Math.max(x1, last);
 	}
-	const din = distance(bg, w, h);
-	const dout = distance(fg, w, h);
-	const out = new Float32Array(n);
-	for (let i = 0; i < n; i++) out[i] = m[i] ? din[i]! - 0.5 : 0.5 - dout[i]!;
+	if (y1 < 0) return out;
+	// the matte with the background around it: nothing outside this window is nearer to a pixel in it
+	const pad = Math.ceil(reach) + 1;
+	x0 = Math.max(0, x0 - pad);
+	y0 = Math.max(0, y0 - pad);
+	const cw = Math.min(w, x1 + 1 + pad) - x0;
+	const ch = Math.min(h, y1 + 1 + pad) - y0;
+	const fg = new Uint8Array(cw * ch);
+	const bg = new Uint8Array(cw * ch);
+	for (let y = 0, k = 0; y < ch; y++)
+		for (let x = 0, i = (y0 + y) * w + x0; x < cw; x++, i++, k++) {
+			if (m[i]) fg[k] = 1;
+			else bg[k] = 1;
+		}
+	const din = distance(bg, cw, ch);
+	const dout = distance(fg, cw, ch);
+	for (let y = 0, k = 0; y < ch; y++)
+		for (let x = 0, i = (y0 + y) * w + x0; x < cw; x++, i++, k++)
+			out[i] = fg[k] ? din[k]! - 0.5 : 0.5 - dout[k]!;
 	return out;
 }
 
@@ -326,20 +357,4 @@ export function closedForm(
 	const out = new Float32Array(n);
 	for (let i = 0; i < n; i++) out[i] = known[i] ? init[i]! : Math.min(1, Math.max(0, x[i]!));
 	return out;
-}
-
-/** Samples a plane bilinearly at continuous coordinates (pixel centres at +0.5), clamped. */
-export function sample(p: Float32Array, w: number, h: number, x: number, y: number): number {
-	if (w === 0 || h === 0) return 0;
-	const fx = Math.min(w - 1, Math.max(0, x - 0.5));
-	const fy = Math.min(h - 1, Math.max(0, y - 0.5));
-	const x0 = Math.floor(fx);
-	const y0 = Math.floor(fy);
-	const x1 = Math.min(x0 + 1, w - 1);
-	const y1 = Math.min(y0 + 1, h - 1);
-	const tx = fx - x0;
-	const ty = fy - y0;
-	const top = p[y0 * w + x0]! + (p[y0 * w + x1]! - p[y0 * w + x0]!) * tx;
-	const bot = p[y1 * w + x0]! + (p[y1 * w + x1]! - p[y1 * w + x0]!) * tx;
-	return top + (bot - top) * ty;
 }

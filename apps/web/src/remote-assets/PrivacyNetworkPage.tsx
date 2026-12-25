@@ -81,7 +81,7 @@ export function PrivacyNetworkPage() {
 				<Checkbox
 					checked={status?.settings.platformAssets ?? false}
 					disabled={!status || saving}
-					onCheckedChange={(platformAssets) => void save({ platformAssets })}
+					onCheckedChange={(platformAssets) => status && void save({ ...status.settings, platformAssets })}
 					label="Download platform fonts and emoji when a social template needs them"
 				/>
 				<p className="pl-6 text-pr-small text-pr-muted">
@@ -124,6 +124,20 @@ export function PrivacyNetworkPage() {
 						</Button>
 					</div>
 				) : null}
+			</PrefGroup>
+			<PrefGroup title="Browser for web content" testId="prefs-capture-browser">
+				<Checkbox
+					checked={!!status && status.settings.captureBrowser !== false}
+					disabled={!status || saving}
+					onCheckedChange={(captureBrowser) => status && void save({ ...status.settings, captureBrowser })}
+					label="Download the browser that renders web content faster"
+				/>
+				<p className="pl-6 text-pr-small text-pr-muted">
+					Compositions and effects made with web technology are drawn by a browser. The first time one is
+					rendered, JasperEditor downloads a small build of Chrome from Google (about 120 MB), checks it and
+					keeps it on this computer. When this is off, or until the download is done, the installed Chrome is
+					used, which is slower.
+				</p>
 			</PrefGroup>
 		</div>
 	);

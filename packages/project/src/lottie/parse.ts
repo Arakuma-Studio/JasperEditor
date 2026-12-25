@@ -1,5 +1,7 @@
 // Implemented from the Lottie format documentation (lottie-spec 1.0 schema, LottieFiles "lottie-docs"); pure.
+import { fileTimeOf, type MediaTimeMap } from '../interpret/model.ts';
 import type { LottieInfo } from '../schema/media.ts';
+import { FLICKS_PER_SECOND } from '../time.ts';
 
 export class LottieParseError extends Error {
 	readonly code = 'INVALID_LOTTIE';
@@ -171,4 +173,22 @@ export function lottieFrameAt(
 	const f = Math.floor(seconds * info.fps + 1e-6);
 	const last = Math.max(0, Math.ceil(info.outFrame - info.inFrame) - 1);
 	return info.inFrame + Math.max(0, Math.min(last, Number.isFinite(f) ? f : 0));
+}
+
+/**
+ * The Lottie frame a clip shows at a content time (flicks): media time → file time (Interpret Footage), wrapped by the
+ * clip's loop, then Frame Sampling on the Lottie's own frame grid.
+ */
+export function lottieFrameOfClip(
+	clip: { mediaTime?: MediaTimeMap; loop?: boolean },
+	info: Pick<LottieInfo, 'fps' | 'inFrame' | 'outFrame'>,
+	contentTime: number,
+): number {
+	let t = fileTimeOf(clip.mediaTime, contentTime) / FLICKS_PER_SECOND;
+	const pass = (info.outFrame - info.inFrame) / info.fps;
+	if (clip.loop && pass > 0) {
+		t %= pass;
+		if (t < 0) t += pass;
+	}
+	return lottieFrameAt(info, t);
 }

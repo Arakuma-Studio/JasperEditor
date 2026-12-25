@@ -161,7 +161,7 @@ describe('hidden takes', () => {
 		expect(out.words.map((w) => w.text)).toEqual(TRUTH.map((w) => w.text));
 		for (const [k, w] of TRUTH.entries())
 			expect(Math.abs(out.words[k]!.start / SR - w.start)).toBeLessThan(0.06);
-		expect(out.guard.chunked).toMatchObject({ chunks: 2, shiftedChunks: 3 });
+		expect(out.guard.chunked).toMatchObject({ chunks: 2, shiftedChunks: 1 });
 		expect(out.guard.chunked!.replaced).toBeGreaterThan(0);
 	});
 

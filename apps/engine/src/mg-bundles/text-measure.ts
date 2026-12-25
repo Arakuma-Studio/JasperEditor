@@ -104,13 +104,20 @@ export async function serveBundleForMeasuring(
 					.end(opts.inject ? opts.inject(html) : bootstrap ? injectHostBootstrap(html) : html);
 				return;
 			}
-			res.writeHead(200, {
+			// (a <video> can only be put at another time when the server answers ranges)
+			const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
+			const start = range ? Number(range[1]) : 0;
+			const end = Math.min(range?.[2] ? Number(range[2]) : info.size - 1, info.size - 1);
+			const part = range !== null && start <= end;
+			res.writeHead(part ? 206 : 200, {
 				...extraHeaders,
 				'content-type': CONTENT_TYPES[extname(file).toLowerCase()] ?? 'application/octet-stream',
-				'content-length': info.size,
+				'accept-ranges': 'bytes',
+				'content-length': part ? end - start + 1 : info.size,
+				...(part ? { 'content-range': `bytes ${start}-${end}/${info.size}` } : {}),
 				...caching,
 			});
-			await pipeline(handle.createReadStream({ autoClose: false }), res);
+			await pipeline(handle.createReadStream({ autoClose: false, ...(part ? { start, end } : {}) }), res);
 		} finally {
 			await handle.close();
 		}

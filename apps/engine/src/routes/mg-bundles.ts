@@ -7,6 +7,9 @@ import {
 	type MgBundleRebuiltEvent,
 	MgBundleScaffoldRequestSchema,
 	MgHtmlImportRequestSchema,
+	MgPageSchema,
+	type MgPictureIndex,
+	MgPicturesRequestSchema,
 	MgPrerenderRequestSchema,
 	MgTextMeasureRequestSchema,
 } from '@jasper/api';
@@ -16,6 +19,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest, RouteGenericInterfa
 import type { AgentService } from '../agent/service.ts';
 import { allowedHosts, isLoopbackHost, MG_SANDBOX_PREFIX, mgSandboxScope } from '../context.ts';
 import { mgHostCsp } from '../mg-bundles/csp.ts';
+import { compositionIdleSource } from '../mg-bundles/idle.ts';
 import { mgNativeExtension } from '../mg-bundles/native-ext.ts';
 import { MgBundleError } from '../mg-bundles/project.ts';
 import { scaffoldProject } from '../mg-bundles/scaffold.ts';
@@ -23,6 +27,8 @@ import { MgBundleService } from '../mg-bundles/service.ts';
 import { serveFile } from '../tools/http.ts';
 import { HttpError, parseOr400, sendServiceError } from '../tools/reply.ts';
 import { coreServices } from '../tools/services.ts';
+import { NO_PICTURE } from '../web-capture/store.ts';
+import { MAX_PIXELS, pictureReply } from './raster.ts';
 
 export { mgHostCsp } from '../mg-bundles/csp.ts';
 
@@ -69,6 +75,7 @@ export default async function mgBundleRoutes(app: FastifyInstance): Promise<void
 	app.jasper.services[MG_BUNDLES_SERVICE_KEY] = svc;
 	svc.registerRunners();
 	core.registerNativeExtension(mgNativeExtension(svc));
+	core.idle.register(compositionIdleSource(svc));
 	core.registerCapabilityProvider(() => ({ features: { mgBundles: svc.capability() } }));
 	app.addHook('onReady', async () => {
 		await svc.start();
@@ -134,6 +141,36 @@ export default async function mgBundleRoutes(app: FastifyInstance): Promise<void
 				return done;
 			}
 			return reply.code(202).send(job);
+		}),
+	);
+
+	app.post(
+		'/api/mg-bundles/pictures/index',
+		mgGuarded(async (req): Promise<MgPictureIndex> => {
+			const store = await svc.captured(parseOr400(MgPageSchema, req.body));
+			return { frames: Array.from(store?.index.frames ?? [], (n) => (n === NO_PICTURE ? -1 : n)) };
+		}),
+	);
+
+	app.post(
+		'/api/mg-bundles/pictures',
+		mgGuarded(async (req, reply) => {
+			const { page, pictures } = parseOr400(MgPicturesRequestSchema, req.body);
+			const store = await svc.captured(page);
+			const found = pictures.map((n) => store?.index.pictures[n] ?? null);
+			if (found.reduce((n, p) => n + (p ? p.w * p.h : 0), 0) > MAX_PIXELS)
+				throw new HttpError(413, 'PICTURES_TOO_LARGE', `More than ${MAX_PIXELS} pixels in one request`);
+			const parts = await Promise.all(
+				found.map(async (p, i) => {
+					if (!p)
+						return pictureReply({ refused: { code: 'NOT_CAPTURED', detail: `picture ${pictures[i]}` } });
+					// (a page that shows nothing has a picture without pixels)
+					if (!p.w || !p.h) return pictureReply({ width: 1, height: 1, rect: [0, 0, 1, 1] }, Buffer.alloc(4));
+					const head = { width: p.w, height: p.h, rect: [p.x, p.y, p.w, p.h] };
+					return pictureReply(head, await store!.pixels(pictures[i]!));
+				}),
+			);
+			return reply.type('application/octet-stream').send(Buffer.concat(parts.flat()));
 		}),
 	);
 

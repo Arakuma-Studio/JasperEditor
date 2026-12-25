@@ -2,7 +2,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { CamTrackResult, EngineJob } from '@jasper/api';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { M3, V3 } from '../src/camtrack/core/linalg.ts';
 import { coreServices } from '../src/tools/services.ts';
 import { collinearPathError } from './camera-path-oracle.ts';
@@ -141,8 +141,8 @@ process.stdout.write(JSON.stringify({ type: 'progress', fraction: 0.25, stage: '
 setInterval(() => {}, 1000);
 `,
 		);
-		const previousWorker = process.env.JASPER_CAMTRACK;
-		process.env.JASPER_CAMTRACK = worker;
+		vi.stubEnv('JASPER_CAMTRACK', worker);
+		vi.stubEnv('JASPER_TRACK', 'off');
 		const queue = coreServices(app).queue;
 		let job: EngineJob | undefined;
 		let pid: number | undefined;
@@ -170,8 +170,7 @@ setInterval(() => {}, 1000);
 			expect(() => process.kill(pid!, 0)).toThrow(expect.objectContaining({ code: 'ESRCH' }));
 		} finally {
 			unsubscribe();
-			if (previousWorker === undefined) delete process.env.JASPER_CAMTRACK;
-			else process.env.JASPER_CAMTRACK = previousWorker;
+			vi.unstubAllEnvs();
 			if (job) {
 				queue.cancel(job.id);
 				pid ??= existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : undefined;

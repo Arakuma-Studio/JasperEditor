@@ -134,6 +134,9 @@ importers:
       '@jasper/expressions':
         specifier: workspace:*
         version: link:../../packages/expressions
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../../packages/frame-program
       '@jasper/interchange':
         specifier: workspace:*
         version: link:../../packages/interchange
@@ -146,6 +149,9 @@ importers:
       '@jasper/project':
         specifier: workspace:*
         version: link:../../packages/project
+      '@jasper/raster':
+        specifier: workspace:*
+        version: link:../../packages/raster
       '@modelcontextprotocol/sdk':
         specifier: ^1.31.0
         version: 1.31.0(zod@4.6.5)
@@ -167,6 +173,9 @@ importers:
       fastify:
         specifier: ^5.6.0
         version: 5.12.5
+      lottie-web:
+        specifier: 5.13.0
+        version: 5.13.0
       onnxruntime-node:
         specifier: 1.30.0
         version: 1.30.0
@@ -204,6 +213,10 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+    optionalDependencies:
+      '@napi-rs/canvas':
+        specifier: 0.1.100
+        version: 0.1.100
 
   apps/mcp:
     dependencies:
@@ -283,9 +296,15 @@ importers:
       '@jasper/mg-templates':
         specifier: workspace:*
         version: link:../../packages/mg-templates
+      '@jasper/preview':
+        specifier: workspace:*
+        version: link:../../packages/preview
       '@jasper/project':
         specifier: workspace:*
         version: link:../../packages/project
+      '@jasper/raster':
+        specifier: workspace:*
+        version: link:../../packages/raster
       '@jasper/session':
         specifier: workspace:*
         version: link:../../packages/session
@@ -407,6 +426,9 @@ importers:
       '@jasper/expressions':
         specifier: workspace:*
         version: link:../expressions
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../frame-program
       '@jasper/mg-templates':
         specifier: workspace:*
         version: link:../mg-templates
@@ -435,6 +457,9 @@ importers:
         specifier: 4.0.499
         version: 4.0.499(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
     devDependencies:
+      '@jasper/preview':
+        specifier: workspace:*
+        version: link:../preview
       '@jasper/testkit':
         specifier: workspace:*
         version: link:../testkit
@@ -489,6 +514,16 @@ importers:
       quickjs-emscripten-core:
         specifier: 0.32.0
         version: 0.32.0
+    devDependencies:
+      '@jasper/testkit':
+        specifier: workspace:*
+        version: link:../testkit
+
+  packages/frame-program:
+    dependencies:
+      '@jasper/project':
+        specifier: workspace:*
+        version: link:../project
     devDependencies:
       '@jasper/testkit':
         specifier: workspace:*
@@ -553,6 +588,31 @@ importers:
         specifier: 4.0.499
         version: 4.0.499(react-dom@19.3.0(react@19.3.0))(react@19.3.0)
 
+  packages/preview:
+    dependencies:
+      '@jasper/api':
+        specifier: workspace:*
+        version: link:../api
+      '@jasper/expressions':
+        specifier: workspace:*
+        version: link:../expressions
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../frame-program
+      '@jasper/project':
+        specifier: workspace:*
+        version: link:../project
+      '@jasper/raster':
+        specifier: workspace:*
+        version: link:../raster
+      mediabunny:
+        specifier: 1.50.8
+        version: 1.50.8
+    devDependencies:
+      '@jasper/testkit':
+        specifier: workspace:*
+        version: link:../testkit
+
   packages/project:
     dependencies:
       '@jasper/audio-dsp':
@@ -567,6 +627,22 @@ importers:
       zod:
         specifier: ^4.1.0
         version: 4.6.5
+    devDependencies:
+      '@jasper/testkit':
+        specifier: workspace:*
+        version: link:../testkit
+
+  packages/raster:
+    dependencies:
+      '@jasper/frame-program':
+        specifier: workspace:*
+        version: link:../frame-program
+      '@jasper/motion':
+        specifier: workspace:*
+        version: link:../motion
+      '@jasper/project':
+        specifier: workspace:*
+        version: link:../project
     devDependencies:
       '@jasper/testkit':
         specifier: workspace:*

@@ -5,10 +5,18 @@
 // Baselines come from each font's ascent, measured once per font with a zero-size inline-block on the baseline.
 // Optical kerning, manual kerning and tsume become per-character margins computed from the glyphs' side
 // bearings (canvas `measureText` ink bounds), as EffectCraft's `space_item` does with the outlines.
-import { isVerticalText, type TextContent, type TextStyle, tateChuYokoRanges } from '@jasper/project';
+import {
+	glyphSize,
+	isVerticalText,
+	PARAGRAPH_FIELDS,
+	rise,
+	type TextContent,
+	type TextStyle,
+	tateChuYokoRanges,
+} from '@jasper/project';
 import type { CSSProperties } from 'react';
 import { UPRIGHT_TEXT_CSS, VERTICAL_TEXT_CSS } from './block.ts';
-import { charFlowCss, glyphSize, PARAGRAPH_FIELDS, paragraphCss, rise } from './typography.ts';
+import { charFlowCss, paragraphCss } from './typography.ts';
 
 export type Rect = { left: number; top: number; width: number; height: number };
 

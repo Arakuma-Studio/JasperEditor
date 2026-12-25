@@ -1,6 +1,6 @@
 // Distortion and GuitarSuite (ported from filmcraft `effects/special.rs`).
 import { Biquad, type Coeffs, designBiquad, IDENTITY } from '../../core/biquad.ts';
-import { EffectBase } from '../../core/effect.ts';
+import { type AudioKernel, EffectBase } from '../../core/effect.ts';
 import { dbToGain, linDb } from '../../core/math.ts';
 import { Smoothed } from '../../core/smooth.ts';
 import { coef, DcBlock, OnePole } from '../../core/util.ts';
@@ -54,6 +54,20 @@ export class Distortion extends EffectBase {
 		for (const d of this.dc) d.reset();
 		for (const l of this.lp) l.reset();
 		for (const s of [this.drive, this.bias, this.out, this.mix]) s.snap();
+	}
+
+	kernel(): AudioKernel {
+		const tone = this.pv.v('tone');
+		return {
+			kind: 'distortion',
+			curve: this.pv.idx('curve'),
+			drive: this.drive.value(),
+			bias: this.bias.value(),
+			dc: DcBlock.r(this.sampleRate),
+			...(tone < 19999 ? { tone: OnePole.alpha(tone, this.sampleRate) } : {}),
+			output: this.out.value(),
+			mix: this.mix.value(),
+		};
 	}
 
 	process(ch: readonly Float32Array[], start: number, end: number): void {

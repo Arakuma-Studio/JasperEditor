@@ -23,11 +23,12 @@ export class CancelledError extends Error {
 	}
 }
 
-function args(s: FrameSource, start: number, count: number): string[] {
+/** FFmpeg arguments that write `count` frames from `start` to stdout. */
+export function frameArgs(s: FrameSource, start: number, count: number): string[] {
 	const seek = !s.still && start > 0 ? ['-ss', (((start - 0.5) * s.rate.den) / s.rate.num).toFixed(6)] : [];
 	const scale = s.width !== s.display.width || s.height !== s.display.height;
 	const vf = scale ? `scale=${s.width}:${s.height}:flags=area,format=rgb24` : 'format=rgb24';
-	return [
+	return restrictInputs([
 		'-v',
 		'error',
 		'-nostdin',
@@ -37,7 +38,7 @@ function args(s: FrameSource, start: number, count: number): string[] {
 		...['-map', '0:v:0', '-an', '-sn', '-dn'],
 		...['-vf', vf, '-fps_mode', 'passthrough'],
 		...['-frames:v', String(s.still ? 1 : count), '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
-	];
+	]);
 }
 
 /** Yields `count` frames from `start` (fewer when the file ends). Stopping the iteration kills ffmpeg. */
@@ -48,7 +49,7 @@ export async function* decodeFrames(
 	signal?: AbortSignal,
 ): AsyncGenerator<Uint8Array> {
 	const bytes = s.width * s.height * 3;
-	const child: ChildProcess = spawn(s.ffmpeg, restrictInputs(args(s, start, count)), {
+	const child: ChildProcess = spawn(s.ffmpeg, frameArgs(s, start, count), {
 		stdio: ['ignore', 'pipe', 'pipe'],
 	});
 	let err = '';
@@ -61,7 +62,9 @@ export async function* decodeFrames(
 	});
 	const kill = () => child.kill('SIGKILL');
 	signal?.addEventListener('abort', kill, { once: true });
-	let cur = new Uint8Array(bytes);
+	// shared, so the threads of the job (parts.ts) read it without copies
+	const fresh = () => new Uint8Array(new SharedArrayBuffer(bytes));
+	let cur = fresh();
 	let filled = 0;
 	let done = false;
 	try {
@@ -74,7 +77,7 @@ export async function* decodeFrames(
 				off += n;
 				if (filled === bytes) {
 					yield cur;
-					cur = new Uint8Array(bytes);
+					cur = fresh();
 					filled = 0;
 				}
 			}

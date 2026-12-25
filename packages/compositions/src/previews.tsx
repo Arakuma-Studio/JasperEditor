@@ -88,10 +88,16 @@ export function usableAudioSpans(
 export function applyPreviews(
 	doc: RenderSnapshot,
 	previews: PreviewFiles | undefined,
+	/** Frames another renderer draws (`RenderOptions.drawnElsewhere`). */
+	elsewhere: readonly { start: number; end: number }[] = [],
 ): { doc: RenderSnapshot; video: PreviewSpan[]; audio: PreviewSpan[] } {
-	if (!previews || (previews.video.length === 0 && previews.audio.length === 0))
+	if (!previews?.video.length && !previews?.audio.length && !elsewhere.length)
 		return { doc, video: [], audio: [] };
-	const cover = union(previews.video);
+	const files = previews ?? { video: [], audio: [] };
+	const cover = union([
+		...files.video,
+		...elsewhere.map((s) => ({ start: s.start, frames: s.end - s.start })),
+	]);
 	const covered = (s: { start: number; end: number }) => cover.length > 0 && inside(cover, s.start, s.end);
 	const videoTracks = cover.length
 		? doc.videoTracks.map((t) => ({
@@ -115,7 +121,7 @@ export function applyPreviews(
 					: {}),
 			}))
 		: doc.videoTracks;
-	const usable = previews.audio.length ? usableAudioSpans(doc.audioClips, previews.audio) : [];
+	const usable = files.audio.length ? usableAudioSpans(doc.audioClips, files.audio) : [];
 	const audioClips = usable.length
 		? doc.audioClips.filter(
 				(c) => !inside(usable, c.start - (c.headHandle ?? 0), c.start + c.duration + (c.tailHandle ?? 0)),
@@ -123,7 +129,7 @@ export function applyPreviews(
 		: doc.audioClips;
 	// Each audio preview plays only its usable part (offset into its file accordingly).
 	const audio: PreviewSpan[] = [];
-	for (const p of previews.audio)
+	for (const p of files.audio)
 		for (const r of usable) {
 			const a = Math.max(p.start, r.start);
 			const b = Math.min(p.start + p.frames, r.end);
@@ -135,7 +141,7 @@ export function applyPreviews(
 			videoTracks === doc.videoTracks && audioClips === doc.audioClips
 				? doc
 				: { ...doc, videoTracks, audioClips },
-		video: previews.video.filter((p) => p.frames > 0),
+		video: files.video.filter((p) => p.frames > 0),
 		audio,
 	};
 }

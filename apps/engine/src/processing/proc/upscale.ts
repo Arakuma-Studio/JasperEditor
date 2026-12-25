@@ -1,18 +1,24 @@
-// Super-resolution upscale step (S07:PST-030…034): ONNX Runtime (onnxruntime-node, MIT) with the CPU execution
-// provider (CUDA when `device: 'cuda'` and available). Frames are split into 256×256 input tiles with 16 px
-// overlap, run in small batches and blended with feathered weights (memory bound for any input size, no
-// seams). After the model: optional resize to `size` (bicubic, antialiased) and optional `mix` with a Lanczos
-// upscale of the input (hybrid).
+// Super-resolution upscale step (S07:PST-030…034) on ONNX Runtime (onnxruntime-node, MIT): CUDA or WebGPU in half
+// precision, or the CPU. The pixel work is part of the model's graph (sr-graph.ts): conversion from and to 16-bit RGB,
+// the optional resize to `size` (bicubic, antialiased) and the optional `mix` with a Lanczos resize of the input
+// (hybrid). A frame too large for the memory goes through in strips of full width that see past their own rows, so
+// their borders match the whole picture and nothing is blended.
+import { readFileSync } from 'node:fs';
 import type { ProcessStep } from '@jasper/project';
+import { DESKTOP_VRAM_MB, freeVramMb } from '../../tools/gpu-memory.ts';
 import {
 	cudaProviderLibraryPresent,
 	loadOrt,
 	type Ort,
+	outOfMemory,
 	probeOrtProviders,
+	providerOption,
 	type OrtSession as Session,
 } from '../../tools/ort.ts';
-import { resampleRgb } from './resample.ts';
-import type { FrameStep, RgbFrame, StepContext } from './types.ts';
+import { Part, servePart } from '../../tools/part.ts';
+import { type Kernel, kernelSupport, resampleMatrix } from './resample.ts';
+import { srGraph } from './sr-graph.ts';
+import type { FrameStep, ProcDevice, RgbFrame, StepContext } from './types.ts';
 
 /**
  * Execution providers this runtime can really use (for `jasper-proc --version`, the remote probe and
@@ -39,199 +45,168 @@ export async function ortProviders(): Promise<string[]> {
 	return probe.filter((p) => p.available).map((p) => p.id);
 }
 
-const TILE = 256;
 /**
- * Frames up to this many input pixels run as ONE tile (no overlap work, fewer runs): on the CPU this is
- * 25–35 % faster for 848×480 with SPAN (1.6–1.9 vs 2.1–2.8 s/frame on the loaded test host). Larger frames use
- * 256 px tiles (memory bound for any size, S07:PST-033).
+ * Frames up to this many input pixels go through the model in one piece, larger ones in strips of full width (bounded
+ * memory for any size, S07:PST-033).
  */
-const WHOLE_FRAME_MAX_PIXELS = 1_100_000;
-const OVERLAP = 16;
-const BATCH = 4;
+const PIECE_PIXELS = { cpu: 1_100_000, gpu: 2_300_000 };
+/** GPU memory of the bundled model in half precision (measured on an RTX 3080 Ti at 2.1 megapixels: 4.5 and 9.9 GB). */
+const MB_PER_MEGAPIXEL = { cuda: 2200, webgpu: 4800 };
 
-type Tile = { x: number; y: number };
+async function piecePixels(device: ProcDevice): Promise<number> {
+	if (device === 'cpu') return PIECE_PIXELS.cpu;
+	const free = await freeVramMb();
+	return free === null
+		? PIECE_PIXELS.cpu
+		: Math.min(PIECE_PIXELS.gpu, ((free - DESKTOP_VRAM_MB) / MB_PER_MEGAPIXEL[device]) * 1e6);
+}
+/** Rows a strip sees beyond its own: more than the model's convolutions and the resize reach, so no seam shows. */
+const marginOf = (s: Sizes) =>
+	32 + Math.ceil(kernelSupport('lanczos') * Math.max(0, s.height / s.outHeight - 1));
 
-/** Tile origins along one axis: stride TILE-OVERLAP, the last tile clamped to the end. */
-function tileStarts(size: number, tile: number, overlap: number): number[] {
-	if (size <= tile) return [0];
-	const out: number[] = [];
-	const stride = tile - overlap;
-	for (let p = 0; ; p += stride) {
-		if (p + tile >= size) {
-			out.push(size - tile);
-			break;
-		}
-		out.push(p);
+/** Rows `top … top + height` of the input make the rows `from … to` of the output. */
+type Strip = { top: number; from: number; to: number };
+
+/** Strips of `height` rows for a frame of `rows`; the last one ends at the bottom. */
+function strips(rows: number, height: number, margin: number, outRows: number): Strip[] {
+	const out: Strip[] = [];
+	const own = (row: number) => Math.round((row * outRows) / rows);
+	for (let top = 0, from = 0; ; top += height - 2 * margin) {
+		if (top + height >= rows) return [...out, { top: Math.max(0, rows - height), from, to: outRows }];
+		const to = own(top + height - margin);
+		out.push({ top, from, to });
+		from = to;
 	}
-	return out;
 }
 
-/**
- * 1-D feather weight of output sample `i` (0..len-1) of a tile: linear ramps over the overlap (scaled) at the
- * sides that have a neighbour, 1 elsewhere. Never 0, so normalised blending is always defined.
- */
-function featherWeight(i: number, len: number, ramp: number, hasBefore: boolean, hasAfter: boolean): number {
-	let w = 1;
-	if (hasBefore && i < ramp) w = Math.min(w, (i + 0.5) / ramp);
-	if (hasAfter && len - 1 - i < ramp) w = Math.min(w, (len - 1 - i + 0.5) / ramp);
-	return w;
-}
+/** Upscales whole frames: the model with the pixel work around it (sr-graph.ts) on one provider. */
+class Upscaler {
+	private constructor(
+		private readonly ort: Ort,
+		private readonly create: (device: ProcDevice) => Promise<Session>,
+		private session: Session,
+		public provider: ProcDevice,
+		private readonly size: Sizes,
+		private readonly rows: Float32Array | null,
+		private readonly baseRows: Float32Array | null,
+		private stripRows: number,
+	) {}
 
-type SrModel = {
-	/** Runs the model on a batch: input NCHW float32 [0,1]; returns NCHW float32 at `scale`×. */
-	run(input: Float32Array, n: number, h: number, w: number): Promise<Float32Array>;
-	scale: number;
-	provider: string;
-	release(): Promise<void>;
-};
+	static async open(path: string, size: Sizes, opts: { threads: number; device: ProcDevice }) {
+		const ort = loadOrt();
+		const { width, height, scale, outWidth, outHeight, mix } = size;
+		const resizes = width * scale !== outWidth || height * scale !== outHeight;
+		const columns = (from: number, kernel: Kernel) => ({
+			from,
+			to: outWidth,
+			matrix: resampleMatrix(from, outWidth, kernel),
+		});
+		const model = readFileSync(path);
+		const create = (device: ProcDevice) =>
+			ort.InferenceSession.create(
+				srGraph(model, {
+					half: device !== 'cpu',
+					resize: resizes ? columns(width * scale, 'bicubic') : null,
+					mix: mix < 1 ? { amount: mix, base: columns(width, 'lanczos') } : null,
+				}),
+				{
+					executionProviders: device === 'cpu' ? ['cpu'] : [providerOption(device), 'cpu'],
+					graphOptimizationLevel: 'all',
+					intraOpNumThreads: Math.max(1, opts.threads),
+					interOpNumThreads: 1,
+				},
+			);
+		let provider = opts.device;
+		const session = await create(provider).catch((e) => {
+			if (provider === 'cpu') throw e;
+			provider = 'cpu';
+			return create(provider);
+		});
+		return new Upscaler(
+			ort,
+			create,
+			session,
+			provider,
+			size,
+			resizes ? resampleMatrix(height * scale, outHeight, 'bicubic') : null,
+			mix < 1 ? resampleMatrix(height, outHeight, 'lanczos') : null,
+			Math.max(4 * marginOf(size), Math.floor((await piecePixels(provider)) / width)),
+		);
+	}
 
-async function openOnnxModel(
-	path: string,
-	opts: { threads: number; device: 'cpu' | 'cuda'; scale: number },
-): Promise<SrModel> {
-	const ort = loadOrt();
-	let session: Session | null = null;
-	let provider = 'cpu';
-	if (opts.device === 'cuda') {
-		try {
-			session = await ort.InferenceSession.create(path, {
-				executionProviders: ['cuda', 'cpu'],
-				graphOptimizationLevel: 'all',
+	/**
+	 * One frame, 16-bit interleaved RGB. A GPU too full for the strips gets smaller ones (other programs use it too);
+	 * one that still fails leaves the rest to the CPU.
+	 */
+	async frame(data: Uint16Array): Promise<Uint16Array> {
+		for (;;) {
+			try {
+				return await this.inStrips(data);
+			} catch (e) {
+				if (this.provider === 'cpu') throw e;
+				const less = Math.min(this.stripRows, this.size.height) >> 1;
+				if (outOfMemory(e) && less >= 4 * marginOf(this.size)) this.stripRows = less;
+				else await this.toCpu();
+			}
+		}
+	}
+
+	private async toCpu(): Promise<void> {
+		await this.session.release().catch(() => undefined);
+		this.session = await this.create('cpu');
+		this.provider = 'cpu';
+	}
+
+	private async inStrips(data: Uint16Array): Promise<Uint16Array> {
+		const { width, height, scale, outWidth, outHeight } = this.size;
+		const { Tensor } = this.ort;
+		const rows = Math.min(this.stripRows, height);
+		const all = strips(height, rows, marginOf(this.size), outHeight);
+		let out: Uint16Array | null = null;
+		for (const { top, from, to } of all) {
+			// without a resize the graph returns every row of the strip
+			const [first, last] = this.rows ? [from, to] : [top * scale, (top + rows) * scale];
+			const part = (matrix: Float32Array, columns: number, left: number, count: number) => {
+				const m = new Float32Array((last - first) * count);
+				for (let y = first; y < last; y++)
+					m.set(matrix.subarray(y * columns + left, y * columns + left + count), (y - first) * count);
+				return new Tensor('float32', m, [last - first, count]);
+			};
+			const res = await this.session.run({
+				rgb: new Tensor('uint16', data.subarray(top * width * 3, (top + rows) * width * 3), [
+					1,
+					rows,
+					width,
+					3,
+				]),
+				...(this.rows ? { rows: part(this.rows, height * scale, top * scale, rows * scale) } : {}),
+				...(this.baseRows ? { baseRows: part(this.baseRows, height, top, rows) } : {}),
 			});
-			provider = 'cuda';
-		} catch {
-			session = null;
+			const { data: got, dims } = res.rgbOut!;
+			if (dims[1] !== last - first || dims[2] !== outWidth)
+				throw new Error(`model output ${dims[2]}x${dims[1]} is not ${scale}× of ${width}x${rows}`);
+			if (all.length === 1) return got as Uint16Array;
+			const line = outWidth * 3;
+			out ??= new Uint16Array(line * outHeight);
+			out.set((got as Uint16Array).subarray((from - first) * line, (to - first) * line), from * line);
 		}
+		return out!;
 	}
-	if (!session) {
-		session = await ort.InferenceSession.create(path, {
-			executionProviders: ['cpu'],
-			graphOptimizationLevel: 'all',
-			intraOpNumThreads: Math.max(1, opts.threads),
-			interOpNumThreads: 1,
-		});
+
+	release(): Promise<void> {
+		return this.session.release();
 	}
-	const s = session;
-	const inName = s.inputNames[0];
-	const outName = s.outputNames[0];
-	return {
-		scale: opts.scale,
-		provider,
-		async run(input, n, h, w) {
-			const t = new ort.Tensor('float32', input, [n, 3, h, w]);
-			const res = await s.run({ [inName]: t });
-			const out = res[outName];
-			const dims = out.dims;
-			if (dims[2] !== h * opts.scale || dims[3] !== w * opts.scale)
-				throw new Error(`model output ${dims.join('x')} is not ${opts.scale}× of ${h}x${w}`);
-			return out.data as Float32Array;
-		},
-		release: () => s.release(),
-	};
 }
 
-/**
- * Upscales one float RGB frame (interleaved, [0,1]) with the model, tiled. Returns interleaved float RGB at
- * `scale`× the input size.
- */
-async function upscaleTiled(
-	model: SrModel,
-	src: Float32Array,
-	width: number,
-	height: number,
-	opts: { tile?: number; batch?: number } = {},
-): Promise<Float32Array> {
-	const tile = opts.tile ?? TILE;
-	const overlap = OVERLAP;
-	const batch = opts.batch ?? BATCH;
-	const s = model.scale;
-	const ow = width * s;
-	const oh = height * s;
-	const acc = new Float32Array(ow * oh * 3);
-	const wsum = new Float32Array(ow * oh);
-	const tw = Math.min(tile, width);
-	const th = Math.min(tile, height);
-	const plane = tw * th;
-	const xs = tileStarts(width, tile, overlap);
-	const ys = tileStarts(height, tile, overlap);
-	const tiles: Tile[] = [];
-	for (const y of ys) for (const x of xs) tiles.push({ x, y });
-	const ramp = overlap * s;
-	// Precomputed 1-D weights per tile column/row index.
-	const wx = xs.map((_, i) => {
-		const a = new Float32Array(tw * s);
-		for (let k = 0; k < a.length; k++) a[k] = featherWeight(k, a.length, ramp, i > 0, i < xs.length - 1);
-		return a;
-	});
-	const wy = ys.map((_, i) => {
-		const a = new Float32Array(th * s);
-		for (let k = 0; k < a.length; k++) a[k] = featherWeight(k, a.length, ramp, i > 0, i < ys.length - 1);
-		return a;
-	});
-	for (let b0 = 0; b0 < tiles.length; b0 += batch) {
-		const group = tiles.slice(b0, b0 + batch);
-		const input = new Float32Array(group.length * 3 * plane);
-		group.forEach((t, n) => {
-			const base = n * 3 * plane;
-			for (let y = 0; y < th; y++) {
-				let p = ((t.y + y) * width + t.x) * 3;
-				const row = y * tw;
-				for (let x = 0; x < tw; x++, p += 3) {
-					input[base + row + x] = src[p];
-					input[base + plane + row + x] = src[p + 1];
-					input[base + 2 * plane + row + x] = src[p + 2];
-				}
-			}
-		});
-		const out = await model.run(input, group.length, th, tw);
-		const otw = tw * s;
-		const oth = th * s;
-		const oplane = otw * oth;
-		group.forEach((t, n) => {
-			const base = n * 3 * oplane;
-			const wxa = wx[xs.indexOf(t.x)];
-			const wya = wy[ys.indexOf(t.y)];
-			for (let y = 0; y < oth; y++) {
-				const oy = t.y * s + y;
-				const wyy = wya[y];
-				let q = oy * ow + t.x * s;
-				const row = y * otw;
-				for (let x = 0; x < otw; x++, q++) {
-					const w = wyy * wxa[x];
-					const i = row + x;
-					const p = q * 3;
-					acc[p] += w * out[base + i];
-					acc[p + 1] += w * out[base + oplane + i];
-					acc[p + 2] += w * out[base + 2 * oplane + i];
-					wsum[q] += w;
-				}
-			}
-		});
-	}
-	for (let q = 0, p = 0; q < wsum.length; q++, p += 3) {
-		const inv = 1 / wsum[q];
-		acc[p] *= inv;
-		acc[p + 1] *= inv;
-		acc[p + 2] *= inv;
-	}
-	return acc;
-}
-
-function u16ToFloat(data: Uint16Array): Float32Array {
-	const out = new Float32Array(data.length);
-	const k = 1 / 65535;
-	for (let i = 0; i < data.length; i++) out[i] = data[i] * k;
-	return out;
-}
-
-function floatToU16(data: Float32Array): Uint16Array {
-	const out = new Uint16Array(data.length);
-	for (let i = 0; i < data.length; i++) {
-		const v = data[i] * 65535 + 0.5;
-		out[i] = v <= 0 ? 0 : v >= 65535 ? 65535 : v;
-	}
-	return out;
-}
+/** `scale`: of the model. `mix`: share of the model's result, the rest is a Lanczos resize of the input. */
+type Sizes = {
+	width: number;
+	height: number;
+	scale: number;
+	outWidth: number;
+	outHeight: number;
+	mix: number;
+};
 
 function outputSize(
 	step: Extract<ProcessStep, { op: 'upscale' }>,
@@ -242,76 +217,100 @@ function outputSize(
 	return { width: width * step.scale, height: height * step.scale };
 }
 
-export function createUpscaleStep(step: Extract<ProcessStep, { op: 'upscale' }>): FrameStep {
-	let model: SrModel | null = null;
+/** The upscaler as jasper-proc drives it, on a thread (a run holds its thread until the GPU is done). */
+class Operations {
+	private upscaler: Upscaler | null = null;
+
+	async open(path: string, size: Sizes, opts: { threads: number; device: ProcDevice }): Promise<ProcDevice> {
+		this.upscaler = await Upscaler.open(path, size, opts);
+		return this.upscaler.provider;
+	}
+
+	async frame(data: Uint16Array): Promise<{ data: Uint16Array; seconds: number }> {
+		const t0 = performance.now();
+		const out = await this.upscaler!.frame(data);
+		return { data: out, seconds: (performance.now() - t0) / 1000 };
+	}
+
+	/** Closes the model; returns where it ran at the end. */
+	async release(): Promise<ProcDevice | null> {
+		const { upscaler } = this;
+		this.upscaler = null;
+		await upscaler?.release();
+		return upscaler?.provider ?? null;
+	}
+}
+servePart('upscale', () => new Operations());
+
+/** Frames with the model while the ones before are written and the ones after decoded. */
+const IN_FLIGHT = 2;
+
+export function createUpscaleStep(
+	step: Extract<ProcessStep, { op: 'upscale' }>,
+	onThread = false,
+): FrameStep {
+	const part = new Part('upscale', () => new Operations(), onThread ? import.meta.url : null);
+	const waiting: Promise<RgbFrame>[] = [];
 	let ctxRef: StepContext | null = null;
+	let provider: ProcDevice = 'cpu';
 	let size = { width: 0, height: 0 };
 	let seconds = 0;
 	let frames = 0;
-	const mix = step.mix ?? 1;
 	return {
 		name: `upscale(${step.model})`,
 		async open(ctx) {
 			ctxRef = ctx;
-			if (!model) {
-				const m = ctx.models[step.model];
-				if (!m) {
-					const e = new Error(`model ${step.model} is not installed`) as Error & { code: string };
-					e.code = 'MODEL_NOT_INSTALLED';
-					throw e;
-				}
-				model = await openOnnxModel(m.path, {
-					threads: ctx.threads,
-					device: ctx.device,
-					scale: m.scale ?? step.scale,
-				});
-				ctx.info('model', { id: step.model, sha256: m.sha256, provider: model.provider });
-				if (ctx.device === 'cuda' && model.provider !== 'cuda')
-					ctx.note('upscale: CUDA unavailable, ONNX Runtime ran on the CPU');
+			const m = ctx.models[step.model];
+			if (!m) {
+				const e = new Error(`model ${step.model} is not installed`) as Error & { code: string };
+				e.code = 'MODEL_NOT_INSTALLED';
+				throw e;
 			}
-			if (model.scale !== step.scale) {
-				// A 4× model asked for 2× (or the reverse): the resize below brings it to the requested size.
-				ctx.note(`upscale: model scale ${model.scale}× resized to ${step.scale}×`);
-			}
+			const scale = m.scale ?? step.scale;
 			size = outputSize(step, ctx.width, ctx.height);
+			provider = await part.call(
+				'open',
+				m.path,
+				{
+					width: ctx.width,
+					height: ctx.height,
+					scale,
+					outWidth: size.width,
+					outHeight: size.height,
+					mix: step.mix ?? 1,
+				},
+				{ threads: ctx.threads, device: ctx.device },
+			);
+			ctx.info('model', { id: step.model, sha256: m.sha256, provider });
+			if (ctx.device !== provider)
+				ctx.note(`upscale: ${ctx.device} unavailable, ONNX Runtime ran on the CPU`);
+			// A 4× model asked for 2× (or the reverse): the resize brings it to the requested size.
+			if (scale !== step.scale) ctx.note(`upscale: model scale ${scale}× resized to ${step.scale}×`);
 			ctx.info('outputSize', size);
 			return size;
 		},
 		async push(frame: RgbFrame) {
-			if (!model || !ctxRef) throw new Error('upscale step not opened');
-			const t0 = performance.now();
-			const src = u16ToFloat(frame.data);
-			const whole = frame.width * frame.height <= WHOLE_FRAME_MAX_PIXELS;
-			let out = await upscaleTiled(
-				model,
-				src,
-				frame.width,
-				frame.height,
-				whole ? { tile: Math.max(frame.width, frame.height), batch: 1 } : {},
-			);
-			const mw = frame.width * model.scale;
-			const mh = frame.height * model.scale;
-			if (mw !== size.width || mh !== size.height)
-				out = resampleRgb(out, mw, mh, size.width, size.height, 'bicubic');
-			if (mix < 1) {
-				const base = resampleRgb(src, frame.width, frame.height, size.width, size.height, 'lanczos');
-				// The Lanczos reference is clamped first (its ringing overshoots), as in the trailer's sr.py.
-				for (let i = 0; i < out.length; i++) {
-					const b = base[i] < 0 ? 0 : base[i] > 1 ? 1 : base[i];
-					const a = out[i] < 0 ? 0 : out[i] > 1 ? 1 : out[i];
-					out[i] = mix * a + (1 - mix) * b;
-				}
-			}
-			seconds += (performance.now() - t0) / 1000;
-			frames++;
-			return [{ index: frame.index, width: size.width, height: size.height, data: floatToU16(out) }];
+			const { index } = frame;
+			const out = part.call('frame', frame.data).then((r) => {
+				seconds += r.seconds;
+				frames++;
+				return { index, ...size, data: r.data };
+			});
+			// it is reported when its turn comes
+			out.catch(() => undefined);
+			waiting.push(out);
+			return !onThread || waiting.length > IN_FLIGHT ? [await waiting.shift()!] : [];
 		},
 		async end() {
+			const rest = await Promise.all(waiting.splice(0));
+			if ((await part.call('release')) !== provider)
+				ctxRef?.note(`upscale: ${provider} failed on the way, ONNX Runtime finished on the CPU`);
 			ctxRef?.info('secondsPerFrame', frames ? Math.round((seconds / frames) * 1000) / 1000 : null);
-			return [];
+			return rest;
 		},
 		async close() {
-			if (model) await model.release();
+			await part.call('release').catch(() => undefined);
+			await part.close();
 		},
 	};
 }

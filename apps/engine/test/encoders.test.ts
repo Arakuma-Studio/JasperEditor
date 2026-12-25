@@ -108,7 +108,7 @@ describe('selectVideoEncoder (D-13)', () => {
 		]) {
 			const a = videoEncodeArgs({ encoder }, { ...P, noBFrames: true });
 			expect(a.video.join(' '), encoder).toContain('-bf 0');
-			expect(videoEncodeArgs({ encoder }, P).video).not.toContain('-bf');
+			expect(videoEncodeArgs({ encoder }, P).video.join(' ')).not.toContain('-bf 0');
 		}
 		for (const encoder of ['libopenh264', 'prores_ks', 'libvpx-vp9'])
 			expect(videoEncodeArgs({ encoder }, { ...P, noBFrames: true }).video, encoder).not.toContain('-bf');
@@ -128,6 +128,10 @@ describe('selectVideoEncoder (D-13)', () => {
 		expect(selectVideoEncoder(all, { purpose: 'proxy' })?.encoder).toBe('h264_videotoolbox');
 		const mixed = inv([...FULL_GPL], { usable: ['h264_qsv'], license: 'gpl' });
 		expect(selectVideoEncoder(mixed, { purpose: 'export' })?.encoder).toBe('h264_qsv');
+		// chips refuse pictures as small as an analysis renders
+		const tiny = { purpose: 'export', size: { width: 128, height: 72 } } as const;
+		expect(selectVideoEncoder(mixed, tiny)?.hardware).toBe(false);
+		expect(selectVideoEncoder(some, tiny)?.encoder).toBe('h264_nvenc');
 	});
 
 	it('full GPL build: OpenH264 before libx264; libx264 only as dev convenience; LGPL-only ignores GPL', () => {

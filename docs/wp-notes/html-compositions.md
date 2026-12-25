@@ -3,6 +3,8 @@
 Branch `feat/html-composition`. Builds on the Remotion bundle clips of `wp-m2-mg.md` (S08, ARCHITECTURE §19.3, D-26):
 an HTML page is one more kind of `mg-bundle`, so placement, props-less composition clips, masters, previews, posters,
 stills (`render_frame`), native exports, the Remotion export path, the cache and relinking are the existing ones.
+Frames of masters and previews are captured as in [web-capture.md](web-capture.md); the page renderer described here is
+the fallback.
 
 ## The contract
 

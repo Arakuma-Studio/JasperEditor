@@ -1,4 +1,4 @@
-import { DELIVERY_TARGET_IDS, OUTPUT_SPACE_IDS } from '@jasper/project';
+import { DELIVERY_TARGET_IDS, OUTPUT_SPACE_IDS, type Sequence } from '@jasper/project';
 import { z } from 'zod';
 import { EncoderChoiceSchema, VideoCodecSchema } from './capabilities.ts';
 import { RationalSchema } from './common.ts';
@@ -212,7 +212,8 @@ export const ExportSettingsSchema = z.object({
 				.optional(),
 		})
 		.optional(),
-	engine: z.enum(['auto', 'native', 'remotion']),
+	/** `gpu` = only the GPU renderer: an export it cannot make is refused. */
+	engine: z.enum(['auto', 'gpu', 'native', 'remotion']),
 	draftUseProxies: z.boolean().optional(),
 	destination: z
 		.discriminatedUnion('type', [
@@ -249,6 +250,41 @@ export const ExportSettingsSchema = z.object({
 	smartRender: z.boolean().optional(),
 });
 export type ExportSettings = z.infer<typeof ExportSettingsSchema>;
+
+/** What the Export dialog writes until the user picks something else. */
+export const DIALOG_EXPORT = {
+	crf: 18,
+	audioKbps: 256,
+	surroundKbps: 384,
+	encoderSpeed: 'balanced',
+} as const;
+
+/** The Export dialog's settings for a sequence never exported: H.264 and AAC at the sequence's size and rate. */
+export function firstExportSettings({ id, settings: s }: Pick<Sequence, 'id' | 'settings'>): ExportSettings {
+	const channels = s.masterLayout === '5.1' ? 6 : 2;
+	return {
+		sequenceId: id,
+		range: { type: 'entire' },
+		container: 'mp4',
+		video: {
+			codec: 'h264',
+			width: s.width,
+			height: s.height,
+			frameRate: { num: s.frameRate.num, den: s.frameRate.den },
+			scaling: 'fit',
+			quality: { mode: 'crf', value: DIALOG_EXPORT.crf },
+			encoderSpeed: DIALOG_EXPORT.encoderSpeed,
+		},
+		audio: {
+			codec: 'aac',
+			sampleRate: s.audioSampleRate as 44100 | 48000 | 96000,
+			channels,
+			bitrateKbps: channels === 6 ? DIALOG_EXPORT.surroundKbps : DIALOG_EXPORT.audioKbps,
+		},
+		engine: 'auto',
+		destination: { type: 'download' },
+	};
+}
 
 /** Render plan (S04:RP-010) plus the plan id and document revision it was computed for (RP-011). */
 /**
@@ -333,9 +369,9 @@ export type ExportTimings = z.infer<typeof ExportTimingsSchema>;
 export const RenderPlanSchema = z.object({
 	planId: z.string().optional(),
 	documentRevision: z.number().int().optional(),
-	/** `audio` = an audio-only export: the mixdown alone, no picture path. */
+	/** `audio` = an audio-only export: the mixdown alone, no picture path. `gpu` = the GPU renderer. */
 	path: z.union([
-		z.enum(['copy', 'native', 'hybrid', 'remotion', 'browser', 'audio']),
+		z.enum(['copy', 'gpu', 'native', 'hybrid', 'remotion', 'browser', 'audio']),
 		z.string().regex(/^cloud:/),
 	]),
 	segments: z.array(
@@ -371,7 +407,7 @@ export const RenderPlanSchema = z.object({
 	blockers: z.array(
 		z.object({
 			itemId: z.string().optional(),
-			path: z.enum(['copy', 'native', 'hybrid']),
+			path: z.enum(['copy', 'gpu', 'native', 'hybrid']),
 			reason: z.string(),
 		}),
 	),
@@ -398,6 +434,8 @@ export const RenderPlanSchema = z.object({
 			native: z.number().int().min(0),
 			remotion: z.number().int().min(0),
 			spans: z.number().int().min(0),
+			/** Frames the GPU renderer draws (pieces it refuses while they are planned move to another path). */
+			gpu: z.number().int().min(0).optional(),
 		})
 		.optional(),
 	/** Whether stream copy is used, how many frames are copied, and why not. */
@@ -475,9 +513,11 @@ export const ExportResultSchema = z.object({
 	 */
 	remotionOutput: z.enum(['direct', 'intermediate']).optional(),
 	/** The path that produced the file (`hybrid` = native with baked layers; `audio` = audio-only, no picture). */
-	renderPath: z.enum(['copy', 'native', 'hybrid', 'remotion', 'audio']).optional(),
+	renderPath: z.enum(['copy', 'gpu', 'native', 'hybrid', 'remotion', 'audio']).optional(),
 	/** native / hybrid: how the composite ran (decode, composite, segments, overlays). */
 	pipeline: ExportPipelineSchema.optional(),
+	/** Frames copied from segments an earlier export encoded (nothing drawn in them changed since). */
+	reusedFrames: z.number().int().min(0).optional(),
 	/** Where the job's time went, by phase. */
 	timings: ExportTimingsSchema.optional(),
 	/** spec 18 AF-EXP-001: a GIF's rate, size, frame count and loop count as written. */

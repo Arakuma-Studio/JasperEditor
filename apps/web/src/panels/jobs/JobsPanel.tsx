@@ -356,6 +356,11 @@ function JobRow(props: {
 					</span>
 				) : null}
 			</div>
+			{device?.hint ? (
+				<p className="pl-5 text-pr-small text-pr-warning" data-testid="job-device-hint">
+					{device.hint}
+				</p>
+			) : null}
 			{props.expanded ? (
 				<div className="mt-1 flex flex-col gap-1 pl-5 text-pr-small" data-testid="job-details">
 					{job.error ? (

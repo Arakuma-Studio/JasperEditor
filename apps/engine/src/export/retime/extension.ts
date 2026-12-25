@@ -13,7 +13,8 @@ import { decoderArgs, sourceFilters } from '../../imports/decode.ts';
 import { JobError } from '../../jobs/types.ts';
 import { alphaDecoder } from '../../media/alpha.ts';
 import type { Ffmpeg } from '../../tools/ffmpeg.ts';
-import { inColor, SWS_FLAGS } from '../native.ts';
+import { SWS_FLAGS } from '../frame-filters.ts';
+import { inColor } from '../native.ts';
 import {
 	type LayerOverride,
 	layerSpan,

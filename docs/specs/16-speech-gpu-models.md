@@ -56,7 +56,7 @@ zero on any error.
 - SG-005 Threads: per OS, capped by performance-core count and 8 (measured: 10 slower than 4 on the M4 Max; 8 beats 4
   on the 16-vCPU VM).
 - SG-006 CUDA delivery on Linux: the engine downloads the ONNX Runtime CUDA provider package (MIT; pinned version +
-  sha256; resumable, verified) into the app dir on request ("Enable NVIDIA GPU" in Preferences) — not bundled, never
+  sha256; resumable, verified) into the app dir while "Enable NVIDIA GPU" in Preferences is on (the default) — not bundled, never
   in git; the NVIDIA runtime (CUDA 13 + cuDNN 9) is detected, not shipped (proprietary licences, AGENTS §2.5), with
   clear install guidance when missing; `pnpm` config is not changed to run onnxruntime-node's postinstall.
 - SG-007 DirectML DLLs shipped inside onnxruntime-node: confirm their licence terms before relying on them on Windows;
@@ -96,7 +96,7 @@ zero on any error.
 ### 2.4 UI and MCP
 - SG-030 Preferences ▸ Transcription: each model row shows size, languages, "Runs on: <device> (<provider>) · N
   threads", speed "≈ x min per 10 min of audio (estimated)" until a job ran, then "(measured, last run)"; Processor:
-  Automatic / CPU / GPU (with the reason when GPU is unavailable); Accuracy: Standard / Best; Enable NVIDIA GPU (Linux)
+  Automatic / CPU / GPU (with the reason when GPU is unavailable); Accuracy: Standard / Best; Enable NVIDIA GPU (Linux, on by default)
   with download and status.
 - SG-031 MCP: `list_speech_models` includes recommendation, device, measured speed; `transcribe` accepts `device:
   'auto'|'cpu'|'gpu'` and `accuracy`; `engine_status` shows the probe.

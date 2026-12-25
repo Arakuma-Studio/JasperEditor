@@ -1,4 +1,4 @@
-import type { EntryRef } from './layout.ts';
+import { type EntryRef, isMediaKind } from './layout.ts';
 import type { ProjectCacheRefs } from './project-refs.ts';
 
 /**
@@ -31,18 +31,17 @@ export function indexProjectCacheRefs(
 	}
 	return (entry) => {
 		const out = new Set(recorded.get(entry.id) ?? []);
-		const projects =
-			entry.kind === 'media-cache' || entry.kind === 'proxies'
-				? fingerprints.get(entry.key.slice(0, 64))
-				: entry.kind === 'mg-renders'
-					? renderKeys.get(entry.key)
-					: entry.kind === 'mg-posters'
-						? bundleHashes.get(entry.key)
-						: entry.kind === 'roto'
-							? rotoKeys.get(entry.key)
-							: entry.kind === 'previews'
-								? previewHashes.get(entry.key.slice(17, 49))
-								: undefined;
+		const projects = isMediaKind(entry.kind)
+			? fingerprints.get(entry.key.slice(0, 64))
+			: entry.kind === 'mg-renders'
+				? renderKeys.get(entry.key)
+				: entry.kind === 'mg-posters'
+					? bundleHashes.get(entry.key)
+					: entry.kind === 'roto'
+						? rotoKeys.get(entry.key)
+						: entry.kind === 'previews'
+							? previewHashes.get(entry.key.slice(17, 49))
+							: undefined;
 		if (projects) for (const projectId of projects) out.add(projectId);
 		return out;
 	};

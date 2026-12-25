@@ -4,20 +4,25 @@ import { z } from 'zod';
 export const CACHE_KINDS = [
 	'media-cache',
 	'proxies',
+	'scrub',
 	'luts',
 	'warp',
 
 	'retime',
 	'layers',
+	'raster',
 	'mg-renders',
 	'mg-posters',
 	'exports',
+	'export-segments',
 	'stills',
 	'bundles',
 
 	'roto',
 
 	'previews',
+
+	'audio-pcm',
 ] as const;
 export const CacheKindSchema = z.enum(CACHE_KINDS);
 export type CacheKind = z.infer<typeof CacheKindSchema>;
@@ -41,6 +46,8 @@ export const CacheSettingsSchema = z.object({
 	/** Unused entries older than this are removed; null = never. Kinds may override it (`kinds`). */
 	maxAgeDays: z.number().positive().max(3650).nullable().default(30),
 	kinds: z.partialRecord(CacheKindSchema, CacheKindLimitsSchema).default({}),
+	/** Renders an export or the preview will want are made while the editor is open and nobody waits for anything. */
+	idleRendering: z.boolean().default(true),
 	/**
 	 * Engine logs and the job journal (S04:CA-020; not caches): log files older than `maxAgeDays` go, then the oldest
 	 * while the folder exceeds `maxBytes`. null = no limit.
@@ -111,6 +118,8 @@ export const CacheKindUsageSchema = z.object({
 	unusedBytes: z.number().int().min(0),
 	/** Effective limits (settings or defaults); null = none. */
 	maxBytes: z.number().int().positive().nullable(),
+	/** The kind's default size limit (shown as placeholder). */
+	defaultMaxBytes: z.number().int().positive().nullable(),
 	maxAgeDays: z.number().positive().nullable(),
 	/** The kind's default age limit (shown as placeholder). */
 	defaultMaxAgeDays: z.number().positive().nullable(),

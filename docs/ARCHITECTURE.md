@@ -119,6 +119,9 @@ Platforms: web app (browser), installable PWA (desktop + mobile), Electron deskt
 | D-53 | **An optional model may be downloaded from its authors with our ONNX graph shipped beside it (spec 12 P6-E14, WP-E9).** Describe-it search uses LAION's CLAP `larger_clap_general` (Apache-2.0): the install downloads LAION's unmodified `pytorch_model.bin` and tokenizer at a pinned revision (sha256-checked, licence shown first, D-24), and the engine ships our weight-free ONNX graphs (3.5 MB, `apps/engine/models/clap/`) whose initializers are external-data byte ranges of that file, copied next to it at install. No converted weights are hosted by us; parity with PyTorch is measured by `scripts/models/export-clap.py`. Inference runs in the `jasper-clap` child process (D-07), never in the engine. | Converting weights would make us the publisher of a derivative (a human decision); the authors' own file stays the single source, verified byte for byte. |
 | D-54 | **A title look is one structured effect instance; reflections are procedural (spec 19).** `jasper.title-look` is an internal effect whose `EffectInstance.appearance` holds an ordered stack of layers, a palette, a light and a seed, resolved at the frame and given to the pass planner through `FxStructures`, as Puppet's pins are. Each frame builds one signed distance field from the layer's alpha by jump flooding (`rgba16f`), composites the layers in linear light on `rgba16f` (premultiplied) and encodes back to the signal; there is no new clip kind and no new export engine. A clip with a look renders through the Remotion path or the layer bake, in the same code as the Player. Layer types, finishes and generators are records in `registry/fx/title-look/`: one file and one registration each, read by the planner, validation, commands, summaries and tests. Reflection environments are GLSL presets plus an optional user image, so no project depends on a bundled file. Missing float targets refuse with `TITLE_LOOK_NEEDS_FLOAT` and a missing HTML-in-Canvas with `FX_LAYER_UNSUPPORTED`, in preview as a chip and in export as a failure; neither degrades. Schema v12, `docs/project-files.md`; contract and worked examples in `docs/wp-notes/title-looks.md`. | Being an effect gives a look split, duplicate, copy and paste, Effect Controls placement, render routing and bake support without per-kind code, and it applies to any visual clip. One planner over registered records lets a dozen layer types and finishes be added in parallel without touching the core. Evidence: Program and Remotion frames of an animated look match exactly (`packages/compositions/test/title-look.e2e.test.ts`); cost in `docs/performance.md` §7. |
 | D-55 | **Advanced 3D has an 8-bit path and a floating-point path, chosen by the document (spec 19 §9).** A sequence with no physical surface, model, tone mapping, exposure, glint, supersampling, preset or HDR environment draws exactly as before and needs no extension. Anything else draws in scene-linear light on a multisampled `RGBA16F` target and refuses with `THREE_D_NEEDS_FLOAT` where that is unavailable. One predicate (`advancedNeedsFloat`) serves the renderer, the plan and the job. The backdrop never enters the scene: it is composited under the tone mapped result, so a tone curve cannot change footage. Solids are built from the traced picture, not from text, so anything a layer draws extrudes; three.js stays out. |
+| D-56 | **A finished frame is a list of GPU passes planned without a GPU (`@jasper/frame-program`).** `prepareRange(snapshot, …)` turns a range of a render snapshot into append-only tables (programs, pass shapes, sources, data) and one small record per frame; `src/contract.ts` is the versioned contract and `src/transport.ts` its byte form. Executors run the same GLSL ES 3.00: WebGL2 in a browser, native OpenGL ES 3 for exports. What a program cannot express is refused with the clip and the feature, never approximated. The browser-free planners and shaders of `packages/compositions` live in the package, so both renderers read one implementation. | One picture for preview and export by construction, planning that parallelizes over frames, and no browser in the export of what it covers. See `docs/wp-notes/frame-program.md`. |
+| D-57 | **The first export path is a GPU renderer process (`gpu`).** `auto` exports, stills and previews are planned as frame programs on worker threads and drawn by one long-lived `jasper-render` (NVDEC, OpenGL, NVENC), chunk by chunk into the segment cache. A piece it cannot draw is named and drawn on the path chosen without it, into the same file; idle time renders the chunks an edit changed. | The FFmpeg composite ran most effects through a browser and copied every frame through memory several times. Contract, refusals and tests: [wp-notes/gpu-render.md](wp-notes/gpu-render.md). |
+| D-58 | **The monitors draw frame programs in a worker (`@jasper/preview`).** Decoded frames (WebCodecs), pictures of texts and shapes and captured web compositions become the export's passes in WebGL2, on an OffscreenCanvas over the Remotion Player. The Player keeps the clock and the sound and draws the stretches the engine refuses, each with its reason on screen. Hardware-made scrubbing copies stand in until the original's picture is decoded. | The Player mounted a `<video>` and a canvas per clip on the page's thread and could not hold the frame rate or answer a seek; the page's own work no longer delays a picture. See `docs/wp-notes/preview-engine.md`. |
 
 ### 2.2 Pinned toolchain (M1)
 
@@ -189,7 +192,7 @@ JasperEditor/
 ├── scripts/
 │   ├── check-tokens.mjs          # S05:DT-002 lint
 │   ├── make-fixtures.mjs         # generates fixtures/media/* with ffmpeg (gitignored outputs)
-│   └── mg-build.mjs              # builds native/mg if cargo exists, else prints a skip notice (exit 0)
+│   └── native-build.mjs          # builds the programs under native/ if cargo exists, else prints a skip notice (exit 0)
 ├── fixtures/media/               # generated test media (gitignored)
 ├── e2e/                          # Playwright smoke tests (wave 3)
 ├── native/mg/                    # Rust workspace: jasper-mg CLI + templates (fframes)
@@ -198,6 +201,7 @@ JasperEditor/
 │   ├── crates/jasper-mg-templates/
 │   ├── crates/jasper-mg-cli/     # binary "jasper-mg"
 │   └── fixtures/*.json           # sample specs
+├── native/audio/                 # Rust workspace: jasper-audio (mixer, limiter, loudness, AAC in pieces)
 ├── apps/
 │   ├── web/                      # @jasper/web — Vite SPA + PWA (the only UI)
 │   │   ├── index.html, vite.config.ts, public/{manifest.webmanifest, sw.js, theme-boot.js, icons/}
@@ -246,17 +250,20 @@ project        → zod, immer, audio-dsp           (no DOM, no Node built-ins, n
 audio-fx       → project (light ./audio subpath), audio-dsp   (audio effect DSP; no DOM, no Node; audio-fx)
 mg-templates   → zod, project (types)
 expressions    → project, quickjs-emscripten (WebAssembly), acorn   (no DOM, no Node, no UI, no Remotion; expressions)
+frame-program  → project                         (snapshot + frame → GPU passes; pure: no DOM, no Node, no GL objects)
+raster         → project, frame-program, motion (values only)   (clip → the pictures jasper-raster draws; pure: no DOM, no Node, no React)
+preview        → api, expressions, frame-program, project, raster; mediabunny   (frame programs on screen: worker, WebGL2, WebCodecs; browser only, no UI, no Remotion)
 interchange    → project                         (FCP7 XML, FCPXML, OTIO, EDL, AAF, OMF, ALE; pure: no DOM, no Node, no fs)
 api            → zod, project
 engine-client  → api                             (fetch + ReadableStream; runs in browser and Node 20)
 session        → project, api, engine-client, zustand, zod; react only in src/react (the ./react subpath)
 ui             → react, radix-ui, lucide-react, @fontsource; project (labels, timecode helpers)
-motion         → animejs, remotion, project, mg-templates; react as peer   (only compositions imports it)
-compositions   → remotion, @remotion/*, project, mg-templates, motion, audio-dsp, audio-fx, expressions   (NO session, ui, engine-client, tailwind)
+motion         → animejs, remotion, project, mg-templates; react as peer   (only compositions and raster import it)
+compositions   → remotion, @remotion/*, project, frame-program, mg-templates, motion, audio-dsp, audio-fx, expressions   (NO session, ui, engine-client, tailwind)
 config         → node built-ins
-web            → api, audio-dsp, audio-fx, compositions, engine-client, expressions, mg-templates, project, session, ui (NOT config, motion, apps/*;
+web            → api, audio-dsp, audio-fx, compositions, engine-client, expressions, mg-templates, preview, project, raster, session, ui (NOT config, motion, apps/*;
                  no Node built-ins except the `node` script src/pwa/generate-icons.mjs; interchange may be used, today only by tests)
-engine         → project, api, audio-dsp, audio-fx, config, expressions, interchange, mg-templates, compositions (bundled via @remotion/bundler), mcp (serves /mcp,
+engine         → project, api, audio-dsp, audio-fx, config, expressions, frame-program, interchange, mg-templates, raster, compositions (bundled via @remotion/bundler), mcp (serves /mcp,
                  D-18), fastify…; tests also use engine-client and session
 mcp            → api, config, engine-client, expressions, project
 desktop        → electron, config (paths only); api (type-only desktop bridge contracts)
@@ -313,7 +320,7 @@ The SPA always uses **relative URLs** (`/api/...`). On startup `apps/web/src/run
   projects/<projectId>/project.jasper-view   # view state (S01:SES-004)
   projects/<projectId>/versions/<savedAt>.jasper
   media/<mediaKey>/<originalName>            # managed copies (uploads)
-  cache/<fingerprintHex>/<kind>-<paramsHash>.<ext>   # derivatives: poster, sprite, peaks, proxy, keyframes
+  cache/<fingerprintHex>/<kind>-<paramsHash>.<ext>   # derivatives: poster, sprite, peaks, proxy
   mg/<renderKey>/{master.mov, preview.webm, poster.png}
   renders/<jobId>/output.<ext>
   remotion/bundle/                           # cached Remotion serveUrl (dev); packaged builds ship a prebuilt bundle
@@ -343,7 +350,7 @@ The SPA always uses **relative URLs** (`/api/...`). On startup `apps/web/src/run
   tmp/                                       # wiped on start
 ```
 
-`@jasper/config` exposes `resolveAppdir({argv, env})`, `appdirPaths(appdir)`, `DEFAULT_ENGINE_PORT = 47900`, env names (`JASPER_APPDIR`, `JASPER_PORT`, `JASPER_DEV`, `JASPER_LOCAL_TOKEN`, `JASPER_WEB_DIR`, `JASPER_FFMPEG`, `JASPER_FFPROBE`, `JASPER_MG`, `JASPER_REMOTION_LICENSE_KEY`, `JASPER_BROWSER_EXECUTABLE`; for `jasper-mcp`: `JASPER_ENGINE_URL`, `JASPER_ENGINE_TOKEN`, `JASPER_ENGINE_ENTRY`, `JASPER_MCP_ENTRY`), `desktopAppdir()` and `parseEngineRuntime()`.
+`@jasper/config` exposes `resolveAppdir({argv, env})`, `appdirPaths(appdir)`, `DEFAULT_ENGINE_PORT = 47900`, env names (`JASPER_APPDIR`, `JASPER_PORT`, `JASPER_DEV`, `JASPER_LOCAL_TOKEN`, `JASPER_WEB_DIR`, `JASPER_FFMPEG`, `JASPER_FFPROBE`, `JASPER_MG`, `JASPER_AUDIO` (path of `jasper-audio`, or `off` for the JavaScript audio engine), `JASPER_REMOTION_LICENSE_KEY`, `JASPER_BROWSER_EXECUTABLE`; for `jasper-mcp`: `JASPER_ENGINE_URL`, `JASPER_ENGINE_TOKEN`, `JASPER_ENGINE_ENTRY`, `JASPER_MCP_ENTRY`), `desktopAppdir()` and `parseEngineRuntime()`.
 
 ---
 
@@ -616,10 +623,11 @@ apps/engine/src/
   jobs/                  # queue: lanes, CPU slots, dedupe, cancel (process tree kill), journal, restart recovery (S04 §17)
   tools/ffmpeg.ts        # spawn wrapper with -progress pipe:1 (R-NVL §4.1), binary resolution + self-check (S04:ENG-011)
   media/                 # fingerprint (S01:AST-003), registry (media-index.json), probe → MediaProbe (S01 shape, S04 PB rules)
-  derivatives/           # poster, sprite+index, peaks, keyframe index, proxy-720/540 (R-NVL §5.1–§5.5)
+  derivatives/           # poster, sprite+index, peaks, proxy-720/540 (R-NVL §5.1–§5.5)
   uploads/               # resumable chunked upload (S04:IN-005)
   projects/              # ProjectStore over the filesystem (envelope, atomic writes, versions, view, leases)
   export/                # planner (native | remotion), native filtergraph builder, output verification
+  audio/                 # decode, mixdown, delivery (loudness, limiter, AAC); audio/native drives jasper-audio (wp-notes/audio-native.md)
   remotion/              # bundle cache, selectComposition/renderMedia/renderStill, license key
   fonts/                 # curated catalog from @fontsource packages + the user font library (<appdir>/fonts), /api/fonts, /fonts/*
   mg/                    # (WP-2G) jasper-mg resolution, capability, render jobs, cache, /api/motion-graphics/*
@@ -650,6 +658,7 @@ All JSON bodies validated with zod; errors `{code, message, detail?, retryable}`
 | `GET /api/browse/roots`, `/api/browse/list?path=&all=`, `/api/browse/info?path=`, `/api/browse/thumbnail?path=&width=`, `/api/browse/file?path=` | Media Browser: places, a folder's sub-folders and importable files, the ffprobe summary, a JPEG thumbnail and the bytes (Range) of a video / audio / picture file on the engine host; local mode only, path rules of D-47 | polish |
 | `GET /media/:key`, `/media/:key/proxy/:tier`, `/media/:key/poster.jpg`, `/media/:key/sprite.json`, `/media/:key/sprite/:n.jpg`, `/media/:key/peaks.json`, `/media/:key/peaks/:stream.bin`, `/media/:key/playback-audio.json`, `/media/:key/playback-audio/:stream.wav` | Range, ETag, immutable caching for derivatives (S04:MS-002) | 2F |
 | `GET /api/jobs?active=1&projectId=`, `GET /api/jobs/:id`, `POST /api/jobs/:id/cancel`, `POST /api/jobs/:id/retry` | `EngineJob` (S04 §17.1) | 2F |
+| `PUT /api/documents` | envelope → `{ref}`; exports, plans, stills and still sheets accept `{ref, revision}` (docs/wp-notes/render-documents.md) | 2F |
 | `POST /api/exports/plan` | `{envelope, sequenceId, settings: ExportSettings}` → `RenderPlan` (S04:RP-010) | 2F |
 | `POST /api/exports` | `{envelope, sequenceId, settings, planId?}` → `EngineJob` | 2F |
 | `GET /renders/:jobId/output` | download (Range) | 2F |
@@ -679,7 +688,6 @@ Events (`{id, type, createdAt, projectId?, payload}`): `engine.heartbeat`, `capa
 
 | Kind | Recipe | Output |
 |---|---|---|
-| `keyframes` | `ffprobe -skip_frame nokey … frame=pts_time` | JSON seconds list |
 | `poster` | `-ss <10%> -frames:v 1 -vf scale=320:-2` | JPEG |
 | `sprite` | adaptive interval (S04:TH-002), 160 px tiles, ≤100 per sheet | `sprite.json` + `sprite/<n>.jpg` |
 | `peaks` | `ffmpeg -vn -ac <ch> -ar 8000 -f f32le pipe:1` → max-abs 100/s per channel in a worker thread | `peaks.json` header + `peaks/<stream>.bin` |
@@ -855,7 +863,7 @@ silences, scene cuts) using engine analyses. All of them are MCP tools; none nee
 | Playhead | `TransportStore` + direct DOM writes (transform/text) from rAF; no React state per frame (S02:TL-155, S05:PERF-004). |
 | Timeline drawing | Viewport model with virtualization (clips in visible frame window ± 50 %, visible tracks ± 1), DOM clip bodies with `translateX`, canvas tiles ≤ 512 px for ruler/thumbnails/waveforms (S02:TL-150…160). Peaks level reduction in a Web Worker. |
 | Preview | `inputProps` memoized; static clips resolve to identical objects so memoized layers skip re-render (S03:ARC-011, NFR-003); premount media 2 s; proxies at reduced playback resolution. |
-| Engine | All ffmpeg/ffprobe/jasper-mg/Chrome work in child processes; peak reduction in `worker_threads`; CPU-slot scheduler; background lane paused during exports (S04:JB-012/013). |
+| Engine | All ffmpeg/ffprobe/jasper-mg/Chrome work in child processes; tools that write little are started by a small helper process (`tools/launcher.ts`), because `fork()` from the engine stops its event loop (1 ms small, 80 ms at 1.2 GB resident); peak reduction in `worker_threads`; CPU-slot scheduler; background lane paused during exports (S04:JB-012/013). |
 | Startup | Code-split panels (dynamic import per panel component), fonts `swap`, shell renders skeleton panels within 300 ms (S05:PERF-001). |
 
 Budgets to verify in M2 CI (S01:SES-011, S02:TL-160, S03:NFR-002): single command + reindex on 1 000 clips < 4 ms; 50-clip gesture update < 8 ms; `resolveSceneAt` 50 layers < 1 ms.
@@ -868,6 +876,7 @@ Root `package.json` scripts (WP-00 creates; later packages must not rename them)
 
 | Script | Does |
 |---|---|
+| `pnpm start` | `node scripts/start.mjs`: builds what is older than its sources, then `apps/engine/dist/engine.mjs` with `JASPER_WEB_DIR=apps/web/dist` and `JASPER_APPDIR=./.stage` |
 | `pnpm dev` | `concurrently -k -n engine,web "pnpm dev:engine" "pnpm dev:web"` |
 | `pnpm dev:engine` | `cross-env JASPER_APPDIR=./.stage JASPER_DEV=1 tsx watch apps/engine/src/cli.ts --port 47900` |
 | `pnpm dev:web` | `pnpm --filter @jasper/web dev` (Vite 5173 with proxy) |
@@ -877,7 +886,7 @@ Root `package.json` scripts (WP-00 creates; later packages must not rename them)
 | `pnpm lint` | `biome check . && node scripts/check-tokens.mjs && node scripts/check-anime.mjs && node scripts/check-layers.mjs` |
 | `pnpm format` | `biome format --write .` |
 | `pnpm build` | `pnpm -r --if-present build` (web: `vite build`; engine: esbuild ESM bundle `dist/engine.mjs` + remotion bundle; desktop: main/preload) |
-| `pnpm mg:build` | `node scripts/mg-build.mjs` (cargo release build of `native/mg`, skip with exit 0 if cargo missing) |
+| `pnpm native:build` | `node scripts/native-build.mjs all` (cargo release builds of `native/{mg,raster,render,audio,track}`, skip with exit 0 if cargo missing); `pnpm <name>:build` builds one |
 | `pnpm fixtures` | `node scripts/make-fixtures.mjs` (ffmpeg `testsrc2`/`sine` clips: `clip-a.mp4` 10 s 1080p30 H.264+AAC stereo, `clip-b.mp4` 6 s 720p25, `tone.wav`, `still.png`, `vfr-phone.mp4` rotated 90°) |
 | `pnpm e2e` | `node scripts/e2e-prepare.mjs && playwright test` |
 | `pnpm verify` | `pnpm lint && pnpm typecheck && pnpm test && pnpm build` |
@@ -935,7 +944,7 @@ Commit early and often with Conventional Commits (`feat(project): …`, `fix(eng
 | `apps/web/src/panels/{properties,effectControls,effects,history}/**`, `apps/web/src/commands/inspector.ts`, `packages/project/src/commands/handlers/{keyframe,effect}.ts`, `packages/project/src/registry/{effects,properties}.ts` | WP-2D |
 | `apps/web/src/panels/{project,jobs}/**`, `apps/web/src/home/**`, `apps/web/src/import/**`, `apps/web/src/export/**`, `apps/web/src/commands/{project,export}.ts`, `packages/session/src/persistence/**` | WP-2E |
 | `apps/engine/src/**` except `mg/**`, `agent/**`, `routes/{mg,agent}.ts` and the WP-00 entry files | WP-2F |
-| `native/mg/**`, `packages/mg-templates/**`, `apps/engine/src/mg/**`, `apps/engine/src/routes/mg.ts`, `packages/compositions/src/layers/MotionGraphicLayer.tsx`, `apps/web/src/panels/motionTemplates/**`, `apps/web/src/commands/mg.ts`, `scripts/mg-build.mjs` | WP-2G |
+| `native/mg/**`, `packages/mg-templates/**`, `apps/engine/src/mg/**`, `apps/engine/src/routes/mg.ts`, `packages/compositions/src/layers/MotionGraphicLayer.tsx`, `apps/web/src/panels/motionTemplates/**`, `apps/web/src/commands/mg.ts`, `scripts/native-build.mjs` | WP-2G |
 | `apps/engine/src/agent/**`, `apps/engine/src/routes/agent.ts`, `apps/web/src/agent-bridge/**`, `apps/desktop/**`, `apps/web/public/{manifest.webmanifest,sw.js,icons/**}`, `apps/web/src/pwa/**` (the Agent panel and `commands/agent.ts` it also owned were removed by wp-mcp) | WP-2H |
 | `apps/mcp/**`, `apps/engine/src/routes/mcp.ts`, `apps/web/src/shell/{AgentApprovals,AgentOpenProject,connect-agent}.tsx`, `apps/web/src/commands/help.ts` | wp-mcp |
 | `e2e/**`, `playwright.config.ts`, cross-package fixes | WP-3I |

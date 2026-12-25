@@ -27,6 +27,7 @@ import {
 	measuredTextIssues,
 	mergeProps,
 	overridesWithEdits,
+	type RenderSnapshot,
 	textLayerValue,
 } from '@jasper/project';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -390,6 +391,39 @@ describe('live host page and render keys (S08:MGC-021/031)', () => {
 			prerenderKey({ ...req, startFrame: 1 }, 'h1'),
 		])
 			expect(other).not.toBe(k);
+	});
+
+	it('asks an export only for the frames of a composition it shows, and a held clip for its whole span', () => {
+		const clip = {
+			...{
+				clipId: 'c',
+				kind: 'composition',
+				name: 'c',
+				start: 100,
+				duration: 300,
+				sourceIn: 0,
+				headHandle: 0,
+			},
+			source: {
+				composition: {
+					...{ compositionId: 'A', props: {}, canvas: { width: 640, height: 360 } },
+					...{ info: { fps: 30, durationInFrames: 400 }, bundle: { key: 'mk_1' } },
+				},
+			},
+		};
+		const ask = (range: { start: number; end: number }, extra = {}) => {
+			const snapshot = {
+				settings: { fps: { num: 30, den: 1 } },
+				videoTracks: [{ trackId: 't', clips: [{ ...clip, ...extra }] }],
+			} as unknown as RenderSnapshot;
+			const [r] = masterRequests(snapshot, { range });
+			return [r!.req.startFrame, r!.req.durationFrames, r!.layerStart];
+		};
+		expect(ask({ start: 250, end: 253 })).toEqual([150, 3, 250]);
+		expect(ask({ start: 0, end: 110 })).toEqual([0, 10, 100]);
+		// Most of it: the whole master, which later exports use too.
+		expect(ask({ start: 100, end: 390 })).toEqual([0, 300, 100]);
+		expect(ask({ start: 250, end: 253 }, { frameHold: { flicks: 0 } })).toEqual([0, 300, 100]);
 	});
 });
 
@@ -986,6 +1020,38 @@ describe.runIf(E2E)('Remotion bundles end to end (MG_E2E=1, S08 §8)', () => {
 		const third = await exportDoc(d, { frames: [15, 75] });
 		expect(third.children.filter((j) => j.kind === 'mg-prerender')).toHaveLength(1);
 	}, 1_200_000);
+
+	it('an open project has its composition masters made while nobody waits (docs/wp-notes/idle-work.md)', async () => {
+		const core = coreServices(app);
+		const d = new DocBuilder('hd-1080p-30');
+		const mediaId = d.addMedia(title);
+		d.tx([
+			{
+				type: 'clip.addComposition',
+				composition: { mediaId, id: 'Title' },
+				at: 0,
+				track: 'V1',
+				props: { title: 'Made in advance' },
+				duration: 20,
+			},
+		]);
+		const id = await core.projects.create({ name: 'Idle', preset: 'hd-1080p-30' });
+		const envelope = d.envelope();
+		await core.projects.save(id, { ...envelope, document: { ...envelope.document, projectId: id } }, '*');
+		const made = new Promise<EngineJob>((resolve) => {
+			const off = core.broadcaster.subscribe((e) => {
+				const j = e.payload as EngineJob;
+				if (e.type !== 'job.finished' || j.kind !== 'mg-prerender') return;
+				off();
+				resolve(j);
+			});
+		});
+		await core.projects.acquireLease(id, 'ses_idle');
+		core.broadcaster.publish('playhead.changed', { projectId: id, sequenceId: d.seqId, frame: 0 }, id);
+		expect(await made).toMatchObject({ state: 'succeeded', priority: 'background', projectId: id });
+		const { children } = await exportDoc(d);
+		expect(children.filter((j) => j.kind === 'mg-prerender')).toHaveLength(0);
+	}, 600_000);
 
 	it('hybrid text layers (S08 §8 test 9): a text + style edit renders a new master; the export is frame-exact with the embedded font', async () => {
 		const lt = title.mgBundle!.compositions.find((c) => c.id === 'LowerThird')!;

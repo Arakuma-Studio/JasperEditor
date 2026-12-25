@@ -14,9 +14,10 @@ import type { MediaRecord } from '../media/registry.ts';
 import type { SpawnOptions } from '../tools/process.ts';
 import { HttpError } from '../tools/reply.ts';
 import type { CoreServices } from '../tools/services.ts';
-import { type DecodeSpec, decodeSpan, readFrames, spawnDecoder } from './decode.ts';
+import { type DecodeSpec, decodeArgs, decodeSpan, readFrames, spawnDecoder } from './decode.ts';
 import * as G from './geometry.ts';
 import type { MaskConfig } from './mask.ts';
+import { nativeTracker, runNativeTracker } from './native.ts';
 import type { FrameResult, PlanarConfig } from './planar.ts';
 import type { PointConfig } from './point.ts';
 import {
@@ -39,6 +40,8 @@ const EVENT_INTERVAL_MS = 100;
 const IN_FLIGHT = 3;
 const CHUNK_BYTES = 128 * 1024 * 1024;
 const DEFAULT_PATCH = 31;
+/** The largest patch jasper-track refines (tracking px); larger ones run on OpenCV.js. */
+const NATIVE_MAX_PATCH = 31;
 const DEFAULT_SEARCH = 64;
 
 export type TrackJobInput = {
@@ -303,28 +306,31 @@ export class TrackingService {
 			if (frame === ref) throw noReferenceFrame(ref);
 		};
 
+		// The runs of source frames of a backward pass, last first: each is decoded forward and tracked in reverse.
+		const backwardRuns = () => {
+			const K = Math.max(8, Math.min(90, Math.floor(CHUNK_BYTES / frameBytes)));
+			const runs: { lo: number; hi: number }[] = [];
+			for (let hi = ref + 1; hi > span.start; hi = runs[runs.length - 1]!.lo)
+				runs.push({ lo: Math.max(span.start, hi - K), hi });
+			return runs;
+		};
+
 		const backwardPass = async (workers: TrackingWorker[]) => {
 			const lane = await makeLane(workers);
-			const K = Math.max(8, Math.min(90, Math.floor(CHUNK_BYTES / frameBytes)));
-			const chunk = (hi: number): Promise<{ lo: number; frames: Uint8Array[] }> => {
-				const lo = Math.max(span.start, hi - K);
-				const p = decodeSpan(this.core.ffmpeg, { ...decodeBase, start: lo, count: hi - lo }, spawnOpts).then(
-					(frames) => ({ lo, frames }),
-				);
+			const runs = backwardRuns();
+			const decode = (i: number): Promise<Uint8Array[]> | null => {
+				const r = runs[i];
+				if (!r) return null;
+				const p = decodeSpan(this.core.ffmpeg, { ...decodeBase, start: r.lo, count: r.hi - r.lo }, spawnOpts);
 				p.catch(() => undefined);
 				return p;
 			};
-			let hi = ref + 1;
-			let next: Promise<{ lo: number; frames: Uint8Array[] }> | null = chunk(hi);
-			let first = true;
-			while (next) {
-				const got: { lo: number; frames: Uint8Array[] } = await next;
-				const { lo, frames } = got;
-				next = lo > span.start ? chunk(lo) : null;
-				if (first && frames.length < hi - lo) throw noReferenceFrame(ref);
-				first = false;
+			let next = decode(0);
+			for (const [k, { lo, hi }] of runs.entries()) {
+				const frames: Uint8Array[] = await next!;
+				next = decode(k + 1);
+				if (k === 0 && frames.length < hi - lo) throw noReferenceFrame(ref);
 				for (let i = frames.length - 1; i >= 0; i--) await lane.push(lo + i, frames[i]!);
-				hi = lo;
 			}
 			await lane.drain();
 		};
@@ -343,13 +349,50 @@ export class TrackingService {
 
 		const fwd = r.direction !== 'backward';
 		const bwd = r.direction !== 'forward' && (r.direction === 'backward' || ref > span.start);
+		const native = cfg.kind === 'point' && cfg.patch > NATIVE_MAX_PATCH ? null : await nativeTracker();
+		const nativePasses = async (bin: string) => {
+			const command = (first: number, count: number) => ({
+				first,
+				count,
+				args: this.core.ffmpeg.rawCommand(decodeArgs({ ...decodeBase, start: first, count })).args,
+			});
+			const holds = r.options?.holdout?.length ? holdoutEntries(r, size) : null;
+			await runNativeTracker<{ frame: number } & FrameResult>(
+				bin,
+				{
+					job: 'track',
+					ffmpeg: this.core.ffmpeg.bins.ffmpeg,
+					width: size.width,
+					height: size.height,
+					tracker: cfg,
+					passes: [
+						...(fwd ? [{ reverse: false, spans: [command(ref, span.end - ref)] }] : []),
+						...(bwd ? [{ reverse: true, spans: backwardRuns().map((c) => command(c.lo, c.hi - c.lo)) }] : []),
+					],
+					...(holds
+						? {
+								holdout: {
+									always: holds.always,
+									frames: [...holds.perFrame],
+									grow: G.holdoutGrow(size.width),
+								},
+							}
+						: {}),
+				},
+				ctx,
+				(line) => onResult(line.frame, line),
+			).catch((e: Error & { code?: string }) => {
+				throw e.code === 'NO_REFERENCE' ? noReferenceFrame(ref) : e;
+			});
+		};
 		let ok = false;
 		try {
 			ctx.progress(0, { stage: 'Starting tracker' });
 			// Two CPU slots: both directions in parallel (one worker each), or one direction on two workers.
 			const slots = Math.max(1, ctx.slots);
 			let work: Promise<void>;
-			if (fwd && bwd && slots >= 2)
+			if (native) work = nativePasses(native);
+			else if (fwd && bwd && slots >= 2)
 				work = Promise.all([forwardPass([takeWorker()]), backwardPass([takeWorker()])]).then(() => undefined);
 			else {
 				// The mask tracker works frame to frame (no reference anchors): one worker per pass.
@@ -426,11 +469,18 @@ function holdoutByFrame(
 	r: TrackRequest,
 	size: { sx: number; sy: number },
 ): ((frame: number) => number[][]) | null {
-	const entries = r.options?.holdout;
-	if (!entries?.length) return null;
+	if (!r.options?.holdout?.length) return null;
+	const { always, perFrame } = holdoutEntries(r, size);
+	return (frame) => {
+		const own = perFrame.get(frame);
+		return own ? [...always, ...own] : always;
+	};
+}
+
+function holdoutEntries(r: TrackRequest, size: { sx: number; sy: number }) {
 	const always: number[][] = [];
 	const perFrame = new Map<number, number[][]>();
-	for (const e of entries) {
+	for (const e of r.options?.holdout ?? []) {
 		const poly = G.toTrackingPx(e.polygon.flat(), size.sx, size.sy);
 		if (e.frame === undefined) always.push(poly);
 		else {
@@ -439,10 +489,7 @@ function holdoutByFrame(
 			else perFrame.set(e.frame, [poly]);
 		}
 	}
-	return (frame) => {
-		const own = perFrame.get(frame);
-		return own ? [...always, ...own] : always;
-	};
+	return { always, perFrame };
 }
 
 function round3(v: number): number {

@@ -35,9 +35,10 @@ import { useSessionOrNull, useSessionState } from '@jasper/session/react';
 import { cx } from '@jasper/ui';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { gradeEligible } from '../../color/model.ts';
-import { cssColorRgb, findClipSource, frameHash, readFrame } from '../../color/scopes/capture.ts';
+import { cssColorRgb, frameHash } from '../../color/scopes/capture.ts';
 import { createScopesComputer } from '../../color/scopes/client.ts';
 import type { RGB, ScopeImage, ScopeSettings, ScopesResult } from '../../color/scopes/compute.ts';
+import { readClip } from '../../preview-engine/current.ts';
 import type { PanelProps } from '../types.ts';
 
 const PLAYING_INTERVAL_MS = 1000 / 15;
@@ -289,7 +290,8 @@ function ScopesBody({ session, visible }: { session: EditorSession; visible: boo
 	// Capture loop.
 	useEffect(() => {
 		let disposed = false;
-		const capture = (force = false) => {
+		let reading = false;
+		const capture = async (force = false) => {
 			const { clipId: id, settings: st, layout: lay, visible: vis } = live.current;
 			if (disposed || !vis || !computer.current) return;
 			if (!id) {
@@ -300,11 +302,20 @@ function ScopesBody({ session, visible }: { session: EditorSession; visible: boo
 				draw();
 				return;
 			}
-			if (pending.current && performance.now() - pending.current < 1000) return;
-			const el = findClipSource(id);
-			const frame = el ? readFrame(el, CAPTURE_WIDTH) : null;
-			if (!frame) {
-				setStatus(el ? 'Waiting for the picture…' : 'The selected clip is not visible at the playhead.');
+			if (reading || (pending.current && performance.now() - pending.current < 1000)) return;
+			reading = true;
+			const frame = await readClip(id, CAPTURE_WIDTH).finally(() => {
+				reading = false;
+			});
+			if (disposed || !computer.current) return;
+			// Another clip was selected meanwhile.
+			if (live.current.clipId !== id) return capture(force);
+			if (typeof frame === 'string') {
+				setStatus(
+					frame === 'waiting'
+						? 'Waiting for the picture…'
+						: 'The selected clip is not visible at the playhead.',
+				);
 				last.current = null;
 				setHasTrace(false);
 				lastHash.current = null;
@@ -339,18 +350,18 @@ function ScopesBody({ session, visible }: { session: EditorSession; visible: boo
 		const schedule = () => {
 			if (timer) clearInterval(timer);
 			const playing = session.transport.getState().playing;
-			timer = setInterval(() => capture(), playing ? PLAYING_INTERVAL_MS : PAUSED_POLL_MS);
+			timer = setInterval(() => void capture(), playing ? PLAYING_INTERVAL_MS : PAUSED_POLL_MS);
 		};
 		schedule();
 		const unsub = session.transport.subscribe((s, prev) => {
 			if (s.playing !== prev.playing) schedule();
 			if (!s.playing && s.frame !== prev.frame) {
-				capture();
-				setTimeout(() => capture(), 120);
+				void capture();
+				setTimeout(() => void capture(), 120);
 			}
 		});
-		captureNow.current = capture;
-		capture(true);
+		captureNow.current = (force) => void capture(force);
+		void capture(true);
 		return () => {
 			disposed = true;
 			captureNow.current = null;

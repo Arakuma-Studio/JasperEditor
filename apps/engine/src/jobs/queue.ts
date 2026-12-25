@@ -27,6 +27,7 @@ import {
 	type JobSubmit,
 	NON_RETRYABLE_CODES,
 	type ProgressExtra,
+	SERIAL_JOB_GROUPS,
 } from './types.ts';
 
 const LANE_RANK: Record<EngineJob['priority'], number> = { interactive: 0, user: 1, background: 2 };
@@ -54,6 +55,7 @@ type Entry = {
 	settled: Promise<void> | null;
 	/** Interrupted artifact job already re-queued after a restart. */
 	requeued: boolean;
+	transient: boolean;
 };
 
 type JobQueueOptions = {
@@ -86,6 +88,12 @@ type JobListFilter = {
 	/** Restricts internal lookups before cloning and sorting unrelated jobs. */
 	dedupeKeys?: ReadonlySet<string>;
 };
+
+/**
+ * Background kinds an export does not pause: one at a time, on the headroom slots, when no interactive job waits. A
+ * filmstrip is a second of low-priority work, and the user looks at it while the export runs.
+ */
+const RUNS_DURING_EXPORT: ReadonlySet<string> = new Set(['sprite']);
 
 /** Job kinds whose diagnostic log is written when they succeed as well as when they fail. */
 const SUCCESS_LOG_KINDS: ReadonlySet<string> = new Set(['export']);
@@ -244,6 +252,7 @@ export class JobQueue {
 		};
 		const minSlots = Math.max(0, Math.min(job.cpuSlots, spec.minSlots ?? job.cpuSlots));
 		const entry = this.makeEntry(job, spec.input, minSlots);
+		entry.transient = !!spec.transient;
 		this.addEntry(entry);
 		if (job.dedupeKey) this.dedupe.set(job.dedupeKey, job.id);
 		this.journal(entry);
@@ -353,6 +362,14 @@ export class JobQueue {
 		return this.submit({ ...this.specOf(j), input: e.input });
 	}
 
+	/** A job somebody waits for (not of the background lane) is queued or running, here or in another scheduler. */
+	get foreground(): boolean {
+		const waitedFor = (j: EngineJob) => j.priority !== 'background' && !TERMINAL_JOB_STATES.has(j.state);
+		for (const e of this.entries.values()) if (waitedFor(e.job)) return true;
+		for (const src of this.external) if (src.list().some(waitedFor)) return true;
+		return false;
+	}
+
 	/** Slots currently granted to running jobs. */
 	get usedSlots(): number {
 		let n = 0;
@@ -372,17 +389,37 @@ export class JobQueue {
 			[...this.entries.values()].some(
 				(e) => e.job.kind === 'export' && (e.job.state === 'running' || e.job.state === 'cancelling'),
 			);
+		const busyGroups = new Set<string>();
+		for (const e of this.entries.values())
+			if (e.job.state === 'running' || e.job.state === 'cancelling') {
+				const g = SERIAL_JOB_GROUPS[e.job.kind];
+				if (g) busyGroups.add(g);
+			}
 		let used = this.usedSlots;
+		let besideExport =
+			pauseBg &&
+			![...this.entries.values()].some(
+				(e) =>
+					(e.job.priority === 'interactive' && e.job.state === 'queued') ||
+					(RUNS_DURING_EXPORT.has(e.job.kind) && e.granted > 0),
+			);
 		for (const e of queued) {
-			if (pauseBg && e.job.priority === 'background') continue;
+			const group = SERIAL_JOB_GROUPS[e.job.kind];
+			if (group && busyGroups.has(group)) continue;
+			const aside = pauseBg && e.job.priority === 'background';
+			if (aside && !(besideExport && RUNS_DURING_EXPORT.has(e.job.kind))) continue;
 			if (!this.runners.has(e.job.kind)) continue;
 			// interactive jobs may also use the headroom: they start while an export holds every slot (S04:JB-012)
-			const avail = this.totalSlots + (e.job.priority === 'interactive' ? this.interactiveSlots : 0) - used;
+			// (never negative: a zero-slot job, such as the bake a still in that headroom waits for, always starts)
+			const headroom = aside || e.job.priority === 'interactive' ? this.interactiveSlots : 0;
+			const avail = Math.max(0, this.totalSlots + headroom - used);
 			let grant: number;
 			if (avail >= e.job.cpuSlots) grant = e.job.cpuSlots;
 			else if (avail >= e.minSlots && avail > 0) grant = avail;
 			else continue;
+			if (aside) besideExport = false;
 			used += grant;
+			if (group) busyGroups.add(group);
 			this.launch(e, grant);
 		}
 	}
@@ -457,7 +494,8 @@ export class JobQueue {
 						err !== null && typeof err === 'object'
 							? (err as { code?: unknown; message?: unknown; retryable?: unknown; detail?: unknown })
 							: null;
-					const code = typeof failure?.code === 'string' ? failure.code : 'INTERNAL';
+					const own = typeof failure?.code === 'string' ? failure.code : 'INTERNAL';
+					const code = own === 'ENOSPC' ? 'DISK_FULL' : own;
 					const message =
 						typeof failure?.message === 'string'
 							? failure.message
@@ -565,6 +603,10 @@ export class JobQueue {
 			b.publish('job.updated', snap, e.job.projectId);
 			b.publish('job.finished', snap, e.job.projectId);
 		}
+		if (e.transient && state === 'cancelled') {
+			this.entries.delete(e.job.id);
+			this.unindexEntry(e);
+		}
 		const waiters = e.waiters.splice(0);
 		for (const w of waiters) w(structuredClone(e.job));
 		this.pump();
@@ -572,7 +614,7 @@ export class JobQueue {
 
 	private journal(e: Entry): void {
 		const path = this.opts.journalPath;
-		if (!path) return;
+		if (!path || e.transient) return;
 		try {
 			mkdirSync(dirname(path), { recursive: true });
 			appendFileSync(path, `${JSON.stringify(this.record(e))}\n`);
@@ -655,6 +697,7 @@ export class JobQueue {
 		try {
 			mkdirSync(dirname(path), { recursive: true });
 			const lines = [...this.entries.values()]
+				.filter((e) => !e.transient)
 				.sort((a, b) => a.seq - b.seq)
 				.map((e) => JSON.stringify(this.record(e)));
 			writeFileSync(path, lines.length ? `${lines.join('\n')}\n` : '');
@@ -714,6 +757,7 @@ export class JobQueue {
 			waiters: [],
 			settled: null,
 			requeued: false,
+			transient: false,
 		};
 	}
 

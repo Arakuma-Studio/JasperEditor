@@ -115,7 +115,7 @@ test('Reactions: dialog → proposal → review (accept) → apply → export sh
 		timeout: 30_000,
 	});
 	await expect(dialog.getByTestId('automation-summary-assets')).toContainText('1 files: still');
-	await expect(dialog.getByTestId('automation-summary-cost')).toContainText('baked by the Remotion renderer');
+	await expect(dialog.getByTestId('automation-summary-cost')).toContainText('rendered by Remotion');
 	await dialog.screenshot({ path: join(outDir, 'dialog.png') });
 	await dialog.getByRole('button', { name: 'Propose' }).click();
 	await expect(dialog).toBeHidden({ timeout: 120_000 });

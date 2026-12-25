@@ -69,7 +69,7 @@ Area prefixes:
 | Media asset | Metadata about one media file (video, audio, image, font, LUT). The bytes are never inside the document. |
 | Synthetic source | A generated source defined only by parameters (color matte, adjustment layer, bars and tone, transparent video, black video). |
 | Derived asset | A media asset whose file is produced by the native engine from another asset and a recipe (stabilized, denoised, reversed, conformed, and so on). |
-| Derivative | A regenerable cache file tied to an asset (proxy, thumbnails, waveform peaks, keyframe index). Not part of the document. |
+| Derivative | A regenerable cache file tied to an asset (proxy, thumbnails, waveform peaks). Not part of the document. |
 | Sequence | A timeline with its own frame rate, frame size, tracks, clips, markers. Several per project. |
 | Track | A lane in a sequence: video (V1..Vn), audio (A1..An) or caption. |
 | Clip | An occurrence of content on a track over a time range. Each clip has a kind (section 10). |
@@ -178,7 +178,7 @@ type ProjectSettings = {
   | Bins, project items, labels, source In/Out marks | Selection, focused panel, active tool |
   | Media asset metadata (probe results, locators, fingerprint) | Import/upload/copy progress, "offline" status, resolved URLs |
   | Derived asset recipes | Whether the derived file has been produced yet |
-  | Proxy *policy* | Proxy files, thumbnails, waveform peaks, keyframe indexes |
+  | Proxy *policy* | Proxy files, thumbnails, waveform peaks |
   | Sequences, tracks, clips, effects, keyframes, transitions, markers | Playhead, zoom, scroll, track heights, track targeting, source patching |
   | Track lock, sync lock, output toggle, mute, solo, volume, pan | "Use proxies" toggle, preview resolution |
   | Transcripts (words and timings), caption styles | Transcription jobs, render jobs, fframes render jobs |
@@ -1155,7 +1155,7 @@ Beyond the template: the template saved one project in a single `localStorage` s
   4. **Probe:** the engine uses ffprobe. The browser-only runtime uses mediabunny (WebCodecs) and marks `browserDecodable` per stream.
   5. **Decide support:** unsupported (no decodable stream on any available engine) → the job fails with the reason, and nothing is committed. Decodable only by the engine (for example ProRes, DNxHR or HEVC in some browsers) → accepted, with proxy generation forced (LIFE-021).
   6. **Commit:** one transaction "Import N files" with `media.register` for every successful file (plus `clip.place` if the import was a drop onto the timeline). Files that failed are listed in a result dialog and are not in the transaction.
-  7. **Schedule derivatives** (LIFE-020): thumbnails, waveform, keyframe index, and a proxy if the policy says so.
+  7. **Schedule derivatives** (LIFE-020): thumbnails, waveform, and a proxy if the policy says so.
 - **LIFE-011 (P0)** Supported inputs in v1:
   - Video containers: mp4/mov/m4v, mkv/webm; mxf and avi with an engine only.
   - Images: png, jpg, webp, avif, svg (rasterized at import size), heic with an engine only.

@@ -214,6 +214,33 @@ describe('scheduling (S04:JB-011/012/014)', () => {
 		await Promise.all(q.list({ active: true }).map((job) => q.wait(job.id)));
 	});
 
+	it('starts the zero-slot child of a job that runs in the interactive headroom of an export', async () => {
+		const q = makeQueue({ slots: 8 });
+		let endExport = () => {};
+		q.registerRunner('export', () => new Promise<void>((res) => (endExport = res)));
+		q.registerRunner('layer-bake', () => Promise.resolve('baked'));
+		q.registerRunner('still', async (ctx) => {
+			const bake = q.submit({
+				kind: 'layer-bake',
+				title: 'bake',
+				priority: 'user',
+				cpuSlots: 0,
+				minSlots: 0,
+				parentId: ctx.job.id,
+			});
+			await q.wait(bake.id);
+		});
+		q.start();
+		const exp = q.submit({ kind: 'export', title: 'export', priority: 'user', cpuSlots: 8 });
+		const still = q.submit({ kind: 'still', title: 'still', priority: 'interactive', cpuSlots: 1 });
+		await drain();
+		await drain();
+		// the still waits for its bake, not for the export to end
+		expect(q.get(still.id)?.state).toBe('succeeded');
+		endExport();
+		await q.wait(exp.id);
+	});
+
 	it('starts exports with at least half the slots and pauses the background lane meanwhile (JB-012/013)', async () => {
 		const q = makeQueue({ slots: 4 });
 		const started: { title: string; slots: number }[] = [];
@@ -242,6 +269,39 @@ describe('scheduling (S04:JB-011/012/014)', () => {
 		expect(started).toHaveLength(3);
 		expect(backgroundSawExport).toEqual([false]);
 		for (const g of gates) g();
+	});
+
+	it('makes filmstrips one at a time beside an export, after the interactive jobs', async () => {
+		const q = makeQueue({ slots: 4 });
+		const started: string[] = [];
+		const gates = new Map<string, () => void>();
+		const runner: JobRunner = (ctx) => {
+			started.push(ctx.job.title);
+			return new Promise<void>((res) => gates.set(ctx.job.title, res));
+		};
+		for (const kind of ['analysis', 'export', 'sprite', 'proxy'] as const) q.registerRunner(kind, runner);
+		q.start();
+		q.submit({ kind: 'export', title: 'export', priority: 'user', cpuSlots: 4 });
+		q.submit({ kind: 'proxy', title: 'proxy', priority: 'background', cpuSlots: 1 });
+		const s1 = q.submit({ kind: 'sprite', title: 's1', priority: 'background', cpuSlots: 1 });
+		const s2 = q.submit({ kind: 'sprite', title: 's2', priority: 'background', cpuSlots: 1 });
+		const probe = q.submit({ kind: 'analysis', title: 'probe', priority: 'interactive', cpuSlots: 1 });
+		await drain();
+		expect(started).toEqual(['export', 's1']);
+		gates.get('s1')!();
+		await q.wait(s1.id);
+		await drain();
+		expect(started).toEqual(['export', 's1', 'probe']);
+		gates.get('probe')!();
+		await q.wait(probe.id);
+		await drain();
+		expect(started).toEqual(['export', 's1', 'probe', 's2']);
+		gates.get('s2')!();
+		await q.wait(s2.id);
+		gates.get('export')!();
+		await drain();
+		expect(started.at(-1)).toBe('proxy');
+		gates.get('proxy')!();
 	});
 
 	it("starts an import's probe while an export holds every CPU slot", async () => {
@@ -655,5 +715,39 @@ describe('journal and restart recovery (S04:JB-030, QA-008)', () => {
 		again.start();
 		expect(again.get(j.id)?.state).toBe('interrupted');
 		await again.shutdown();
+	});
+
+	it('runs one sound render at a time: six checks asked for together queue, other jobs pass them', async () => {
+		const q = makeQueue({ slots: 8 });
+		let running = 0;
+		let most = 0;
+		const release: (() => void)[] = [];
+		const check: JobRunner = async () => {
+			most = Math.max(most, ++running);
+			await new Promise<void>((r) => release.push(r));
+			running--;
+			return null;
+		};
+		q.registerRunner('sound-check', check);
+		q.registerRunner('sound-listen', check);
+		q.registerRunner('poster', async () => null);
+		q.start();
+		const jobs = [0, 1, 2].map((i) =>
+			q.submit({
+				kind: i === 1 ? 'sound-listen' : 'sound-check',
+				title: `${i}`,
+				priority: 'user',
+				cpuSlots: 1,
+			}),
+		);
+		const other = q.submit({ kind: 'poster', title: 'p', priority: 'background', cpuSlots: 1 });
+		expect((await q.wait(other.id)).state).toBe('succeeded');
+		expect(jobs.map((j) => q.get(j.id)?.state)).toEqual(['running', 'queued', 'queued']);
+		for (const j of jobs) {
+			release.shift()!();
+			expect((await q.wait(j.id)).state).toBe('succeeded');
+			await drain();
+		}
+		expect(most).toBe(1);
 	});
 });

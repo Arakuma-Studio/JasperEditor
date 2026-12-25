@@ -1,6 +1,7 @@
 // Contract types of the text animator implementations (ARCHITECTURE §20.2, S11 §4.2).
 import type { TextAnimationSide } from '@jasper/project';
-import type { TextUnit, Timeline } from '../runtime/index.ts';
+import type { TextUnit } from '../runtime/text.ts';
+import type { Timeline } from '../runtime/timeline.ts';
 
 /**
  * Animated values of one unit (char / word / line), all numbers: `opacity` 0…1, `x`/`y` px in the text box

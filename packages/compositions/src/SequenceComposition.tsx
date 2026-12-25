@@ -25,6 +25,7 @@
 // `BlendScope` (fx/composite.tsx): the composite below is captured and the track's layers are composited onto it on
 // the GPU at the frames where such a layer is drawn (its clips and GPU transition stages hand over their pictures).
 
+import { pictureLocalFrame, transitionFallbackFactor, transitionProgressAt } from '@jasper/frame-program';
 import {
 	clipContentTime,
 	clipPictureTime,
@@ -32,6 +33,8 @@ import {
 	fadeFactor,
 	flicksPerFrame,
 	hasActiveExpression,
+	hiddenFor,
+	hiddenSpans,
 	isAnimated,
 	isCssBlend,
 	isStencilBlend,
@@ -124,8 +127,6 @@ import {
 	type TransitionSideEntry,
 	TransitionSidesContext,
 	TransitionStage,
-	transitionFallbackFactor,
-	transitionProgressAt,
 	transitionRunMode,
 } from './fx/transition.tsx';
 import { AdjustmentScope, cssExactAdjustment, FlatAdjustment } from './layers/AdjustmentScope.tsx';
@@ -375,6 +376,21 @@ const ClipLayer = memo(function ClipLayer({
 	const remapped = fxRemapFrame(clip, props.effects, pictureLocal, fps);
 	const frameDependent = frameDependentIn(clip, doc.media);
 	if (!fontsReady) return null;
+	// a video entirely under an opaque one is neither decoded nor drawn (previews): it mounts again before it shows
+	if (
+		options.isPreview &&
+		clip.kind === 'video' &&
+		!entry &&
+		!matteTap &&
+		!tap3d &&
+		hiddenFor(
+			hiddenSpans(doc).get(clip),
+			frame,
+			premountFrames(fps),
+			clip.start + clip.duration + (clip.tailHandle ?? 0),
+		)
+	)
+		return null;
 	let view: ReactNode;
 	if (remapped === null && pictureLocal !== localFrame)
 		view = (
@@ -453,38 +469,6 @@ const ClipLayer = memo(function ClipLayer({
 		);
 	return view;
 });
-
-/**
- * edit-structure: the clip-local frame whose picture a clip shows at `localFrame` — the held frame of a frame hold
- * (rounded to the frame grid), or the edge frame inside freeze-frame transition handles; else `localFrame`.
- */
-function pictureLocalFrame(
-	clip: Pick<
-		RenderVisualClip,
-		| 'start'
-		| 'duration'
-		| 'sourceIn'
-		| 'speed'
-		| 'frameHold'
-		| 'headHandle'
-		| 'tailHandle'
-		| 'freezeHead'
-		| 'freezeTail'
-	>,
-	localFrame: number,
-	fps: { num: number; den: number },
-): number {
-	if (clip.frameHold) {
-		const step = flicksPerFrame(fps) * clip.speed.rate;
-		const i = Math.round((clip.frameHold.flicks - clip.sourceIn) / step);
-		return clip.speed.reverse ? clip.duration - 1 - i : i;
-	}
-	const firstReal = -(clip.headHandle ?? 0) + (clip.freezeHead ?? 0);
-	if (clip.freezeHead && localFrame < firstReal) return firstReal;
-	const lastReal = clip.duration + (clip.tailHandle ?? 0) - (clip.freezeTail ?? 0) - 1;
-	if (clip.freezeTail && localFrame > lastReal) return lastReal;
-	return localFrame;
-}
 
 /**
  * The video tracks of a render doc, bottom → top, with their background (S01:RND-005): used for the sequence and,
@@ -1204,13 +1188,14 @@ export function VideoTracks({
 /**
  * Renders: the browser lost a GPU context (fx host or colour stage) — its GPU process crashed or ran out of memory.
  * The frame cannot be drawn; the render fails at once with WEBGL_CONTEXT_LOST naming the frame (retryable: a new render
- * gets a new GPU process), before any layer reports the missing GPU as an effect it cannot draw.
+ * gets a new GPU process), before any layer reports the missing GPU as an effect it cannot draw. Asking for the status
+ * makes a WebGL context, which held up the page of a preview that needs none.
  */
 function RenderGpuGuard({ offset }: { offset: number }) {
 	const fx = useFxStatus();
 	const color = useColorStageStatus();
 	const frame = useCurrentFrame() + offset;
-	if ((fx === 'lost' || color === 'lost') && getRemotionEnvironment().isRendering)
+	if (fx === 'lost' || color === 'lost')
 		cancelRender(
 			new Error(
 				`WEBGL_CONTEXT_LOST: the render browser lost its GPU context at sequence frame ${frame} (its GPU process crashed or ran out of memory); export again`,
@@ -1328,8 +1313,11 @@ export function SequenceComposition({ doc: raw, options }: SequenceCompositionPr
 	const offset = doc.range.start;
 	// previews: rendered segments play from their files; covered live layers are not mounted.
 	const previewed = useMemo(
-		() => applyPreviews(doc, options.isPreview ? options.previews : undefined),
-		[doc, options.isPreview, options.previews],
+		() =>
+			options.isPreview
+				? applyPreviews(doc, options.previews, options.drawnElsewhere)
+				: applyPreviews(doc, undefined),
+		[doc, options.isPreview, options.previews, options.drawnElsewhere],
 	);
 	const live = previewed.doc;
 	// Audio clips are premounted like media (decoder warm-up) and at least by their lead: the graph's read-ahead plus
@@ -1379,7 +1367,7 @@ export function SequenceComposition({ doc: raw, options }: SequenceCompositionPr
 								<NestTracksContext.Provider value={VideoTracks}>
 									<AbsoluteFill ref={root} style={{ overflow: 'hidden', isolation: 'isolate' }}>
 										{/* First child: it reports a lost GPU context before the layers that need it. */}
-										<RenderGpuGuard offset={offset} />
+										{getRemotionEnvironment().isRendering ? <RenderGpuGuard offset={offset} /> : null}
 										{/* color-mgmt: the monitor shows the working signal through the display transform. */}
 										<DisplayStage
 											working={doc.settings.color}

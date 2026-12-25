@@ -1,7 +1,7 @@
 // Single-band Compressor, Expander / Gate and Tube-modeled Compressor (ported from filmcraft
 // `effects/dynamics.rs` Compressor / Gate and `multiband.rs` TubeCompressor). Detection is stereo-linked (the loudest
 // channel drives one common gain, so the image does not shift); gain computers work in dB.
-import { EffectBase } from '../../core/effect.ts';
+import { type AudioKernel, EffectBase } from '../../core/effect.ts';
 import { dbToGain, linDb as linToDb } from '../../core/math.ts';
 import { Smoothed } from '../../core/smooth.ts';
 import { coef } from '../../core/util.ts';
@@ -50,6 +50,19 @@ export class Compressor extends EffectBase {
 		this.makeup.snap();
 		this.ms = 0;
 		this.env = 0;
+	}
+
+	kernel(): AudioKernel {
+		return {
+			kind: 'compressor',
+			threshold: this.threshold,
+			ratio: this.ratio,
+			knee: this.knee,
+			attack: this.att,
+			release: this.rel,
+			...(this.rms ? { rms: this.rmsCoef } : {}),
+			makeup: this.makeup.value(),
+		};
 	}
 
 	process(ch: readonly Float32Array[], start: number, end: number): void {

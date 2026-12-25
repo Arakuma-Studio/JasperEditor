@@ -2,22 +2,17 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import {
-	applyTransaction,
-	buildRenderSnapshot,
-	type Command,
-	createCounterIdSource,
-	createEmptyProject,
-	defaultRegistries,
-} from '@jasper/project';
+import type { Command } from '@jasper/project';
 import { diffImages, expectGolden, failuresDir, formatDiff, Tolerance } from '@jasper/testkit/golden';
 import type { Rgba8 } from '@jasper/testkit/image';
-import { ffmpeg, oraclesAvailable } from '@jasper/testkit/oracle';
+import { oraclesAvailable } from '@jasper/testkit/oracle';
 import { decodePng, encodePng } from '@jasper/testkit/png';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { SEQUENCE_COMPOSITION_ID } from '../src/types.ts';
 import { type FxMedia, fxAsset, startFxMedia } from './fx-media.ts';
-import { GH, GW, goldenCard, goldenTile, SCENES } from './golden/scenes.ts';
+import { goldenMovie } from './golden/movie.ts';
+import { GH, GW, goldenCard, goldenTile, SCENES, type Scene } from './golden/scenes.ts';
+import { goldenSnapshot } from './golden/snapshot.ts';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const root = resolve(here, '../../..');
@@ -39,52 +34,15 @@ describe.runIf(enabled)('golden scenes rendered by Remotion (REMOTION_E2E=1)', {
 		writeFileSync(join(media.dir, 'card.png'), encodePng(goldenCard()));
 		writeFileSync(join(media.dir, 'tile.png'), encodePng(goldenTile()));
 		copyFileSync(FONT, join(media.dir, 'inter.ttf'));
-		ffmpeg([
-			'-f',
-			'lavfi',
-			'-i',
-			`testsrc2=s=${GW}x${GH}:r=30:d=2`,
-			'-pix_fmt',
-			'yuv420p',
-			'-c:v',
-			'libvpx-vp9',
-			'-b:v',
-			'0',
-			'-crf',
-			'20',
-			'-g',
-			'1',
-			join(media.dir, 'golden.webm'),
-		]);
+		goldenMovie(join(media.dir, 'golden.webm'));
 		const { bundle } = await import('@remotion/bundler');
 		serveUrl = await bundle({ entryPoint: join(here, '../src/remotion-entry.ts') });
 		renderer = await import('@remotion/renderer');
 	}, 600_000);
 	afterAll(() => media?.close());
 
-	function snapshot(commands: Command[]) {
-		const ids = createCounterIdSource(1);
-		const project = createEmptyProject({ ids, name: 'golden', preset: 'hd-720p-30' });
-		const seqId = Object.keys(project.sequences)[0]!;
-		const { document, result } = applyTransaction(
-			project,
-			{
-				label: 'golden',
-				origin: 'user',
-				sequenceId: seqId,
-				commands: [
-					{
-						type: 'sequence.updateSettings',
-						sequenceId: seqId,
-						settings: { width: GW, height: GH },
-					} as Command,
-					...commands,
-				],
-			},
-			{ ids, now: () => '2026-10-08T00:00:00.000Z', revision: 0, registries: defaultRegistries() },
-		);
-		if (!result.ok) throw new Error(JSON.stringify(result.errors, null, 1));
-		return buildRenderSnapshot(document, seqId, {
+	const snapshot = (commands: Command[]) =>
+		goldenSnapshot(commands, {
 			resolveMedia: (a) => {
 				const loc = a.locators.find((l) => l.type === 'url');
 				const vs = a.probe.streams.find((s) => s.type === 'video');
@@ -104,13 +62,12 @@ describe.runIf(enabled)('golden scenes rendered by Remotion (REMOTION_E2E=1)', {
 			// Every face renders with the repository's Inter: the same glyphs on every machine.
 			resolveFont: () => `${media.base}/inter.ttf`,
 		});
-	}
 
 	async function still(
 		doc: ReturnType<typeof snapshot>,
 		frame: number,
 		name: string,
-		options: { isPreview?: boolean } = {},
+		options: Scene['options'] = {},
 	): Promise<Rgba8> {
 		const inputProps = {
 			doc,

@@ -140,7 +140,7 @@ function fakeEngine(state: {
 	/** Jobs `GET /api/jobs` lists (spec 18 AF-DIG-003). */
 	jobs?: EngineJob[];
 }) {
-	state.settings ??= { processor: 'auto', accuracy: 'standard', nvidiaGpu: false };
+	state.settings ??= { processor: 'auto', accuracy: 'standard', nvidiaGpu: true };
 	const calls: Call[] = [];
 	const json = (b: unknown, status = 200) =>
 		new Response(JSON.stringify(b), { status, headers: { 'x-jasper-api': '1' } });
@@ -746,7 +746,7 @@ describe('Preferences ▸ Transcription (spec 16 SG-030)', () => {
 				},
 			},
 		};
-		expect(transcriptionDevice(job)).toEqual({ label: 'CPU', fallback: 'device lost' });
+		expect(transcriptionDevice(job)).toEqual({ label: 'CPU', fallback: 'device lost', hint: null });
 		expect(transcriptionDevice({ kind: 'export', result: {} })).toBeNull();
 		expect(transcriptionDevice({ kind: 'transcription', result: undefined })).toBeNull();
 	});

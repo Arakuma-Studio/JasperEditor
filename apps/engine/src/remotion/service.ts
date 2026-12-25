@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { appendFile, mkdir, rename, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { availableParallelism } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { dirname, join, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { renderPagesInOwnWindows, sequenceComposition } from '@jasper/compositions/render-host';
@@ -281,7 +281,7 @@ function browserKey(o: RenderBrowserOptions): string {
  */
 export type SharedRenderBrowser = { readonly instance: RenderBrowser; close(): Promise<void> };
 
-function findRemotionHeadlessShell(): string | null {
+export function findRemotionHeadlessShell(): string | null {
 	// Remotion's ensureBrowser() downloads into the nearest node_modules/.remotion folder.
 	try {
 		const req = createRequire(import.meta.url);
@@ -310,14 +310,18 @@ function findRemotionHeadlessShell(): string | null {
 	return null;
 }
 
-function hashTree(root: string, h: ReturnType<typeof createHash>): void {
+export function hashTree(
+	root: string,
+	h: ReturnType<typeof createHash>,
+	skip: (name: string) => boolean = () => false,
+): void {
 	if (!existsSync(root)) return;
 	const stack = [root];
 	const files: string[] = [];
 	while (stack.length) {
 		const d = stack.pop()!;
 		for (const n of readdirSync(d)) {
-			if (n === 'node_modules' || n.startsWith('.')) continue;
+			if (n === 'node_modules' || n.startsWith('.') || skip(n)) continue;
 			const p = join(d, n);
 			if (statSync(p).isDirectory()) stack.push(p);
 			else files.push(p);
@@ -545,6 +549,25 @@ export class RemotionService {
 			return existsSync(this.env[ENV.BROWSER_EXECUTABLE]!) ? 'ready' : 'needs-browser-download';
 		if (findRemotionHeadlessShell() || SYSTEM_BROWSERS.some((p) => existsSync(p))) return 'ready';
 		return 'needs-browser-download';
+	}
+
+	/** The video-frame extractor of a Remotion render on its own (web-capture/offthread.ts). */
+	async startFrameServer() {
+		const { binariesDirectory = null } = this.binariesOption();
+		const { RenderInternals } = await this.renderer();
+		return RenderInternals.prepareServer({
+			webpackConfigOrServeUrl: await this.renderServeUrl(),
+			port: null,
+			remotionRoot: tmpdir(),
+			offthreadVideoThreads: 4,
+			logLevel: 'error',
+			indent: false,
+			// (its default is half of the free memory; it keeps decoded frames, and every page asks for the next few)
+			offthreadVideoCacheSizeInBytes: 1024 ** 3,
+			binariesDirectory,
+			forceIPv4: true,
+			sampleRate: 48_000,
+		});
 	}
 
 	private renderer(): Promise<RendererModule> {

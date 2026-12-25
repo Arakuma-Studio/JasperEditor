@@ -9,14 +9,31 @@ import type { WhisperTokenizer } from './tokenizer.ts';
 
 export const NEG_INF = Number.NEGATIVE_INFINITY;
 
+// e^−d for d in [0, 32) at steps of 1/1024: `expSum` runs over the whole vocabulary for every token, where
+// `Math.exp` was a tenth of the time of a transcription on a GPU
+const EXP_STEPS = 1024;
+const EXP_RANGE = 32;
+const expTable = Float64Array.from({ length: EXP_RANGE * EXP_STEPS + 1 }, (_, i) => Math.exp(-i / EXP_STEPS));
+
+/** Σ exp(x[i] − m) over [from, to), `m` the largest value there (relative error < 2e-7). */
+function expSum(x: Float32Array, m: number, from: number, to: number): number {
+	let s = 0;
+	for (let i = from; i < to; i++) {
+		const d = (m - x[i]!) * EXP_STEPS;
+		if (!(d < EXP_RANGE * EXP_STEPS)) continue;
+		const k = d | 0;
+		const a = expTable[k]!;
+		s += a + (d - k) * (expTable[k + 1]! - a);
+	}
+	return s;
+}
+
 /** log Σ exp(x[i]) over [from, to) (−∞ when every value is −∞). One pass for the maximum, one for the sum. */
 export function logSumExp(x: Float32Array, from = 0, to = x.length): number {
 	let m = NEG_INF;
 	for (let i = from; i < to; i++) if (x[i] > m) m = x[i];
 	if (!Number.isFinite(m)) return NEG_INF;
-	let s = 0;
-	for (let i = from; i < to; i++) s += Math.exp(x[i] - m);
-	return m + Math.log(s);
+	return m + Math.log(expSum(x, m, from, to));
 }
 
 /** log-softmax of `x` into `out` (may be `x` itself). SG-013: no allocation per decoding step. */
@@ -55,9 +72,7 @@ export function topK(x: Float32Array, k: number): number[] {
 export function softmaxAt(x: Float32Array, i: number): number {
 	let m = NEG_INF;
 	for (let k = 0; k < x.length; k++) if (x[k] > m) m = x[k];
-	let s = 0;
-	for (let k = 0; k < x.length; k++) s += Math.exp(x[k] - m);
-	return i >= 0 && i < x.length ? Math.exp(x[i] - m) / s : 0;
+	return i >= 0 && i < x.length ? Math.exp(x[i] - m) / expSum(x, m, 0, x.length) : 0;
 }
 
 export function argmax(x: Float32Array): number {

@@ -1,9 +1,9 @@
-import { produce } from 'immer';
+import { type Draft, produce } from 'immer';
 import { z } from 'zod';
 import { keyPathText } from '../agent/strict.ts';
 import { normalizeCaptionData } from '../captions/model.ts';
 import { normalizeSubtitleClips } from '../captions/subtitles/normalize.ts';
-import { looksLikeId } from '../ids.ts';
+import { type IdSource, looksLikeId } from '../ids.ts';
 import { checkTransactionInvariants } from '../invariants-incremental.ts';
 import type { ProjectDocument } from '../schema/document.ts';
 import { normalizeLookLinks } from '../title-looks/normalize.ts';
@@ -115,6 +115,33 @@ function referencedIds(commands: readonly unknown[], extra: readonly string[] = 
 	return out;
 }
 
+function normalize(draft: Draft<ProjectDocument>, ids: Pick<IdSource, 'next'>): void {
+	// spec 13 AS-006 / AS-020: subtitle text clips — re-time edited words, re-anchor template keys, highlight.
+	normalizeSubtitleClips(draft, () => ids.next('kf'));
+	// A caption transcript belongs to one clip (splits, duplicates and pastes get copies).
+	normalizeCaptionData(draft, () => ids.next('trs'));
+	// spec 19 TL-011: linked clips' `lookOverrides` follow whatever command changed them.
+	normalizeLookLinks(draft);
+	// Sources whose last reference disappeared (e.g. a solid's color matte) are collected (INV-014).
+	collectOrphans(draft);
+}
+
+const looked = new WeakSet<ProjectDocument>();
+
+/**
+ * A document from a file is usually normalized already. Found out once, since a gesture applies its commands to the
+ * same document with every move of the pointer.
+ */
+function lookOnce(doc: ProjectDocument): void {
+	if (looked.has(doc)) return;
+	looked.add(doc);
+	try {
+		if (produce(doc, (draft) => normalize(draft, { next: () => '' })) === doc) markNormalized(doc);
+	} catch {
+		// The transaction meets the same problem and reports it.
+	}
+}
+
 function applyTransactionUnchecked(
 	doc: ProjectDocument,
 	txIn: unknown,
@@ -165,6 +192,7 @@ function applyTransactionUnchecked(
 	const results: unknown[] = [];
 	let next: ProjectDocument;
 	try {
+		lookOnce(doc);
 		next = produce(doc, (draft) => {
 			commands.forEach((raw, i) => {
 				h.commandIndex = i;
@@ -174,14 +202,7 @@ function applyTransactionUnchecked(
 				const entry = COMMAND_CATALOG[cmd.type];
 				results.push(entry.handler(draft, cmd as never, h) ?? null);
 			});
-			// spec 13 AS-006 / AS-020: subtitle text clips — re-time edited words, re-anchor template keys, highlight.
-			normalizeSubtitleClips(draft, () => ctx.ids.next('kf'));
-			// A caption transcript belongs to one clip (splits, duplicates and pastes get copies).
-			normalizeCaptionData(draft, () => ctx.ids.next('trs'));
-			// spec 19 TL-011: linked clips' `lookOverrides` follow whatever command changed them.
-			normalizeLookLinks(draft);
-			// Sources whose last reference disappeared (e.g. a solid's color matte) are collected (INV-014).
-			collectOrphans(draft);
+			normalize(draft, ctx.ids);
 		});
 	} catch (e) {
 		if (e instanceof CommandError) {

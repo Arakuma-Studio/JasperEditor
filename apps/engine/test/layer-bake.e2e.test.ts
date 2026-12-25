@@ -3,12 +3,20 @@ import { appendFileSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { EngineJob } from '@jasper/api';
-import { buildRenderSnapshot, LUMETRI_EFFECT_ID, type ProjectDocument } from '@jasper/project';
+import { sequenceComposition } from '@jasper/compositions/render-host';
+import {
+	buildRenderSnapshot,
+	LUMETRI_EFFECT_ID,
+	type ProjectDocument,
+	type RenderSnapshot,
+} from '@jasper/project';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { type RunningEngine, startEngine } from '../src/index.ts';
 import { JobError } from '../src/jobs/types.ts';
 import type { LayerBakeService } from '../src/layer-bake/service.ts';
 import { coreServices } from '../src/tools/services.ts';
+import { PicturePacker } from '../src/web-capture/pack.ts';
+import { FrameStore } from '../src/web-capture/store.ts';
 import { DocBuilder, ensureFixtures, fixture, JSON_H, register, tempAppdir } from './helpers.ts';
 
 const enabled = process.env.REMOTION_E2E === '1';
@@ -106,6 +114,8 @@ describe.runIf(enabled)('layer bake end to end (REMOTION_E2E=1, S11 §11 test 4)
 			dev: true,
 			env: {
 				PATH: process.env.PATH,
+				// (the layers' masters are of the FFmpeg path)
+				JASPER_GPU_RENDER: '0',
 				...(process.env.JASPER_BROWSER_EXECUTABLE
 					? { JASPER_BROWSER_EXECUTABLE: process.env.JASPER_BROWSER_EXECUTABLE }
 					: {}),
@@ -263,6 +273,33 @@ describe.runIf(enabled)('layer bake end to end (REMOTION_E2E=1, S11 §11 test 4)
 		return { d, ids };
 	}
 
+	/** The picture of a document of one frame as a master's frames are drawn: by the capture, or by Remotion without its browser. */
+	async function onePicture(inputProps: { doc: RenderSnapshot; options: object }): Promise<Buffer> {
+		const { remotion, webCapture } = coreServices(engine.app);
+		const { id, width, height } = sequenceComposition(inputProps)!;
+		const page = {
+			source: {
+				...{ kind: 'remotion' as const, dir: await remotion.serveUrl(), contentHash: 'one picture' },
+				...{ compositionId: id, inputProps },
+			},
+			...{ width, height, fps: inputProps.doc.settings.fps, frameCount: 1, spans: [{ start: 0, end: 1 }] },
+		};
+		if (await webCapture.keyOf(page)) {
+			const store = (await FrameStore.load((await webCapture.capture(page)).dir))!;
+			const packer = new PicturePacker(1);
+			try {
+				return Buffer.from(await packer.straight(await store.packed(0), width, height));
+			} finally {
+				await packer.close();
+			}
+		}
+		const out = join(tempAppdir('jasper-lb-still-'), 'still.png');
+		await remotion.renderStill({
+			...{ inputProps, output: out, frame: 0, signal: new AbortController().signal },
+		});
+		return decode(out, { pix: 'rgba' });
+	}
+
 	it('hybrid layer bakes match Remotion, preserve straight alpha and reuse masters for stills', async () => {
 		const main = await mainDoc();
 		const { d } = main;
@@ -348,22 +385,15 @@ describe.runIf(enabled)('layer bake end to end (REMOTION_E2E=1, S11 §11 test 4)
 			const doc = bake.rect ? plan.doc : (plan.fullDoc ?? plan.doc);
 			expect([doc.settings.width, doc.settings.height]).toEqual([bake.width, bake.height]);
 			const k = 20;
-			const out = join(tempAppdir('jasper-lb-still-'), 'still.png');
-			await coreServices(engine.app).remotion.renderStill({
-				inputProps: {
-					doc: { ...doc, range: { start: k, end: k + 1 }, durationFrames: 1 },
-					options: {
-						isPreview: false,
-						useProxies: false,
-						transparentBackground: true,
-						layerFilter: [ids.moving],
-					},
+			const png = await onePicture({
+				doc: { ...doc, range: { start: k, end: k + 1 }, durationFrames: 1 },
+				options: {
+					isPreview: false,
+					useProxies: false,
+					transparentBackground: true,
+					layerFilter: [ids.moving],
 				},
-				output: out,
-				frame: 0,
-				signal: new AbortController().signal,
 			});
-			const png = decode(out, { pix: 'rgba' });
 			const mframe = decode(bake.path, { frame: k, pix: 'rgba' });
 			let semi = 0;
 			let worst = 0;

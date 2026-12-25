@@ -268,6 +268,7 @@ const ENGINE_SRC = join(ROOT, 'apps', 'engine', 'src');
 /** Files that start processes but never FFmpeg / ffprobe, with what they start. */
 const NOT_FFMPEG: Record<string, string> = {
 	'tools/process.ts': 'the generic spawner (FFmpeg goes through tools/ffmpeg.ts or a guarded caller)',
+	'tools/launcher.ts': 'the process that starts what tools/process.ts asks for',
 	'speech/cuda.ts': 'ldconfig / nvidia-smi',
 	'speech/service.ts': 'the jasper-speech worker and sysctl / nvidia-smi (the worker guards its own ffmpeg)',
 	'roto/service.ts': 'the jasper-roto worker (roto/worker/frames.ts guards its ffmpeg)',
@@ -280,6 +281,16 @@ const NOT_FFMPEG: Record<string, string> = {
 	'processing/remote.ts': 'ssh / scp / rsync (the remote side runs jasper-proc, which guards its ffmpeg)',
 	'processing/proc/dejudder/pool.ts': 'worker threads',
 	'routes/gaps.ts': 'the OS file opener',
+	'audio/native/session.ts':
+		'jasper-audio (its ffmpeg arguments come restricted from forTool, native/job.ts and mix.ts)',
+	'tracking/native.ts':
+		'jasper-track (its ffmpeg arguments come restricted from rawCommand, tracking/service.ts)',
+	'export/gpu-render/process.ts': 'jasper-render (ff.rs restricts its ffmpeg)',
+	'raster/process.ts': 'jasper-raster',
+	'tools/gpu-memory.ts': 'nvidia-smi',
+	'web-capture/cdp.ts': 'the capture browser',
+	'web-capture/service.ts': 'the capture browser, for its version',
+	'web-capture/shell-download.ts': 'the capture browser, for its version',
 };
 
 /** Files that start ffmpeg / ffprobe themselves. */
@@ -307,7 +318,7 @@ function sources(dir: string): string[] {
 	return out;
 }
 
-const SPAWNS = /\b(spawn|spawnSync|execFile|execFileSync|runTool|spawnTool)\(/;
+const SPAWNS = /\b(spawn|spawnSync|execFile|execFileSync|runTool|spawnTool|launchTool)\(/;
 
 describe('every FFmpeg spawn site restricts its inputs (source scan)', () => {
 	const files = sources(ENGINE_SRC).map((p) => ({
@@ -321,7 +332,7 @@ describe('every FFmpeg spawn site restricts its inputs (source scan)', () => {
 				(f) =>
 					/^import\s+(?!type\b)[^;]*from 'node:child_process'/m.test(f.text) ||
 					/import\('node:child_process'\)(?!\.)/.test(f.text) ||
-					/\b(runTool|spawnTool)\(/.test(f.text),
+					/\b(runTool|spawnTool|launchTool)\(/.test(f.text),
 			)
 			.map((f) => f.rel);
 		const unclassified = spawning.filter((f) => !GUARDED.includes(f) && !(f in NOT_FFMPEG));

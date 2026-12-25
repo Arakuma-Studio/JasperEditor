@@ -1,7 +1,8 @@
 // NVIDIA GPUs on Linux x64 (spec 16 SG-006). onnxruntime-node ships its CUDA execution provider as separate
 // libraries that its install script downloads from NuGet — a step pnpm never runs (not in
-// `onlyBuiltDependencies`, and we do not change that). "Enable NVIDIA GPU" downloads the pinned NuGet package
-// `Microsoft.ML.OnnxRuntime.Gpu.Linux` (MIT) on request — never bundled, never in git — verifies its sha256
+// `onlyBuiltDependencies`, and we do not change that). While "Enable NVIDIA GPU" is on (the default) and the NVIDIA
+// runtime is complete, gpu-setup.ts has the pinned NuGet package `Microsoft.ML.OnnxRuntime.Gpu.Linux` (MIT) downloaded
+// — never bundled, never in git — verifies its sha256
 // (resumable download, tools/download.ts), extracts the provider libraries and places them next to a copy of the
 // installed onnxruntime-node package in the app directory (ONNX Runtime loads providers from its own library's
 // directory; tools/ort.ts `JASPER_ORT_DIR`). The NVIDIA runtime (driver ≥ 580, CUDA 13, cuDNN 9) is proprietary and

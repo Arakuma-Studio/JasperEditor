@@ -18,6 +18,7 @@ import { existsSync } from 'node:fs';
 import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { EngineJob } from '@jasper/api';
+import { sequenceComposition } from '@jasper/compositions/render-host';
 import { emojiKey } from '@jasper/mg-templates';
 import {
 	contentTimeAt,
@@ -31,7 +32,8 @@ import {
 	resolveLayerProps,
 	transitionSpec,
 } from '@jasper/project';
-import { colorRunFilters, fadeFilters, SWS_FLAGS } from '../export/native.ts';
+import { SWS_FLAGS } from '../export/frame-filters.ts';
+import { colorRunFilters, fadeFilters } from '../export/native.ts';
 import type { NativeExtension } from '../export/native-ext.ts';
 import { mediaKeyOf, type PlannedExport } from '../export/planner.ts';
 import { encodePngAsync } from '../export/synthetic.ts';
@@ -73,9 +75,11 @@ import {
 	isColorEffect,
 	isStaticLayer,
 	layerStill,
+	masterPart,
 	type Rect,
 	referencedMediaIds,
 	variantFrames,
+	variantStart,
 } from './layer.ts';
 
 /**
@@ -671,12 +675,19 @@ export class LayerBakeService {
 	/**
 	 * Plans the bake of `clip` (a DOM layer of `planned.snapshot`). `frame` = a single sequence frame (stills):
 	 * a static layer still uses its whole-span still; a non-static one its cached master when present, else a
-	 * one-frame bake. `stripColor`: colour effects are left to ffmpeg (always, LBK-010).
+	 * one-frame bake. `range`: the export's range — a master of which it draws at most half is baked for those frames
+	 * only (`masterPart`) unless the whole one is cached. `stripColor`: colour effects are left to ffmpeg (always, LBK-010).
 	 */
 	async planBake(
 		planned: Pick<PlannedExport, 'document' | 'media' | 'snapshot'>,
 		clip: RenderVisualClip,
-		o: { env: BakeEnvironment; frame?: number | null; master?: boolean; grow?: boolean },
+		o: {
+			env: BakeEnvironment;
+			frame?: number | null;
+			range?: { start: number; end: number };
+			master?: boolean;
+			grow?: boolean;
+		},
 	): Promise<BakePlan> {
 		const asBaked = bakeClip(clip, { variant: { recipe: 'master' }, stripColor: true });
 		const isStatic = isStaticLayer(asBaked);
@@ -694,9 +705,17 @@ export class LayerBakeService {
 			if (!(await this.meta(grown.key))?.clipped) return grown;
 		}
 		const full = await this.plan(planned, clip, isStatic ? { recipe: 'still' } : { recipe: 'master' }, o.env);
-		if (o.frame === undefined || o.frame === null || isStatic) return full;
+		if (isStatic) return full;
+		const single = o.frame !== undefined && o.frame !== null;
+		const part = single ? null : masterPart(span, o.range);
+		if (!single && !part) return full;
 		if (await this.lookup(full.key)) return full;
-		return this.plan(planned, clip, { recipe: 'frame', frame: o.frame - span.start }, o.env);
+		return this.plan(
+			planned,
+			clip,
+			part ? { recipe: 'master', part } : { recipe: 'frame', frame: o.frame! - span.start },
+			o.env,
+		);
 	}
 
 	private async plan(
@@ -709,8 +728,8 @@ export class LayerBakeService {
 		const seq = snap.settings;
 		const span = drawnSpan(clip);
 		const frames = variantFrames(clip, variant);
-		const f0 = variant.recipe === 'frame' ? span.start + variant.frame : span.start;
-		const f1 = variant.recipe === 'master' ? span.end : f0 + 1;
+		const f0 = span.start + variantStart(variant);
+		const f1 = f0 + frames;
 		const unshifted = bakeClip(clip, { variant, stripColor: true });
 		// spec 13 AS-070: a layer-still's frame is its layer region (the clip translated into it by `bakeClip`).
 		const picture = variant.recipe === 'layer-still' ? layerStill(clip, undefined, !!variant.grow) : null;
@@ -743,6 +762,7 @@ export class LayerBakeService {
 			v: LAYER_BAKE_VERSION,
 			recipe: variant.recipe,
 			...(variant.recipe === 'frame' ? { frame: variant.frame } : {}),
+			...(variant.recipe === 'master' && variant.part ? { part: variant.part } : {}),
 			clip: normalisedClip(unshifted),
 			span: frames,
 			width: seq.width,
@@ -805,12 +825,13 @@ export class LayerBakeService {
 		planned: Pick<PlannedExport, 'document' | 'media' | 'snapshot'>,
 		trackId: string,
 		run: readonly RenderVisualClip[],
-		o: { env: BakeEnvironment },
+		o: { env: BakeEnvironment; range?: { start: number; end: number } },
 	): Promise<BakePlan> {
 		const snap = planned.snapshot;
 		const seq = snap.settings;
 		const start = Math.min(...run.map((c) => drawnSpan(c).start));
 		const end = Math.max(...run.map((c) => drawnSpan(c).end));
+		const part = masterPart({ start, end }, o.range);
 		const clips = run.map((c): RenderVisualClip => {
 			const effects = c.effects.filter((fx) => fx.enabled);
 			return {
@@ -820,7 +841,8 @@ export class LayerBakeService {
 				...(c.fades?.length ? { fades: c.fades.map((f) => ({ ...f, start: f.start - start })) } : {}),
 			};
 		});
-		const frames = end - start;
+		const frames = part?.frames ?? end - start;
+		const first = part?.start ?? 0;
 		const fonts = [...new Set(clips.flatMap((c) => clipFonts(c, snap.fonts)))];
 		const mediaIds = referencedMediaIds(clips.map((c) => [c.source, c.effects]));
 		const media: RenderSnapshot['media'] = {};
@@ -832,6 +854,7 @@ export class LayerBakeService {
 		const material: KeyMaterial = {
 			v: LAYER_BAKE_VERSION,
 			recipe: 'master',
+			...(part ? { part } : {}),
 			clip: { run: clips.map(({ name: _n, trackId: _t, ...c }) => c) },
 			span: frames,
 			width: seq.width,
@@ -853,7 +876,7 @@ export class LayerBakeService {
 			version: 1,
 			sequenceId: snap.sequenceId,
 			settings: { ...seq, backgroundColor: [0, 0, 0, 0] },
-			range: { start: 0, end: frames },
+			range: { start: first, end: first + frames },
 			durationFrames: frames,
 			videoTracks: [{ trackId, clips: clips.map((c) => this.signedRotos(c)) }],
 			audioClips: [],
@@ -867,12 +890,12 @@ export class LayerBakeService {
 			clipId: `run:${run[0]!.clipId}`,
 			clipName: `${run.length} layers from "${run[0]!.name}"`,
 			key: keyOf(material),
-			variant: { recipe: 'master' },
+			variant: { recipe: 'master', ...(part ? { part } : {}) },
 			rect: null,
 			doc,
 			fullDoc: null,
 			frames,
-			startFrame: start,
+			startFrame: start + first,
 			colorRuns: false,
 			material,
 			// Draws every clip of its document (no layer filter), like a transition span.
@@ -884,13 +907,13 @@ export class LayerBakeService {
 	 * wave1c — plans the bake of a GPU transition's span: the sides A and B of track `trackId` (whole clips, handles,
 	 * every enabled effect) and the transition stage, over `[t.start, t.start + t.duration)` on a transparent
 	 * background — what the composition draws for that track there. Times are shifted so the span starts at frame 0
-	 * (moving the cut keeps the render); `frame` = one sequence frame (stills).
+	 * (moving the cut keeps the render); `frame` = one sequence frame (stills); `range` = the export's range (`planBake`).
 	 */
 	async planSpan(
 		planned: Pick<PlannedExport, 'document' | 'media' | 'snapshot'>,
 		trackId: string,
 		t: RenderTransition,
-		o: { env: BakeEnvironment; frame?: number | null },
+		o: { env: BakeEnvironment; frame?: number | null; range?: { start: number; end: number } },
 	): Promise<BakePlan> {
 		const snap = planned.snapshot;
 		const seq = snap.settings;
@@ -912,11 +935,12 @@ export class LayerBakeService {
 			});
 		const shifted: RenderTransition = { ...t, start: 0 };
 		const single = o.frame !== undefined && o.frame !== null;
+		const part = single ? null : masterPart({ start: t.start, end: t.start + t.duration }, o.range);
 		const variant: BakeVariant = single
 			? { recipe: 'frame', frame: o.frame! - t.start }
-			: { recipe: 'master' };
-		const frames = single ? 1 : t.duration;
-		const start = single ? o.frame! - t.start : 0;
+			: { recipe: 'master', ...(part ? { part } : {}) };
+		const frames = single ? 1 : (part?.frames ?? t.duration);
+		const start = variantStart(variant);
 		const fonts = sides.flatMap((c) => clipFonts(c, snap.fonts));
 		const uniqueFonts = [...new Set(fonts)];
 		const mediaIds = referencedMediaIds([sides.map((c) => [c.source, c.effects]), t.params]);
@@ -944,6 +968,7 @@ export class LayerBakeService {
 			v: LAYER_BAKE_VERSION,
 			recipe: variant.recipe,
 			...(single ? { frame: start } : {}),
+			...(part ? { part } : {}),
 			clip: { span: { transition: shifted, sides: sides.map(({ name: _n, ...c }) => c) } },
 			span: frames,
 			width: seq.width,
@@ -987,7 +1012,7 @@ export class LayerBakeService {
 			doc,
 			fullDoc: null,
 			frames,
-			startFrame: single ? o.frame! : t.start,
+			startFrame: t.start + start,
 			colorRuns: false,
 			material,
 			span: true,
@@ -1469,6 +1494,72 @@ export class LayerBakeService {
 		};
 	}
 
+	/**
+	 * The master of a layer or of a track's transition from captured frames (docs/wp-notes/web-capture.md); false =
+	 * Remotion renders it.
+	 */
+	private async captureMaster(
+		ctx: JobContext,
+		plan: BakePlan,
+		doc: RenderSnapshot,
+		out: string,
+		o: { concurrency: number | undefined; weight: number },
+	): Promise<boolean> {
+		// (a master at another size than the page's is Remotion's `scale`)
+		if (plan.material.scale) return false;
+		const inputProps = this.inputProps(doc, plan);
+		const composition = sequenceComposition(inputProps);
+		if (!composition) return false;
+		const { webCapture, remotion } = this.core;
+		const { width, height, durationInFrames: frameCount } = composition;
+		const { fps } = doc.settings;
+		try {
+			await remotion.recordUsage('media', 'layer-bake');
+			const url = await remotion.renderServeUrl();
+			const ff = this.ffmpeg();
+			await webCapture.master(
+				ff,
+				{
+					source: {
+						kind: 'remotion',
+						dir: await remotion.serveUrl(),
+						...(/^http:/.test(url) ? { url } : {}),
+						// The bake's key says what the picture shows; the document also has signed URLs.
+						contentHash: plan.key,
+						compositionId: composition.id,
+						inputProps,
+						keyProps: null,
+					},
+					...{ width, height, frameCount, fps: { num: fps.num, den: fps.den } },
+				},
+				{ start: 0, end: frameCount },
+				out,
+				{
+					signal: ctx.signal,
+					...(o.concurrency ? { lanes: o.concurrency, encoders: o.concurrency } : {}),
+					trackChild: ctx.trackChild,
+					log: (line) => {
+						ctx.log(line);
+						this.logHooks.get(ctx.job.id)?.(`layer-bake "${plan.clipName}": ${line}`);
+					},
+					onProgress: (n, encoded, total) => {
+						ctx.progress(((n * 0.7 + encoded * 0.2) / total) * o.weight, {
+							stage: n < total ? `Capturing frames ${n}/${total}` : `Encoding ${encoded}/${total}`,
+						});
+						if (n >= total) this.framesCaptured(ctx.job.id);
+					},
+				},
+			);
+			const frames = await ff.countVideoFrames(out, { signal: ctx.signal });
+			if (frames !== frameCount) throw new Error(`the master has ${frames} frames, expected ${frameCount}`);
+			return true;
+		} catch (e) {
+			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
+			ctx.log(`web-capture: ${(e as Error).message}; the layer is rendered the slower way`);
+			return false;
+		}
+	}
+
 	/** Renders a bake into its cache entry (no-op when cached). */
 	private async renderBake(
 		ctx: JobContext,
@@ -1504,7 +1595,7 @@ export class LayerBakeService {
 					...(o.browser ? { browser: o.browser } : {}),
 				});
 				ctx.progress(weight * 0.9, { stage: 'Rendering 1/1 frames' });
-			} else {
+			} else if (!(await this.captureMaster(ctx, plan, doc, tmp, { concurrency, weight }))) {
 				await this.core.remotion.renderAlphaMaster({
 					inputProps: this.inputProps(doc, plan),
 					output: tmp,

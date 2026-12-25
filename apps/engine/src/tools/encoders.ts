@@ -139,7 +139,10 @@ export type EncoderRequest = {
 	container?: EncoderChoice['container'];
 	/** The audio codec an export asked for: written when the container carries it (`CONTAINER_AUDIO_CODECS`). */
 	audio?: ExportAudioCodec;
+	/** The picture's size: chips take none as small as an analysis (NVENC H.264: 145 x 49 pixels at least). */
+	size?: { width: number; height: number };
 };
+const HARDWARE_MIN_SIDE = 160;
 
 export type ExportAudioCodec = 'aac' | 'opus' | 'pcm';
 
@@ -408,6 +411,11 @@ function makeChoice(
  * Returns null when nothing can encode video.
  */
 export function selectVideoEncoder(inv: EncoderInventory, req: EncoderRequest): EncoderChoice | null {
+	if (req.size && Math.min(req.size.width, req.size.height) < HARDWARE_MIN_SIDE) {
+		const { size: _, ...any } = req;
+		const software = selectVideoEncoder({ ...inv, hardware: [] }, any);
+		return software?.codec === (req.codec ?? 'h264') ? software : selectVideoEncoder(inv, any);
+	}
 	const byCodec = usableByCodec(inv);
 	const want: VideoCodec = req.codec ?? 'h264';
 	let note: string | undefined;
@@ -483,6 +491,8 @@ type EncodeParams = {
 	proresProfile?: 'hq' | '4444';
 	/** color-mgmt: bits per component (default 8; ProRes is always 10). */
 	bitDepth?: 8 | 10 | 12;
+	/** ProRes 4444 with its transparency. */
+	alpha?: boolean;
 	/** color-mgmt: H.273 code points of the output colour (default BT.709) for encoders that need them explicitly. */
 	colorCodes?: { primaries: number; trc: number; matrix: number };
 	/** color-mgmt: SVT-AV1 HDR metadata parameters (`mastering-display=…:content-light=…`). */
@@ -554,6 +564,22 @@ export function pixFmtFor(
 	return HW_H264.find((h) => h.encoder === encoder)?.pixFmt ?? 'yuv420p';
 }
 
+/** NVENC presets by speed; the GPU renderer uses the same (gpu-render/eligible.ts). */
+export const NVENC_PRESETS = {
+	h264_nvenc: { fast: 2, balanced: 3, best: 5 },
+	hevc_nvenc: { fast: 2, balanced: 4, best: 7 },
+} as const;
+
+/**
+ * Without a peak the level NVENC picks caps the bitrate of 1080p60 at ≈ 41 (H.264) and 17 Mbit/s (HEVC). A buffer of two
+ * seconds of it would make that level 5.0.
+ */
+function nvencPeak(base: number, p: EncodeParams): string[] {
+	const size = (p.width * p.height * p.fps.num) / p.fps.den / (1920 * 1080 * 60);
+	const peak = Math.min(240, Math.round(base * Math.max(1, size)));
+	return ['-maxrate', `${peak}M`, '-bufsize', `${1.25 * peak}M`];
+}
+
 /** ffmpeg arguments for a chosen encoder (quality/speed mapped per encoder, D-13). */
 export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: EncodeParams): EncodeArgs {
 	const fps = p.fps.num / p.fps.den;
@@ -564,7 +590,7 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 		return ['-b:v', `${b}k`, '-maxrate', `${Math.round(b * 1.5)}k`, '-bufsize', `${b * 2}k`];
 	};
 	const enc = choice.encoder;
-	const pix = pixFmtFor(enc, p.proresProfile, p.bitDepth);
+	const pix = p.alpha ? 'yuva444p10le' : pixFmtFor(enc, p.proresProfile, p.bitDepth);
 	const pre: string[] = [];
 	let filters = [`format=${pix}`];
 	const video: string[] = ['-c:v', enc];
@@ -607,13 +633,16 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 		case 'h264_nvenc':
 			video.push(
 				'-preset',
-				p.realtime || p.speed === 'fast' ? 'p2' : p.speed === 'best' ? 'p6' : 'p4',
+				`p${NVENC_PRESETS.h264_nvenc[p.realtime ? 'fast' : p.speed]}`,
 				'-rc',
 				'vbr',
 				'-cq',
 				String(Math.max(1, crf)),
 				'-b:v',
 				'0',
+				...nvencPeak(crf < 17 ? 100 : 62, p),
+				// (`-b_ref_mode middle`, as the GPU renderer has it, fails on cards before Turing)
+				...(p.noBFrames ? [] : ['-bf', '3']),
 				'-profile:v',
 				'high',
 				'-g',
@@ -687,13 +716,14 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 		case 'hevc_nvenc':
 			video.push(
 				'-preset',
-				p.realtime || p.speed === 'fast' ? 'p2' : p.speed === 'best' ? 'p6' : 'p4',
+				`p${NVENC_PRESETS.hevc_nvenc[p.realtime ? 'fast' : p.speed]}`,
 				'-rc',
 				'vbr',
 				'-cq',
 				String(Math.max(1, crf + 3)),
 				'-b:v',
 				'0',
+				...nvencPeak(crf + 3 < 20 ? 100 : 40, p),
 				'-profile:v',
 				p.bitDepth && p.bitDepth > 8 ? 'main10' : 'main',
 				'-g',
@@ -800,6 +830,15 @@ export function videoEncodeArgs(choice: Pick<EncoderChoice, 'encoder'>, p: Encod
 	return { pre, filters, video };
 }
 
+/**
+ * Whether an AAC file may hold synthesised noise (PNS): random numbers of the decoder's own, other in each decode, so its
+ * true peak is only known for one decode from the start. Under 192 kb/s per pair of channels tones keep their level better
+ * with it (docs/wp-notes/audio-native.md).
+ */
+export function aacHasNoise(kbps: number, channels: number): boolean {
+	return (channels > 2 ? (kbps * 2) / channels : kbps) < 192;
+}
+
 /** Audio encoder arguments for a container (`aac` in MP4, `libopus` in WebM). */
 export function audioEncodeArgs(audioEncoder: string, kbps: number, channels = 2, bits?: 16 | 24): string[] {
 	// spec 18 AF-EXP-002: FLAC files at 16 or 24 bits (the encoder writes 24-bit from s32 samples)
@@ -815,7 +854,7 @@ export function audioEncodeArgs(audioEncoder: string, kbps: number, channels = 2
 		];
 	if (audioEncoder === 'pcm_s16le' || audioEncoder === 'pcm_s24le' || audioEncoder === 'pcm_f32le')
 		return ['-c:a', audioEncoder];
-	return ['-c:a', 'aac', '-b:a', `${kbps}k`];
+	return ['-c:a', 'aac', '-b:a', `${kbps}k`, ...(aacHasNoise(kbps, channels) ? [] : ['-aac_pns', '0'])];
 }
 
 const hwCache = new Map<string, Promise<HwTestResult[]>>();

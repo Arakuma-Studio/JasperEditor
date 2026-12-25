@@ -12,6 +12,7 @@ import { oraclesAvailable } from '@jasper/testkit/oracle';
 import { decodePng, encodePng } from '@jasper/testkit/png';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { RunningEngine } from '../src/index.ts';
+import { resolveNativeBinary } from '../src/tools/native-binary.ts';
 import type { DocBuilder, register } from './helpers.ts';
 import { tempAppdir } from './temp.ts';
 
@@ -32,15 +33,19 @@ if (enabled)
 /** As golden-parity: 8-bit filter graphs vs Chrome compositing differ by a few levels at edges. */
 const PARITY: Tolerance = { minPsnr: 45, maxAbs: 32, p99: 3 };
 
+/** Chrome blurs in software with three box filters, up to 5 levels off the Gaussian the GPU renderer draws. */
+const BLURRED: Tolerance = { ...PARITY, p99: 5 };
+
 type Cmd = Record<string, unknown>;
 type Scene = {
 	name: string;
 	/** Commands after the card on V1 (`$bg`); the overlay tile is placed on V2 as `$t` unless `noOverlay`. */
 	commands: Cmd[];
 	noOverlay?: boolean;
-	/** Expected export path (native unless a browser-only effect bakes the layer). */
+	/** Export path without the GPU renderer (native unless a browser-only effect bakes the layer). */
 	path?: 'native' | 'hybrid';
 	frame?: number;
+	tolerance?: Tolerance;
 };
 const fx = (effectId: string, params: Record<string, unknown> = {}, target = '$t', ref?: string): Cmd => ({
 	type: 'effect.add',
@@ -95,26 +100,29 @@ const SCENARIOS: Scene[][] = [
 			],
 		},
 	],
+	// (a cut on a whole pixel: Chrome widens the clip of a WebGL canvas to whole pixels, the GPU renderer covers a part)
 	[
 		{
 			name: 'mirror-then-crop',
 			path: 'hybrid',
-			commands: [fx('jasper.mirror', MIRROR), fx('jasper.crop', { left: 30 })],
+			commands: [fx('jasper.mirror', MIRROR), fx('jasper.crop', { left: 25 })],
 		},
 		{
 			name: 'crop-then-mirror',
 			path: 'hybrid',
-			commands: [fx('jasper.crop', { left: 30 }), fx('jasper.mirror', MIRROR)],
+			commands: [fx('jasper.crop', { left: 25 }), fx('jasper.mirror', MIRROR)],
 		},
 	],
 	[
 		{
 			name: 'crop-then-blur',
+			tolerance: BLURRED,
 			path: 'hybrid',
 			commands: [fx('jasper.crop', { left: 30 }), fx('jasper.gaussian-blur', { radius: 8 })],
 		},
 		{
 			name: 'blur-then-crop',
+			tolerance: BLURRED,
 			path: 'hybrid',
 			commands: [fx('jasper.gaussian-blur', { radius: 8 }), fx('jasper.crop', { left: 30 })],
 		},
@@ -134,12 +142,17 @@ const SCENARIOS: Scene[][] = [
 	],
 ];
 
-describe.runIf(enabled)(
-	'Crop order and Edge Feather: export = preview renderer (REMOTION_E2E=1)',
+const PATHS = [
+	'ffmpeg',
+	...(resolveNativeBinary('render').path && resolveNativeBinary('raster').path ? ['gpu'] : []),
+];
+
+describe.runIf(enabled).each(PATHS)(
+	'Crop order and Edge Feather on the %s path: export = preview renderer (REMOTION_E2E=1)',
 	{
 		timeout: 1_800_000,
 	},
-	() => {
+	(renderer) => {
 		let engine: RunningEngine;
 		let browser: import('../src/remotion/service.ts').SharedRenderBrowser;
 		let card: Awaited<ReturnType<typeof register>>;
@@ -155,6 +168,7 @@ describe.runIf(enabled)(
 				dev: true,
 				env: {
 					PATH: process.env.PATH,
+					JASPER_GPU_RENDER: renderer === 'gpu' ? 'any' : '0',
 					...(process.env.JASPER_BROWSER_EXECUTABLE
 						? { JASPER_BROWSER_EXECUTABLE: process.env.JASPER_BROWSER_EXECUTABLE }
 						: {}),
@@ -268,7 +282,7 @@ describe.runIf(enabled)(
 					const d = build(scene);
 					const frame = scene.frame ?? 10;
 					const exp = await exportStill(d, frame);
-					expect(exp.path).toBe(scene.path ?? 'native');
+					expect(exp.path).toBe(renderer === 'gpu' ? 'gpu' : (scene.path ?? 'native'));
 					const rem = await remotionStill(d, frame);
 					rendered.push(rem);
 					const diff = diffImages(exp.img, rem);
@@ -281,7 +295,10 @@ describe.runIf(enabled)(
 					);
 					writeFileSync(join(testResultsDir('crop-order'), `${scene.name}.export.png`), encodePng(exp.img));
 					writeFileSync(join(testResultsDir('crop-order'), `${scene.name}.remotion.png`), encodePng(rem));
-					expect(Tolerance.accepts(PARITY, diff), `${scene.name}: ${formatDiff(diff)}`).toBe(true);
+					expect(
+						Tolerance.accepts(scene.tolerance ?? PARITY, diff),
+						`${scene.name}: ${formatDiff(diff)}`,
+					).toBe(true);
 				}
 				if (rendered.length === 2) {
 					const difference = diffImages(rendered[0]!, rendered[1]!);

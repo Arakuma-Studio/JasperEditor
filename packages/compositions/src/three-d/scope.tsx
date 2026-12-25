@@ -8,6 +8,7 @@
 // - Where the scope cannot run (no WebGL2 / lost context, no HTML-in-Canvas: a Player in a browser without the flag),
 //   3D layers draw themselves through their 3D homography (CSS matrix3d: no depth sort across layers, no lights,
 //   shadows or depth of field) with a chip saying so; renders fail with WEBGL_UNAVAILABLE / THREE_D_UNSUPPORTED.
+import { advanced3d, memberPlane, sceneLightsAt } from '@jasper/frame-program';
 import {
 	ADVANCED_MAX_LIGHTS,
 	ADVANCED_MAX_SHADOW_TILES,
@@ -21,7 +22,6 @@ import {
 	clipContentTime,
 	dissolveSeed,
 	invertMat3,
-	type LightState,
 	layerMapOf,
 	layerSurfacesAt,
 	layerWorldMatrix,
@@ -38,7 +38,6 @@ import {
 	type RenderSnapshot,
 	type RenderVisualClip,
 	type ResolvedLayerProps,
-	resolveCachedLayerProps,
 	runBottomTracks,
 	runs3d,
 	type SurfaceState,
@@ -83,7 +82,7 @@ import {
 import { hdrAt, type LoadedHdr } from './env-loader.ts';
 import { extrudedMesh, geometryAt } from './extruded.ts';
 import { type GlPlane, renderClassicGL } from './gl.ts';
-import { type LoadedModel, modelAt, modelToLayer } from './model-loader.ts';
+import { type LoadedModel, modelAt } from './model-loader.ts';
 
 type HubPicture = {
 	canvas: HTMLCanvasElement;
@@ -231,28 +230,6 @@ export function useScene3DTap(clipId: string, frame: number): LayerTap | null {
 	return ctx.hubOf(run.bottomTrack)?.tap(clipId, frame) ?? null;
 }
 
-/** Lights of the scene at a frame (none in Draft 3D previews). */
-export function sceneLightsAt(
-	doc: Pick<RenderSnapshot, 'settings' | 'scene3d'>,
-	frame: number,
-	draft: boolean,
-): LightState[] {
-	return draft ? [] : lightsAt(doc.scene3d, frame, doc.settings.fps);
-}
-
-/** World matrix and layer → picture map of a run member at a frame. */
-export function memberPlane(
-	clip: RenderVisualClip,
-	frame: number,
-	fps: RenderSnapshot['settings']['fps'],
-	camera: CameraState,
-): { world: number[]; props: ResolvedLayerProps; contentTime: number } {
-	const t = clipContentTime(clip, frame, fps);
-	const props = resolveCachedLayerProps(clip, t);
-	const world = layerWorldMatrix(clip, t, { cameraEye: camera.eye });
-	return { world, props, contentTime: t };
-}
-
 /**
  * Fallback drawing (no GPU scope): the map from a 3D layer's box to the frame through the active camera, or null when
  * it is seen edge-on (not drawn).
@@ -335,7 +312,7 @@ export const fx3dRun = createEffect<Fx3DParams, null>({
 						pictureWidth: 1,
 						pictureHeight: 1,
 						layerToPicture: [1, 0, 0, 0, 1, 0, 0, 0, 1],
-						world: mat4Mul(m.world, modelToLayer(model.model.bounds, setup.frame)),
+						world: mat4Mul(m.world, advanced3d.modelToLayer(model.model.bounds, setup.frame)),
 						mesh: null,
 						model,
 						material: m.material,

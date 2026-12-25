@@ -18,7 +18,7 @@ Branch `wp/m2-process`. Spec `docs/specs/07-clip-processing.md`; ARCHITECTURE D-
 | PST-001…004 | `proc/vidstab/` (WASM), `proc/vidstab-native.ts`, `proc/filters.ts` | see "Stabilisation" below. |
 | PST-010…014 | `proc/dejudder/` | port of the trailer's cadence.py / dejudder.py `flow` method; OpenCV.js 4.12 in worker threads. |
 | PST-020/021 | `proc/filters.ts` | atadenoise / fftdnoiz / nlmeans with the S07 parameter mapping; deblock. |
-| PST-030…034 | `proc/upscale.ts`, `processing/models.{json,ts}`, `apps/engine/models/` | onnxruntime-node 1.30.0; 256 px tiles, 16 px overlap, feathered normalised blending, batches of 4; bicubic resize to `size`; `mix` with a clamped Lanczos reference. Tests use a generated 1×1-conv + DepthToSpace model (`proc/tiny-onnx.ts`, raw protobuf, no Python). |
+| PST-030…034 | `proc/upscale.ts`, `proc/sr-graph.ts`, `processing/models.{json,ts}`, `apps/engine/models/` | onnxruntime-node 1.30.0 on a thread; whole frames, or full-width strips when the memory is short; bicubic resize to `size` and `mix` with a clamped Lanczos reference in the model's graph (see "Upscale on the GPU"). Tests use a generated 1×1-conv + DepthToSpace model (`proc/tiny-onnx.ts`, raw protobuf, no Python). |
 | PRM-001…009 | `processing/settings.ts`, `processing/remote.ts`, service | see "Remote execution". |
 | PRU-001…004 | `apps/web/src/processing/`, `apps/web/src/shell/preferences/`, `apps/web/src/commands/process.ts` | Process Clip dialog, job completion → `media.derive` (one "Process Clip" entry), badges, Media Version section, Preferences dialog shell with a page registry + Processing page. |
 | PRA-001/002 | `apps/mcp/src/tools/processing.ts`, `tools/projects.ts` (`get_media_info`) | `list_processing_models`, `install_processing_model`, `process_clip`, `use_media_version`, `get/set_processing_settings`, `test_remote_executor`, `PROCESSING_GUIDE`. |
@@ -147,6 +147,32 @@ with 256 px tiles → 1.6–1.9 s/frame after the whole-frame change (≤ 1.1 MP
 Frames looked at (`/tmp/realval/frames/`: 3 consecutive output frames, a 100 % crop next to a Lanczos upscale of
 the source): no ghosting or double edges from the de-judder warp, no border artefacts from the crop zoom, hair and
 skin natural, no invented texture; compression blocking cleaned up by SPAN.
+
+## Upscale on the GPU
+
+`sr-graph.ts` writes the pixel work into the model's ONNX graph: 16-bit RGB in and out, conversion, resize (matrix
+products with the resampling weights) and mix, so ONNX Runtime does it where the model runs and JavaScript only hands
+frames over. On CUDA and WebGPU the weights are converted to half precision when the model opens
+(`onnx-proto.ts`; the resize stays in full precision). The model runs on its own thread while the frame before is
+encoded and the next one decoded (`tools/part.ts`, `tools/ahead.ts`).
+
+A frame larger than the free graphics memory allows (1 GB is left for the desktop; 2.2 GB a megapixel on CUDA, 4.8 on
+WebGPU) goes through in strips of full width that see 32 rows beyond their own, more than SPAN's reach: the output is
+bit-identical to the whole frame's, nothing is blended. Out of memory halves the strips, then the CPU goes on and the
+sidecar has a note.
+
+Measured on a Ryzen 5900X with an RTX 3080 Ti shared with other work (load 22–44), whole process, before →
+after:
+
+| Input, 2× | Before | Now | Graphics memory | PSNR against before |
+|---|---|---|---|---|
+| 1080p, CUDA | 0.98 fps | **2.79 fps** (0.247 s a frame in the model) | 4.5 GB; 1.3 GB in strips of 0.6 megapixels at 1.9 fps | 62.0 dB |
+| 720p, CUDA | 1.89 fps | **6.21 fps** (0.094 s) | 4.4 → 2.4 GB | 62.1 dB |
+| 1080p, WebGPU | not offered | 0.55–1.00 fps | 2.9–9.9 GB (what is free decides) | 60.7 dB against CUDA |
+| 720p, CPU, 8 threads | 5.55 s a frame | 5.99 s: no gain | – | 95.4 dB |
+
+The half-precision difference (62 dB) is close to 8-bit rounding, so earlier
+results stay valid and `RECIPE_VERSION` did not change. A remote host runs the new code after *Set up* again.
 
 ## Open issues / known gaps
 

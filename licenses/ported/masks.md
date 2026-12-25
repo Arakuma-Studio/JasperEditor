@@ -14,7 +14,7 @@ Copyright (c) 2026 ArtCraft Team and the EffectCraft contributors
 | `crates/path/src/feather.rs` | `packages/project/src/masks/raster.ts` (`featherProfileAt`, profile placement), `packages/project/src/masks/glsl.ts` (`profileAt`) | Variable-width feather: feather points on segments, outer/inner radii interpolated along the arc length with tension (smoothstep ↔ linear), wrap-around on closed paths |
 | `crates/path/src/lib.rs` (`to_kurbo` vertex model) | `packages/project/src/path/model.ts` | Vertex / relative tangent model, segments, ellipse construction |
 | `crates/render/src/masks.rs` (mode algebra) | `packages/project/src/masks/model.ts` (`combineMaskMode`) | Add / Subtract / Intersect / Lighten / Darken / Difference |
-| `crates/track/src/mask.rs` | `apps/engine/src/tracking/mask.ts` | Mask tracking approach: features inside the outline, pyramidal LK with forward–backward check, robust model fit with fallback, outline moved by the step |
+| `crates/track/src/mask.rs` | `apps/engine/src/tracking/mask.ts`, `native/track/src/mask.rs` | Mask tracking approach: features inside the outline, pyramidal LK with forward–backward check, robust model fit with fallback, outline moved by the step |
 
 ## FilmCraft — https://github.com/storytold/filmcraft
 

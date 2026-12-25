@@ -281,7 +281,7 @@ void main() { fragColor = vec4(lumaOf(tr_from(v_uv)), lumaOf(tr_to(v_uv)), 0.0, 
 					scale,
 					filter: 'nearest',
 					frag: /* glsl */ `
-float sad(vec2 o, vec2 d) {
+float blockDiff(vec2 o, vec2 d) {
   float s = 0.0;
   for (int j = 0; j < 16; j++) {
     vec2 q = o + (vec2(float(j % 4), float(j / 4)) + 0.5) * u_blockPx * 0.25;
@@ -294,17 +294,17 @@ void main() {
   float R = min(${MOSH_RANGE.toFixed(1)} - 1.0, max(u_blockPx.x, u_blockPx.y) * 1.25);
   float st0 = R / 6.0;
   vec2 best = vec2(0.0);
-  float bestCost = sad(o, best);
+  float bestCost = blockDiff(o, best);
   for (int i = 0; i < 169; i++) {
     vec2 d = (vec2(float(i % 13), float(i / 13)) - 6.0) * st0;
-    float c = sad(o, d) + 0.05 * length(d) / R;
+    float c = blockDiff(o, d) + 0.05 * length(d) / R;
     if (c < bestCost) { bestCost = c; best = d; }
   }
   vec2 centre = best;
   float st1 = st0 / 3.0;
   for (int i = 0; i < 25; i++) {
     vec2 d = centre + (vec2(float(i % 5), float(i / 5)) - 2.0) * st1;
-    float c = sad(o, d) + 0.05 * length(d) / R;
+    float c = blockDiff(o, d) + 0.05 * length(d) / R;
     if (c < bestCost) { bestCost = c; best = d; }
   }
   fragColor = vec4(best / ${enc} + 0.5, 0.0, 1.0);

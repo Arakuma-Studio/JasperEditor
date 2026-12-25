@@ -62,7 +62,7 @@ estimate still moves by far less than breadth, because what limits real use is n
 | Real-user experience | unknown | No outside users yet. The October audits were internal (no longer kept in the repository; `docs/slop-audit.md` records the latest code audit) |
 | Performance | internal numbers only, CPU-only host | [performance.md](performance.md): a command on 1 000 clips 1.7–2.8 ms and a 50-clip gesture update 3.6–6.5 ms (§13 budgets met, `perf-core`); a drag on 1 000 clips 11.5–12.4 ms of main-thread work per frame, 5 000 clips scroll at 56–60 fps (`ui-perf`); a 2 000-item project opens in 2.0–2.9 s at host load ≈ 18, down from 8–14 s (target < 2 s not demonstrated at that load, `polish`); first export ≈ 2× the warp stage and 9–14× Remotion (D-34); render previews and a perf monitor (`previews`). Nothing at 4K with long timelines, nothing on GPUs |
 | Media formats | ≈ 75% | Everything the LGPL FFmpeg 7.1 decodes, plus image sequences, layered PSD, PDF / Illustrator, SVG, Lottie, EXR / DPX / HEIC / JPEG XL stills (`docs/wp-notes/imports.md`); export H.264 (OpenH264 or hardware), VP9, AV1, ProRes, 10/12-bit HDR. No software HEVC export; camera RAW not supported |
-| AI-assisted tools | ≈ 60% | SPAN upscaler, stabilisation, denoise, de-judder; OpenCV tracking; local speech to text with diarization (`docs/wp-notes/speech.md`); SAM 2.1 roto and face tracking (`docs/wp-notes/roto.md`); scene edit detection and optical flow (`docs/wp-notes/time.md`); Music Remix (`docs/wp-notes/audio-fx.md`); Warp Stabilizer with background analysis (Subspace Warp included), Auto Reframe Sequence (face model when installed, else saliency) and Morph Cut on optical flow (`docs/wp-notes/gaps.md`). No enhance speech; models run on the CPU except speech to text, whose encoder uses WebGPU or (Linux, downloaded on request) CUDA when available — verified on an RTX 4060 Ti (Linux): turbo RTF 0.076 vs 0.354 on the CPU, identical text (`docs/wp-notes/speech.md` §11.8) |
+| AI-assisted tools | ≈ 60% | SPAN upscaler, stabilisation, denoise, de-judder; OpenCV tracking; local speech to text with diarization (`docs/wp-notes/speech.md`); SAM 2.1 roto and face tracking (`docs/wp-notes/roto.md`); scene edit detection and optical flow (`docs/wp-notes/time.md`); Music Remix (`docs/wp-notes/audio-fx.md`); Warp Stabilizer with background analysis (Subspace Warp included), Auto Reframe Sequence (face model when installed, else saliency) and Morph Cut on optical flow (`docs/wp-notes/gaps.md`). No enhance speech; speech to text, the upscaler and roto's segmentation use WebGPU or (Linux, downloaded on request) CUDA when available, the other models run on the CPU — verified on an RTX 4060 Ti (Linux): turbo RTF 0.076 vs 0.354 on the CPU, identical text (`docs/wp-notes/speech.md` §11.8) |
 | Platforms | Linux only | Web, PWA and Electron on Linux (M1-STATUS); macOS / Windows packaging written, never run |
 | Maturity | early | First commit 29 September 2026. ≈ 586,000 lines of TypeScript and scripts (tests included), almost entirely agent-written; 526 test files and 54 Playwright specs at the 10 October 2026 polish assessment (historical counts from `git ls-files`) |
 
@@ -103,7 +103,7 @@ with SwiftShader (no GPU drivers); the workflow has never run on GitHub (nothing
 **Done when:** the Audio Meters show live levels (peak and RMS, clipping) during playback and export, an Audio Track
 Mixer and Clip Mixer edit track and clip volume / pan / mute / solo with automation, submixes route tracks, Modify ▸
 Audio Channels maps channels, and exports match the preview mix (sample-level oracle test).
-**Status (merged):** done — see [wp-notes/audio-mix.md](wp-notes/audio-mix.md): meters, both mixers, submixes, sends, automation, loudness (oracle against ffmpeg `ebur128` and EBU Tech 3341/3342), voice-over (takes placed compensating output + input latency, Latency Offset preference: spec 12 WP0.1), exports from the same offline mixer (D-42); Clip ▸ Modify ▸ Audio Channels came with `gaps` (AU-7). Limit: submixes are not timeline rows.
+**Status (merged):** done — see [wp-notes/audio-mix.md](wp-notes/audio-mix.md): meters, both mixers, submixes, sends, automation, loudness (oracle against ffmpeg `ebur128` and EBU Tech 3341/3342), voice-over (takes placed compensating output + input latency, Latency Offset preference: spec 12 WP0.1), exports from the same offline mixer (D-42); Clip ▸ Modify ▸ Audio Channels came with `gaps` (AU-7). Limit: submixes are not timeline rows. Exports and Sound Check mix with `jasper-audio` when it is built; effects on a track, submix or the Mix and expressions on levels still go through the slower JavaScript mixer, and a cut in the middle encodes up to half of the AAC again ([wp-notes/audio-native.md](wp-notes/audio-native.md)).
 
 ### audio-fx
 **Done when:** the core Premiere audio effects (parametric EQ, compressor, limiter, DeNoise, DeReverb, delay, reverb,
@@ -331,6 +331,18 @@ CANVAS_NESTED.
 compositor for those stacks, golden scenes against computed references. Limits: a flat stack composites in RGBA8
 (≤ 1 code value from Chrome's own compositing); these stacks export through Remotion or the layer bake, as the
 planner already said.
+
+### gpu-render
+- **What the GPU export path leaves to the slower one** ([gpu-render.md](wp-notes/gpu-render.md)): non-square pixels, a
+  file larger than the sequence, another aspect ratio or frame rate, encoders other than NVENC and those whose chunks join
+  by copy, 10-bit H.264, stills that are transparent or not Rec. 709, image sequences, layered pictures, interlaced
+  footage. The plan or the result names the reason.
+- The slower paths and the preview's compositions draw two things differently: a Gaussian Blur alone on an adjustment
+  layer over blend modes (3 px look like ≈ 4.5; the GPU path draws 3), and such a blur over a coloured background darkens
+  the frame's edge.
+- Web compositions captured during a busy cold export can differ from one time to the next, once in a while with a frame
+  that misses a glow (measured, [gpu-render.md](wp-notes/gpu-render.md)). The frames are kept, so later exports repeat it.
+- A full disk during a GPU export is only tested in the renderer, not under the whole engine.
 
 ### ui-perf
 **Done when:** the editor stays responsive at scale: a drag on 1 000 clips within a frame budget, 5 000 clips

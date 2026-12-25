@@ -8,8 +8,8 @@ import type { Rational } from '@jasper/project';
 import type { Ffmpeg } from '../../tools/ffmpeg.ts';
 import { randomId } from '../../tools/fs.ts';
 import { terminateTree } from '../../tools/process.ts';
+import { BT709_FRAME_TAGS } from '../frame-filters.ts';
 import { capDecoderThreads } from '../memory.ts';
-import { BT709_FRAME_TAGS } from '../native.ts';
 import type { PixelRect } from './kernel.ts';
 import { type PinBlurFrame, WarpPool, type WarpSlot } from './pool.ts';
 

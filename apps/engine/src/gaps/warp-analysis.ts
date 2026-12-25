@@ -9,8 +9,9 @@ import { WARP_FRAME_STRIDE, WARP_MAX_TRACK_POINTS } from '@jasper/project';
 import { type JobContext, JobError } from '../jobs/types.ts';
 import { HttpError } from '../tools/reply.ts';
 import type { CoreServices } from '../tools/services.ts';
-import { readFrames, spawnDecoder } from '../tracking/decode.ts';
+import { type DecodeSpec, decodeArgs, readFrames, spawnDecoder } from '../tracking/decode.ts';
 import * as G from '../tracking/geometry.ts';
+import { nativeTracker, runNativeTracker } from '../tracking/native.ts';
 import type { WarpConfig } from '../tracking/warp.ts';
 import { acquireWorker, openCvPath, releaseWorker } from '../tracking/worker.ts';
 
@@ -114,59 +115,34 @@ export class WarpAnalysisService {
 			fbMax: 0.75,
 			threshold: 1,
 		};
-		const worker = acquireWorker();
-		const signal = ctx.signal;
-		const onAbort = () => worker.terminate();
-		signal.addEventListener('abort', onAbort, { once: true });
 		const perFrame: number[][] = [];
-		let ok = false;
+		const onFrame = (values: number[]) => {
+			perFrame.push(values);
+			ctx.progress(Math.min(0.99, perFrame.length / count), {
+				stage: `Analyzing in background (step 1 of 2): frame ${perFrame.length}/${count}`,
+			});
+		};
+		const decode: DecodeSpec = {
+			file: input.file,
+			start: r.startFrame,
+			count,
+			fps: input.fps,
+			width: size.width,
+			height: size.height,
+			scale: size.scale,
+		};
 		const t0 = performance.now();
 		try {
 			ctx.progress(0, { stage: 'Analyzing in background (step 1 of 2)' });
-			await worker.ready;
-			await worker.call({ type: 'init', cfg });
-			const child = spawnDecoder(
-				this.core.ffmpeg,
-				{
-					file: input.file,
-					start: r.startFrame,
-					count,
-					fps: input.fps,
-					width: size.width,
-					height: size.height,
-					scale: size.scale,
-				},
-				{ signal, onSpawn: (c) => ctx.trackChild(c) },
-			);
-			const inflight: Promise<void>[] = [];
-			let frame = 0;
-			for await (const buf of readFrames(child, size.width * size.height, signal)) {
-				const i = frame++;
-				const ab = buf.buffer as ArrayBuffer;
-				const p = worker
-					.result({ type: i === 0 ? 'reference' : 'frame', frame: i, buf: ab }, [ab])
-					.then((res) => {
-						perFrame[i] = res.values;
-						ctx.progress(Math.min(0.99, perFrame.filter(Boolean).length / count), {
-							stage: `Analyzing in background (step 1 of 2): frame ${i + 1}/${count}`,
-						});
-					});
-				p.catch(() => undefined);
-				inflight.push(p);
-				while (inflight.length >= IN_FLIGHT) await inflight.shift();
-			}
-			await Promise.all(inflight);
-			ok = true;
+			const native = await nativeTracker();
+			if (native) await this.trackNative(native, cfg, decode, ctx, onFrame);
+			else await this.trackInWorker(cfg, decode, ctx, onFrame);
 		} catch (e) {
-			if (signal.aborted) throw new JobError('JOB_CANCELLED', 'Analysis cancelled');
+			if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Analysis cancelled');
 			if (e instanceof JobError) throw e;
 			const code = (e as { code?: string }).code;
 			if (code === 'TOOL_FAILED' || code === 'BINARY_MISSING') throw e;
 			throw new JobError('WARP_ANALYSIS_FAILED', (e as Error).message ?? String(e), false);
-		} finally {
-			signal.removeEventListener('abort', onAbort);
-			if (ok) void releaseWorker(worker);
-			else worker.terminate();
 		}
 		const n = perFrame.length;
 		if (n < 2)
@@ -181,6 +157,69 @@ export class WarpAnalysisService {
 			...(r.mediaId ? { mediaId: r.mediaId } : {}),
 			seconds: (performance.now() - t0) / 1000,
 		});
+	}
+
+	private trackNative(
+		bin: string,
+		cfg: WarpConfig,
+		decode: DecodeSpec,
+		ctx: JobContext,
+		onFrame: (values: number[]) => void,
+	): Promise<void> {
+		const { ffmpeg } = this.core;
+		const span = { first: 0, count: decode.count, args: ffmpeg.rawCommand(decodeArgs(decode)).args };
+		return runNativeTracker<{ values: number[] }>(
+			bin,
+			{
+				job: 'track',
+				ffmpeg: ffmpeg.bins.ffmpeg,
+				width: decode.width,
+				height: decode.height,
+				tracker: cfg,
+				passes: [{ reverse: false, spans: [span] }],
+			},
+			ctx,
+			(line) => onFrame(line.values),
+		).catch((e: Error & { code?: string }) => {
+			// No frame at all is reported below, as fewer than two.
+			if (e.code !== 'NO_REFERENCE') throw e;
+		});
+	}
+
+	private async trackInWorker(
+		cfg: WarpConfig,
+		decode: DecodeSpec,
+		ctx: JobContext,
+		onFrame: (values: number[]) => void,
+	): Promise<void> {
+		const worker = acquireWorker();
+		const signal = ctx.signal;
+		const onAbort = () => worker.terminate();
+		signal.addEventListener('abort', onAbort, { once: true });
+		let ok = false;
+		try {
+			await worker.ready;
+			await worker.call({ type: 'init', cfg });
+			const child = spawnDecoder(this.core.ffmpeg, decode, { signal, onSpawn: (c) => ctx.trackChild(c) });
+			const inflight: Promise<void>[] = [];
+			let frame = 0;
+			for await (const buf of readFrames(child, cfg.width * cfg.height, signal)) {
+				const i = frame++;
+				const ab = buf.buffer as ArrayBuffer;
+				const p = worker
+					.result({ type: i === 0 ? 'reference' : 'frame', frame: i, buf: ab }, [ab])
+					.then((res) => onFrame(res.values));
+				p.catch(() => undefined);
+				inflight.push(p);
+				while (inflight.length >= IN_FLIGHT) await inflight.shift();
+			}
+			await Promise.all(inflight);
+			ok = true;
+		} finally {
+			signal.removeEventListener('abort', onAbort);
+			if (ok) void releaseWorker(worker);
+			else worker.terminate();
+		}
 	}
 }
 

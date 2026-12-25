@@ -14,18 +14,15 @@
 // Where a side cannot be captured (no WebGL2 / lost context, a DOM layer without HTML-in-Canvas, a baked layer) the
 // Player falls back to a dissolve with a chip on the stage; renders fail (WEBGL_UNAVAILABLE /
 // FX_TRANSITION_UNSUPPORTED) — never a silently different picture.
+import { transitionParamsAt } from '@jasper/frame-program';
 import {
-	type EffectParams,
-	evaluate,
 	type MediaHandle,
 	planGpuTransition,
 	type RenderTransition,
 	type RenderVisualClip,
 	type TransitionSpec,
 	type TrSide,
-	transitionLinearProgress,
 	transitionMediaTextures,
-	transitionProgress,
 } from '@jasper/project';
 import { createContext, useCallback, useLayoutEffect, useMemo, useRef } from 'react';
 import {
@@ -150,32 +147,6 @@ export function transitionRunMode(
 			};
 	}
 	return { mode: 'gpu' };
-}
-
-/** Opacity factor of a side in the preview fallback: B dissolves in (two-sided, fade in), A fades out (fade out). */
-export function transitionFallbackFactor(t: RenderTransition, side: 'out' | 'in', frame: number): number {
-	const p = transitionLinearProgress(frame - t.start, t.duration, t.sides);
-	if (t.sides === 'both') return side === 'in' ? p : 1;
-	return t.sides === 'in' ? p : 1 - p;
-}
-
-/** The evaluated params of a transition at frame `local` of its span (keys: flicks from the span start). */
-export function transitionParamsAt(t: RenderTransition, local: number, flicksPerFrame: number): EffectParams {
-	const out: EffectParams = {};
-	for (const [k, a] of Object.entries(t.params)) out[k] = evaluate(a, local * flicksPerFrame);
-	return out;
-}
-
-/** `u_progress` of a transition at a sequence frame (what the sides' GPU effects see too). */
-export function transitionProgressAt(
-	t: RenderTransition,
-	spec: TransitionSpec,
-	frame: number,
-	fpf: number,
-): number {
-	const local = frame - t.start;
-	const params = transitionParamsAt(t, local, fpf);
-	return transitionProgress(spec.gpu, params, transitionLinearProgress(local, t.duration, t.sides)).progress;
 }
 
 /** One side of a transition, as a clip of the track sees it. */

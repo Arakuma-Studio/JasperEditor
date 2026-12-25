@@ -3,15 +3,15 @@
 // (store.ts). Deterministic: a frame's segmentation is a function of its chain key (chainKeys), so frames already
 // in the store are reused, never recomputed.
 import { readFile } from 'node:fs/promises';
-import { loadOpenCv } from '../../tools/opencv.ts';
-import { decodeSeg, encodeGreyPng, encodeSeg } from '../core/codec.ts';
-import { matteSize, resample, rgbFloat } from '../core/image.ts';
+import { ahead } from '../../tools/ahead.ts';
+import type { ProviderId } from '../../tools/ort.ts';
+import { decodeSeg, encodeGreyPng } from '../core/codec.ts';
+import { matteSize, rgbFloat } from '../core/image.ts';
 import {
 	type Box,
 	type EdgeOpts,
 	type FrameSeg,
 	type MaskModel,
-	matteAlpha,
 	propagateWith,
 	type SegOpts,
 	type Stroke,
@@ -28,9 +28,9 @@ import {
 	roiOfDetection,
 	roiOfLandmarks,
 } from '../models/face.ts';
-import { SamModel } from '../models/sam.ts';
 import { hashKey, RotoStore } from '../store.ts';
 import { CancelledError, type FrameSource, framesInOrder } from './frames.ts';
+import { areaOf, rotoPart } from './parts.ts';
 
 export { CancelledError };
 
@@ -39,8 +39,8 @@ export const ROTO_SEG_VERSION = 'roto-seg@1';
 export const ROTO_FACE_VERSION = 'roto-face@1';
 /** Longest side of the working (matte) resolution. */
 export const MATTE_MAX_SIDE = 1920;
-/** Longest side of the optical flow computation. */
-const FLOW_MAX_SIDE = 960;
+/** Frames prepared (decoded, flow, model) while one is cut, and frames waiting for their edges and files. */
+const AHEAD = 2;
 /** Frames between full face re-detections while tracking. */
 const FACE_REDETECT = 12;
 
@@ -82,6 +82,8 @@ export type RotoJobSpec = {
 	samDir?: string | null;
 	faceDir?: string | null;
 	threads?: number;
+	/** Where the segmentation model runs (CPU when absent). */
+	provider?: ProviderId;
 };
 
 export type RotoFaceTrackOut = {
@@ -104,6 +106,8 @@ export type RotoJobOutput = {
 	modelFrames: number;
 	area: Record<number, number>;
 	model: string | null;
+	/** Where the segmentation model ran, and why it left the GPU. */
+	device?: { provider: ProviderId; fallback: string | null };
 	faces?: RotoFaceTrackOut[];
 	ms: number;
 };
@@ -112,6 +116,8 @@ export type RotoRunOptions = {
 	signal?: AbortSignal;
 	onProgress?(fraction: number, stage: string): void;
 	onFrame?(frame: number, area: number, done: number, total: number): void;
+	/** Prepare and write frames on threads (the `jasper-roto` process). */
+	threads?: boolean;
 };
 
 type RotoFrameInput =
@@ -142,57 +148,6 @@ export function chainKeys(
 	return out;
 }
 
-/**
- * Dense optical flow next → prev (per pixel of `next`, where it was in `prev`), matte px, by Farnebäck on grey
- * images at ≤ FLOW_MAX_SIDE, upsampled.
- */
-async function flowNextToPrev(
-	prev: Uint8Array,
-	next: Uint8Array,
-	w: number,
-	h: number,
-): Promise<Float32Array> {
-	const { cv } = await loadOpenCv();
-	const s = Math.min(1, FLOW_MAX_SIDE / Math.max(w, h));
-	const fw = Math.max(8, Math.round(w * s));
-	const fh = Math.max(8, Math.round(h * s));
-	const grey = (rgb: Uint8Array) => {
-		const g = new Float32Array(w * h);
-		for (let i = 0; i < w * h; i++)
-			g[i] = (0.2126 * rgb[i * 3]! + 0.7152 * rgb[i * 3 + 1]! + 0.0722 * rgb[i * 3 + 2]!) / 255;
-		const r = resample(g, w, h, 1, fw, fh);
-		const m = new cv.Mat(fh, fw, cv.CV_8UC1);
-		for (let i = 0; i < fw * fh; i++) m.data[i] = Math.round(Math.min(1, Math.max(0, r[i]!)) * 255);
-		return m;
-	};
-	const a = grey(next);
-	const b = grey(prev);
-	const f = new cv.Mat();
-	try {
-		cv.calcOpticalFlowFarneback(a, b, f, 0.5, 4, 21, 3, 5, 1.2, 0);
-		const small = Float32Array.from(f.data32F);
-		const up = resample(small, fw, fh, 2, w, h);
-		for (let i = 0; i < up.length; i++) up[i] = up[i]! / s;
-		return up;
-	} finally {
-		a.delete();
-		b.delete();
-		f.delete();
-	}
-}
-
-function quantize(alpha: Float32Array): Uint8Array {
-	const out = new Uint8Array(alpha.length);
-	for (let i = 0; i < alpha.length; i++) out[i] = Math.round(Math.min(1, Math.max(0, alpha[i]!)) * 255);
-	return out;
-}
-
-function areaOf(m: Uint8Array): number {
-	let s = 0;
-	for (let i = 0; i < m.length; i++) s += m[i]!;
-	return Math.round((s / (255 * Math.max(1, m.length))) * 1e6) / 1e6;
-}
-
 export async function runRotoJob(spec: RotoJobSpec, opts: RotoRunOptions = {}): Promise<RotoJobOutput> {
 	const t0 = performance.now();
 	const store = new RotoStore(spec.store);
@@ -214,7 +169,7 @@ export async function runRotoJob(spec: RotoJobSpec, opts: RotoRunOptions = {}): 
 	if (span[1] < span[0]) throw new Error('The roto span lies outside the media');
 	const write = (path: string, data: Uint8Array | string) => store.write(path, data);
 	if (spec.roto.kind === 'faces') return runFaces(spec, src, span, store, write, opts, t0);
-	return runBrush(spec, src, span, store, write, opts, t0);
+	return runBrush(spec, src, span, store, opts, t0);
 }
 
 async function runBrush(
@@ -222,7 +177,6 @@ async function runBrush(
 	src: FrameSource,
 	span: [number, number],
 	store: RotoStore,
-	write: (p: string, d: Uint8Array | string) => Promise<void>,
 	opts: RotoRunOptions,
 	t0: number,
 ): Promise<RotoJobOutput> {
@@ -303,28 +257,36 @@ async function runBrush(
 	let modelFrames = 0;
 	const frames: Record<number, string> = {};
 	const area: Record<number, number> = {};
-	let model: MaskModel | null = null;
-	const getModel = async (): Promise<MaskModel | null> => {
-		if (!useModel) return null;
-		if (!model) {
+	const part = () => rotoPart(opts.threads ?? false);
+	const [flows, edges, models] = [part(), part(), part()];
+	const loaded: { model: MaskModel | null; ready: Promise<void> | null } = { model: null, ready: null };
+	const loadModel = (): Promise<void> => {
+		if (!useModel) return Promise.resolve();
+		if (!loaded.ready) {
 			opts.onProgress?.(0, 'Loading the segmentation model');
-			model = await SamModel.load(
-				st.model,
-				{
-					encoder: `${spec.samDir}/vision_encoder.onnx`,
-					decoder: `${spec.samDir}/prompt_encoder_mask_decoder.onnx`,
-				},
-				spec.threads ?? 2,
-			);
+			loaded.model = {
+				id: st.model,
+				segment: (_, mw, mh, prompt) =>
+					models.call('segment', { rgb: new Uint8Array(0), w: mw, h: mh }, { ...prompt, mask: null }),
+			};
+			loaded.ready = models.call('load', {
+				id: st.model,
+				encoder: `${spec.samDir}/vision_encoder.onnx`,
+				decoder: `${spec.samDir}/prompt_encoder_mask_decoder.onnx`,
+				threads: spec.threads ?? 2,
+				provider: spec.provider ?? 'cpu',
+			});
+			loaded.ready.catch(() => undefined);
 		}
-		return model;
+		return loaded.ready;
 	};
 	const cached = async (f: number) =>
 		(await store.has(store.pngPath(matteKeyOf(f)))) && (await store.has(store.segPath(keys.get(f)!)));
 	const seen = new Set<number>();
-	const finishFrame = async (f: number, alpha8: Uint8Array | null, wasReused: boolean) => {
+	let device: RotoJobOutput['device'];
+	const finishFrame = (f: number, covered: number | null, wasReused: boolean) => {
 		frames[f] = matteKeyOf(f);
-		if (alpha8) area[f] = areaOf(alpha8);
+		if (covered !== null) area[f] = covered;
 		if (seen.has(f)) return;
 		seen.add(f);
 		done++;
@@ -339,58 +301,84 @@ async function runBrush(
 			// Leading frames already in the store.
 			let i = 0;
 			while (i < run.length && (await cached(run[i]!))) {
-				await finishFrame(run[i]!, null, true);
+				finishFrame(run[i]!, null, true);
 				i++;
 			}
 			if (i === run.length) continue;
 			// Decode from the predecessor of the first missing frame (its picture feeds the flow).
 			const from = Math.max(0, i - 1);
+			const prepared = async function* () {
+				let before: Uint8Array | null = null;
+				let at = from;
+				for await (const { frame, rgb } of framesInOrder(src, run.slice(from), opts.signal)) {
+					if (frame !== run[at]) throw new Error(`Frame order mismatch at ${frame}`);
+					const known = at < i || (await cached(frame));
+					let flow: Promise<Float32Array> | null = null;
+					if (!known) {
+						if (before && frame !== base) flow = flows.call('flow', { rgb: before, w, h }, { rgb, w, h });
+						flow?.catch(() => undefined);
+						void loadModel();
+						// a picture the model fails on is cut without it (segmentWith)
+						if (useModel) models.call('embed', { rgb, w, h }, `${frame}`).catch(() => undefined);
+					}
+					yield { frame, rgb, known, flow };
+					before = rgb;
+					at++;
+				}
+			};
 			let prevSeg: FrameSeg | null = null;
-			let prevRgb: Uint8Array | null = null;
 			let k = from;
-			for await (const { frame, rgb } of framesInOrder(src, run.slice(from), opts.signal)) {
+			const writing: Promise<void>[] = [];
+			for await (const { frame, rgb, known, flow } of ahead(prepared(), AHEAD)) {
 				if (opts.signal?.aborted) throw new CancelledError();
-				if (frame !== run[k]) throw new Error(`Frame order mismatch at ${frame}`);
 				const chain = keys.get(frame)!;
-				if (k < i || (await cached(frame))) {
+				if (known) {
 					// Known: load its segmentation for the next frame.
 					const buf = await readFile(store.segPath(chain));
 					prevSeg = decodeSeg(buf);
 					if (!prevSeg) throw new Error(`Corrupt segmentation record ${chain}`);
-					prevRgb = rgb;
-					if (k >= i) await finishFrame(frame, null, true);
+					if (k >= i) finishFrame(frame, null, true);
 					k++;
 					continue;
 				}
 				const img = rgbFloat(rgb);
 				const strokes = strokesByFrame.get(frame) ?? [];
 				const box = boxes.get(frame) ?? null;
-				const m = await getModel();
+				await loadModel();
+				const m = loaded.model;
+				const key = `${frame}`;
 				let res: { seg: FrameSeg; usedModel: boolean };
-				if (frame === base || !prevSeg || !prevRgb) {
-					res = await segmentWith(img, w, h, strokes, box, null, opts2, refineRadius, m, `${frame}`);
+				if (!flow || !prevSeg) {
+					res = await segmentWith(img, w, h, strokes, box, null, opts2, refineRadius, m, key);
 				} else {
-					const flow = await flowNextToPrev(prevRgb, rgb, w, h);
+					const motion = await flow;
 					if (box) {
-						const prior = warpPrior(prevSeg, flow, w, h, opts2);
-						res = await segmentWith(img, w, h, strokes, box, prior, opts2, refineRadius, m, `${frame}`);
-					} else
-						res = await propagateWith(prevSeg, flow, img, w, h, strokes, opts2, refineRadius, m, `${frame}`);
+						const prior = warpPrior(prevSeg, motion, w, h, opts2);
+						res = await segmentWith(img, w, h, strokes, box, prior, opts2, refineRadius, m, key);
+					} else res = await propagateWith(prevSeg, motion, img, w, h, strokes, opts2, refineRadius, m, key);
 				}
 				if (res.usedModel) modelFrames++;
-				const alpha8 = quantize(matteAlpha(img, res.seg, edge, refineRadius));
-				await write(store.segPath(chain), encodeSeg(res.seg));
-				await write(store.pngPath(matteKeyOf(frame)), encodeGreyPng(alpha8, w, h));
+				if (writing.length >= AHEAD) await writing.shift();
+				const written = edges
+					.call('matte', { rgb, w, h }, res.seg, edge, refineRadius, {
+						store: spec.store,
+						seg: store.segPath(chain),
+						png: store.pngPath(matteKeyOf(frame)),
+					})
+					.then((covered) => finishFrame(frame, covered, false));
+				written.catch(() => undefined);
+				writing.push(written);
 				prevSeg = res.seg;
-				prevRgb = rgb;
-				await finishFrame(frame, alpha8, false);
 				k++;
 			}
+			await Promise.all(writing);
 			if (k < run.length)
 				throw new Error(`The media ended at frame ${run[k - 1] ?? run[0]}: shorten the span`);
 		}
+		if (loaded.ready) device = await models.call('used');
 	} finally {
-		if (model) await (model as SamModel).release();
+		if (loaded.ready) await models.call('release').catch(() => undefined);
+		await Promise.all([flows.close(), edges.close(), models.close()]);
 	}
 	// The contiguous range around the base that is now in the store.
 	let start = base;
@@ -416,6 +404,7 @@ async function runBrush(
 		modelFrames,
 		area,
 		model: modelId,
+		...(device ? { device } : {}),
 		ms: Math.round(performance.now() - t0),
 	};
 }

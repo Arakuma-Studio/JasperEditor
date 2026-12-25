@@ -158,7 +158,9 @@ describe('speech on the GPU (spec 16) with a fake worker', () => {
 		expect(p.threads).toBeLessThanOrEqual(8);
 		expect(p.gpu).toMatchObject({ provider: 'webgpu' });
 		if (process.platform === 'linux' && process.arch === 'x64')
-			expect(p.providers.find((x) => x.id === 'cuda')?.reason).toMatch(/NVIDIA GPU support is off/);
+			expect(p.providers.find((x) => x.id === 'cuda')?.reason).toMatch(
+				/NVIDIA runtime is missing|CUDA provider is not downloaded/,
+			);
 		const again = (
 			await app.inject({ method: 'GET', url: '/api/speech/probe', headers: H })
 		).json() as SpeechProbe;
@@ -199,7 +201,7 @@ describe('speech on the GPU (spec 16) with a fake worker', () => {
 			headers: JSON_H,
 			payload: { processor: 'cpu', accuracy: 'best' },
 		});
-		expect(s.json()).toEqual({ processor: 'cpu', accuracy: 'best', nvidiaGpu: false });
+		expect(s.json()).toEqual({ processor: 'cpu', accuracy: 'best', nvidiaGpu: true });
 		const models = (
 			(await app.inject({ method: 'GET', url: '/api/speech/models', headers: H })).json() as {
 				models: SpeechModel[];

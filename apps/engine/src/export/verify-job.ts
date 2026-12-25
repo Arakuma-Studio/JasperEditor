@@ -144,37 +144,26 @@ export async function verifyExportFile(o: {
 	if (o.checks === 'full') {
 		const v = output.streams.find((s) => s.type === 'video');
 		const a = output.streams.find((s) => s.type === 'audio');
-		const errors: string[] = [];
-		let luma = new Map<number, FrameLuma>();
-		let videoFrames = 0;
-		if (v) {
-			o.progress?.(0.1, 'Decoding the picture');
-			const keep = context ? framesAroundCuts(context) : new Set<number>();
-			const m = await measureVideo(o.ff, o.file, keep, probed.fullRangeVideo, run, probed.rgbVideo);
-			luma = m.luma;
-			videoFrames = m.frames;
-			errors.push(...m.errors);
-		}
-		let clicks: FullMeasurements['clicks'] = null;
-		let loudness: FullMeasurements['loudness'] = null;
-		let silences: FullMeasurements['silences'] = [];
-		if (a?.sampleRate && a.channels) {
-			o.progress?.(0.6, 'Measuring the sound');
-			const fps = context ? context.fps.num / context.fps.den : 1;
-			const cutSecs = context ? context.cuts.map((c) => fileOffsetOf(context, c) / fps) : [];
-			const m = await measureAudio(
-				o.ff,
-				o.file,
-				{ sampleRate: a.sampleRate, channels: a.channels },
-				cutSecs,
-				run,
-			);
-			clicks = m.clicks;
-			loudness = m.loudness;
-			silences = m.silences;
-			errors.push(...m.errors);
-		} else if (a) errors.push('The audio stream reports no sample rate or channel count');
-		full = { decodeErrors: errors, luma, videoFrames, clicks, loudness, silences };
+		o.progress?.(0.1, v ? 'Decoding the picture and the sound' : 'Measuring the sound');
+		const fps = context ? context.fps.num / context.fps.den : 1;
+		const cutSecs = context ? context.cuts.map((c) => fileOffsetOf(context, c) / fps) : [];
+		const keep = context ? framesAroundCuts(context) : new Set<number>();
+		const [picture, sound] = await Promise.all([
+			v ? measureVideo(o.ff, o.file, keep, probed.fullRangeVideo, run, probed.rgbVideo) : null,
+			a?.sampleRate && a.channels
+				? measureAudio(o.ff, o.file, { sampleRate: a.sampleRate, channels: a.channels }, cutSecs, run)
+				: null,
+		]);
+		const errors = [...(picture?.errors ?? []), ...(sound?.errors ?? [])];
+		if (a && !sound) errors.push('The audio stream reports no sample rate or channel count');
+		full = {
+			decodeErrors: errors,
+			luma: picture?.luma ?? new Map<number, FrameLuma>(),
+			videoFrames: picture?.frames ?? 0,
+			clicks: sound?.clicks ?? null,
+			loudness: sound?.loudness ?? null,
+			silences: sound?.silences ?? [],
+		};
 	}
 	o.progress?.(0.98, 'Judging');
 	const rows = judgeExport({

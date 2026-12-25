@@ -7,78 +7,118 @@
 //
 // Weights: SAM 2.1 hiera-tiny by Meta Platforms (Apache-2.0), ONNX conversion `onnx-community/sam2.1-hiera-tiny-ONNX`
 // (pinned revision, processing/models.json).
-import { createRequire } from 'node:module';
+import { DESKTOP_VRAM_MB, freeVramMb } from '../../tools/gpu-memory.ts';
+import {
+	loadOrt,
+	type Ort,
+	type ProviderId,
+	providerOption,
+	type OrtSession as Session,
+	shortReason,
+	type OrtTensor as Tensor,
+} from '../../tools/ort.ts';
 import { resample } from '../core/image.ts';
 import type { MaskModel, ModelPrompt } from '../core/segment.ts';
-
-type Ort = typeof import('onnxruntime-node');
-type Session = import('onnxruntime-node').InferenceSession;
-type Tensor = import('onnxruntime-node').Tensor;
-
-let ortModule: Ort | null = null;
-export function loadOrt(): Ort {
-	if (!ortModule) ortModule = createRequire(import.meta.url)('onnxruntime-node') as Ort;
-	return ortModule;
-}
 
 const SIZE = 1024;
 const MASK = 256;
 const MEAN = [0.485, 0.456, 0.406];
 const STD = [0.229, 0.224, 0.225];
 const KEEP_EMBEDDINGS = 6;
+/** Graphics memory of both sessions at work (measured on an RTX 3080 Ti). */
+const GPU_NEED_MB = 2500;
 
 type Embedding = { e0: Tensor; e1: Tensor; e2: Tensor };
+type Sessions = { provider: ProviderId; encoder: Session; decoder: Session };
 
 export class SamModel implements MaskModel {
-	readonly id: string;
+	/** Why the model left the GPU for the CPU. */
+	fallback: string | null = null;
 	private readonly cache = new Map<string, Embedding>();
 
 	private constructor(
-		id: string,
+		readonly id: string,
 		private readonly ort: Ort,
-		private readonly encoder: Session,
-		private readonly decoder: Session,
-	) {
-		this.id = id;
-	}
+		private readonly open: (provider: ProviderId) => Promise<Sessions>,
+		private sessions: Sessions,
+	) {}
 
+	/** On `provider`; a GPU that cannot run it leaves it to the CPU. */
 	static async load(
 		id: string,
 		files: { encoder: string; decoder: string },
 		threads: number,
+		provider: ProviderId = 'cpu',
 	): Promise<SamModel> {
 		const ort = loadOrt();
-		const opts = {
-			intraOpNumThreads: Math.max(1, threads),
-			interOpNumThreads: 1,
-			graphOptimizationLevel: 'all' as const,
-			logSeverityLevel: 3 as const,
+		const open = async (on: ProviderId): Promise<Sessions> => {
+			const opts = {
+				executionProviders: on === 'cpu' ? ['cpu'] : [providerOption(on), 'cpu'],
+				intraOpNumThreads: Math.max(1, threads),
+				interOpNumThreads: 1,
+				graphOptimizationLevel: 'all' as const,
+				logSeverityLevel: 3 as const,
+			};
+			const encoder = await ort.InferenceSession.create(files.encoder, opts);
+			try {
+				return { provider: on, encoder, decoder: await ort.InferenceSession.create(files.decoder, opts) };
+			} catch (e) {
+				await encoder.release();
+				throw e;
+			}
 		};
-		const encoder = await ort.InferenceSession.create(files.encoder, opts);
-		const decoder = await ort.InferenceSession.create(files.decoder, opts);
-		return new SamModel(id, ort, encoder, decoder);
+		let fallback: string | null = null;
+		const free = provider === 'cpu' ? null : await freeVramMb();
+		if (free !== null && free < GPU_NEED_MB + DESKTOP_VRAM_MB)
+			fallback = `only ${free} MB of its memory was free`;
+		const sessions = await open(fallback ? 'cpu' : provider).catch((e) => {
+			if (provider === 'cpu' || fallback) throw e;
+			fallback = shortReason(e);
+			return open('cpu');
+		});
+		const model = new SamModel(id, ort, open, sessions);
+		model.fallback = fallback;
+		return model;
+	}
+
+	get provider(): ProviderId {
+		return this.sessions.provider;
 	}
 
 	async release(): Promise<void> {
 		this.cache.clear();
-		await this.encoder.release();
-		await this.decoder.release();
+		await this.sessions.encoder.release();
+		await this.sessions.decoder.release();
+	}
+
+	private async run(part: 'encoder' | 'decoder', feeds: Record<string, Tensor>) {
+		try {
+			return await this.sessions[part].run(feeds);
+		} catch (e) {
+			if (this.provider === 'cpu') throw e;
+			this.fallback = shortReason(e);
+			const gpu = this.sessions;
+			this.sessions = await this.open('cpu');
+			await Promise.allSettled([gpu.encoder.release(), gpu.decoder.release()]);
+			return this.sessions[part].run(feeds);
+		}
 	}
 
 	/** The image embeddings of a frame (cached by `key` when given). */
-	async embed(rgb: Float32Array, w: number, h: number, key?: string): Promise<Embedding> {
+	async embed(rgb: Float32Array | null, w: number, h: number, key?: string): Promise<Embedding> {
 		const hit = key ? this.cache.get(key) : undefined;
 		if (hit) {
 			this.cache.delete(key!);
 			this.cache.set(key!, hit);
 			return hit;
 		}
+		if (!rgb) throw new Error(`the model was not given picture ${key}`);
 		const sq = resample(rgb, w, h, 3, SIZE, SIZE);
 		const px = new Float32Array(3 * SIZE * SIZE);
 		const plane = SIZE * SIZE;
 		for (let i = 0; i < plane; i++)
 			for (let c = 0; c < 3; c++) px[c * plane + i] = (sq[i * 3 + c]! - MEAN[c]!) / STD[c]!;
-		const out = await this.encoder.run({
+		const out = await this.run('encoder', {
 			pixel_values: new this.ort.Tensor('float32', px, [1, 3, SIZE, SIZE]),
 		});
 		const e: Embedding = {
@@ -93,8 +133,9 @@ export class SamModel implements MaskModel {
 		return e;
 	}
 
+	/** `rgb` null: the picture was given to `embed` under `prompt.imageKey`. */
 	async segment(
-		rgb: Float32Array,
+		rgb: Float32Array | null,
 		w: number,
 		h: number,
 		prompt: ModelPrompt & { imageKey?: string },
@@ -115,7 +156,7 @@ export class SamModel implements MaskModel {
 		const boxes = prompt.box
 			? new Float32Array([prompt.box[0] * sx, prompt.box[1] * sy, prompt.box[2] * sx, prompt.box[3] * sy])
 			: new Float32Array(0);
-		const out = await this.decoder.run({
+		const out = await this.run('decoder', {
 			input_points: new this.ort.Tensor('float32', coords, [1, 1, labels.length, 2]),
 			input_labels: new this.ort.Tensor('int64', labels, [1, 1, labels.length]),
 			input_boxes: new this.ort.Tensor('float32', boxes, [1, prompt.box ? 1 : 0, 4]),

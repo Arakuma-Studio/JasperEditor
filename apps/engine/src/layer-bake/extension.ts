@@ -19,6 +19,7 @@ import {
 	hasColorEffects,
 	isColorEffect,
 	isDomLayer,
+	masterPart,
 	needsBake,
 	type Rect,
 } from './layer.ts';
@@ -184,9 +185,11 @@ export function layerBakeExtension(svc: LayerBakeService): NativeExtension {
 			for (const { trackId, t } of spans) {
 				if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
 				let plan = await svc.planSpan(planned, trackId, t, { env });
-				// A still inside the span: its cached master, else one frame.
-				if (single !== null && !(await svc.lookup(plan.key)))
-					plan = await svc.planSpan(planned, trackId, t, { env, frame: single });
+				// A still or a short range inside the span: its cached master, else only its frames.
+				const less =
+					single !== null || masterPart({ start: t.start, end: t.start + t.duration }, planned.range);
+				if (less && !(await svc.lookup(plan.key)))
+					plan = await svc.planSpan(planned, trackId, t, { env, frame: single, range: planned.range });
 				items.push({
 					clip: null,
 					plan,
@@ -203,7 +206,7 @@ export function layerBakeExtension(svc: LayerBakeService): NativeExtension {
 			}
 			for (const clip of clips) {
 				if (ctx.signal.aborted) throw new JobError('JOB_CANCELLED', 'Cancelled');
-				const plan = await svc.planBake(planned, clip, { env, frame: single });
+				const plan = await svc.planBake(planned, clip, { env, frame: single, range: planned.range });
 				const grade = remotion
 					? await svc.planGrade(planned, clip, plan, {
 							// All registered extensions: the colour extension has no `prepareForRemotion`, so it is not in `ctx`.
@@ -236,7 +239,10 @@ export function layerBakeExtension(svc: LayerBakeService): NativeExtension {
 					for (const group of shakeRuns(list, (it) => it.clip!)) {
 						for (const it of group) inRun.add(it);
 						const clipsOfRun = group.map((it) => it.clip!);
-						const plan = await svc.planRun(planned, trackId, clipsOfRun, { env });
+						let plan = await svc.planRun(planned, trackId, clipsOfRun, { env });
+						const drawn = { start: plan.startFrame, end: plan.startFrame + plan.frames };
+						if (masterPart(drawn, planned.range) && !(await svc.lookup(plan.key)))
+							plan = await svc.planRun(planned, trackId, clipsOfRun, { env, range: planned.range });
 						runs.push({ clip: null, plan, grade: null, run: clipsOfRun, layers: clipsOfRun.map(layerOf) });
 					}
 				}
@@ -675,6 +681,7 @@ export function layerBakeExtension(svc: LayerBakeService): NativeExtension {
 						const plan = await svc.planBake(planned, it.clip!, {
 							env,
 							frame: single,
+							range: planned.range,
 							...(master ? { master: true } : { grow: true }),
 						});
 						again.push({ clip: it.clip, plan, grade: null, layers: it.layers });

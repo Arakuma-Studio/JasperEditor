@@ -32,6 +32,7 @@ import {
 	useState,
 	useSyncExternalStore,
 } from 'react';
+import { flushSync } from 'react-dom';
 import { layerDoubleClickHandlers } from '../../extensions/index.ts';
 // wp-m2-shapes: geometry hit-test (XF-001) and "Resize shapes by size" handles (S11:SHP-007).
 import {
@@ -191,7 +192,8 @@ type GestureState =
 
 type Readout = { at: Vec2; text: string } | null;
 
-/** Frame for the overlay: follows seeks while paused (≤ 1 render per animation frame), frozen while playing. */
+/** Frame for the overlay: follows seeks while paused (≤ 1 render per animation frame, and before a press is handled),
+ * frozen while playing. */
 export function useOverlayFrame(transport: TransportStore): { frame: number; playing: boolean } {
 	const [state, setState] = useState(() => ({
 		frame: transport.getState().frame,
@@ -215,8 +217,16 @@ export function useOverlayFrame(transport: TransportStore): { frame: number; pla
 			if (s.playing) return; // no React work per frame during playback
 			if (raf === null) raf = requestAnimationFrame(flush);
 		});
+		// a press right after a seek is for the layers of the new frame
+		const onPress = () => {
+			if (raf === null) return;
+			cancelAnimationFrame(raf);
+			flushSync(flush);
+		};
+		window.addEventListener('pointerdown', onPress, true);
 		return () => {
 			off();
+			window.removeEventListener('pointerdown', onPress, true);
 			if (raf !== null) cancelAnimationFrame(raf);
 		};
 	}, [transport]);

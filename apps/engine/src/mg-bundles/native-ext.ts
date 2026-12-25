@@ -15,6 +15,7 @@ import {
 } from '@jasper/project';
 import type { LayerOverride, NativeExtension } from '../export/native-ext.ts';
 import { JobError } from '../jobs/types.ts';
+import { masterPart } from '../layer-bake/layer.ts';
 import type { MgBundleService } from './service.ts';
 
 /** Plan refusals (every path): the clip's bundle is not on this engine / its composition is not in the bundle. */
@@ -33,7 +34,12 @@ function compositionSource(clip: RenderVisualClip): RenderCompositionSource | nu
 /** Master requests of every composition clip of a snapshot (drawn span incl. handles, MGC-032). */
 export function masterRequests(
 	snapshot: RenderSnapshot,
-	opts: { projectId?: string; singleFrame?: number | null } = {},
+	opts: {
+		projectId?: string;
+		singleFrame?: number | null;
+		/** Sequence frames of the export: a clip it shows less than half of gets a master of those frames only. */
+		range?: { start: number; end: number };
+	} = {},
 ): { clip: RenderVisualClip; req: MgPrerenderRequest; layerStart: number }[] {
 	const fps = snapshot.settings.fps;
 	const out: { clip: RenderVisualClip; req: MgPrerenderRequest; layerStart: number }[] = [];
@@ -46,6 +52,16 @@ export function masterRequests(
 			// Stills: only the frame shown (a fresh one-frame master unless the full span is cached).
 			const f = range.startFrame + (opts.singleFrame - range.layerStart);
 			if (f >= 0 && f < total) range = { startFrame: f, durationFrames: 1, layerStart: opts.singleFrame };
+		} else if (!clip.frameHold) {
+			// (a held clip shows one frame of its own, wherever the export is)
+			const { startFrame, durationFrames, layerStart } = range;
+			const part = masterPart({ start: layerStart, end: layerStart + durationFrames }, opts.range);
+			if (part)
+				range = {
+					startFrame: startFrame + part.start,
+					durationFrames: part.frames,
+					layerStart: layerStart + part.start,
+				};
 		}
 		out.push({
 			clip,
@@ -133,14 +149,16 @@ export function mgNativeExtension(svc: MgBundleService): NativeExtension {
 			});
 			const out: PreparedMasters = new Map();
 			if (reqs.length === 0) return out;
-			// A still uses the cached full-span master when there is one, else renders only its frame.
+			// A still or a short range uses the cached full-span master when there is one, else renders only its frames.
 			const wanted = reqs.map((r) => {
-				if (still === null) return r;
 				const key = svc.renderKeyOf(r.req);
 				if (key && svc.masterPath(key)) return r;
 				return masterRequests(
 					{ ...planned.snapshot, videoTracks: [{ trackId: 't', clips: [r.clip] }] },
-					{ ...(ctx.projectId ? { projectId: ctx.projectId } : {}), singleFrame: still },
+					{
+						...(ctx.projectId ? { projectId: ctx.projectId } : {}),
+						...(still === null ? { range: planned.range } : { singleFrame: still }),
+					},
 				)[0]!;
 			});
 			// M3 (wp-m3-cachegc): the masters are held for this export before they are looked up or rendered.
