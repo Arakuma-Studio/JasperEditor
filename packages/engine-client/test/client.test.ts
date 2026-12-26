@@ -79,6 +79,15 @@ describe('EngineClient requests', () => {
 		expect(JSON.parse(String(call.init.body))).toEqual(envelope);
 	});
 
+	it('names the field and value it does not know when the engine is from another build', async () => {
+		const m = mockFetch(() => json({ path: 'teleport' }));
+		const c = new EngineClient({ fetch: m.fetch });
+		const e = (await c.call('exportPlan', { body: {} }).catch((x) => x)) as EngineError;
+		expect(e.code).toBe('INVALID_RESPONSE');
+		expect(e.message).toContain('"path" is "teleport"');
+		expect(e.message).not.toContain('cloud');
+	});
+
 	it('maps error shapes, invalid responses and API mismatches', async () => {
 		const m = mockFetch((url) => {
 			if (url.endsWith('/api/capabilities'))

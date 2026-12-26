@@ -877,9 +877,10 @@ Root `package.json` scripts (WP-00 creates; later packages must not rename them)
 | Script | Does |
 |---|---|
 | `pnpm start` | `node scripts/start.mjs`: builds what is older than its sources, then `apps/engine/dist/engine.mjs` with `JASPER_WEB_DIR=apps/web/dist` and `JASPER_APPDIR=./.stage` |
-| `pnpm dev` | `concurrently -k -n engine,web "pnpm dev:engine" "pnpm dev:web"` |
+| `pnpm dev` | `concurrently -k -n engine,web,mcp "pnpm dev:engine" "pnpm dev:web" "pnpm dev:mcp"` |
 | `pnpm dev:engine` | `cross-env JASPER_APPDIR=./.stage JASPER_DEV=1 tsx watch apps/engine/src/cli.ts --port 47900` |
 | `pnpm dev:web` | `pnpm --filter @jasper/web dev` (Vite 5173 with proxy) |
+| `pnpm dev:mcp` | `tsx watch … apps/mcp/scripts/build.mjs`: rebuilds `apps/mcp/dist` when a source changes, so the bundled CLI and MCP server match the engine |
 | `pnpm dev:desktop` | `pnpm --filter @jasper/desktop dev` (build main/preload, launch Electron against 5173) |
 | `pnpm typecheck` | `pnpm -r --if-present typecheck` |
 | `pnpm test` | `vitest run` (root projects) |

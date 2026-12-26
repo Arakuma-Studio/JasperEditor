@@ -41,6 +41,7 @@ const BUILDS = [
 		from: ['apps/engine/scripts', ...shared],
 		script: 'build:remotion',
 	},
+	{ of: 'mcp', out: 'apps/mcp/dist/jasper.mjs', from: ['apps/mcp', ...shared], script: 'build' },
 ];
 
 function run(cmd, args) {

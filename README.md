@@ -132,11 +132,11 @@ http://127.0.0.1:47900 + web on http://127.0.0.1:5173 (proxied, same origin), bo
 in `./.stage` and the port, so run one at a time.
 
 Updating a checkout that runs `pnpm dev`: stop it first (`tsx watch` would restart the engine halfway through the
-file changes), fast-forward, `pnpm install --frozen-lockfile`, then rebuild what git does not track:
-`pnpm mcp:build` when the `jasper` CLI or `jasper-mcp` runs from `apps/mcp/dist` (restart registered MCP servers
-afterwards: a running one keeps the old client), and `pnpm --filter @jasper/engine build` only for remote processing
-or packaged-like runs (the dev engine runs its workers from source; remote hosts receive the `apps/engine/dist`
-bundles). Reload open editor windows after the restart.
+file changes), fast-forward, `pnpm install --frozen-lockfile`, then start it again. `pnpm dev` and `pnpm start` rebuild the
+`jasper` CLI and `jasper-mcp` in `apps/mcp/dist`; run `pnpm mcp:build` yourself when only `pnpm dev:engine` runs. Restart
+registered MCP servers afterwards: a running one keeps the old client. `pnpm --filter @jasper/engine build` is only for
+remote processing or packaged-like runs (the dev engine runs its workers from source; remote hosts receive the
+`apps/engine/dist` bundles). Reload open editor windows after the restart.
 
 Home (http://127.0.0.1:5173 with `pnpm dev`) lists the engine's projects; **New Project** opens the Editing workspace.
 

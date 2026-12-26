@@ -150,6 +150,22 @@ type CallOptions = {
 	automatic?: boolean;
 };
 
+/**
+ * The value a response schema refused, by its field. The schema's own message would mislead: for a value missing from
+ * a union it names only the last alternative tried.
+ */
+function unknownValue(json: unknown, path: PropertyKey[]): string {
+	let value = json;
+	for (const key of path) value = (value as Record<PropertyKey, unknown> | null | undefined)?.[key];
+	const shown =
+		value === undefined
+			? 'missing'
+			: value !== null && typeof value === 'object'
+				? `an unexpected ${Array.isArray(value) ? 'list' : 'object'}`
+				: JSON.stringify(value).slice(0, 80);
+	return `${path.length ? `"${path.map(String).join('.')}"` : 'the body'} is ${shown}`;
+}
+
 export type MediaVariant =
 	| 'original'
 	| 'poster'
@@ -266,7 +282,7 @@ export class EngineClient {
 		if (!parsed.success) {
 			throw new EngineError(
 				'INVALID_RESPONSE',
-				`Invalid response from ${route.method} ${route.path}: ${parsed.error.issues[0]?.message}`,
+				`The engine's answer to ${route.method} ${route.path} is not one this client knows: ${unknownValue(json, parsed.error.issues[0]?.path ?? [])}. The two are probably from different builds: update the older one`,
 				{ status: res.status, detail: parsed.error.issues },
 			);
 		}
